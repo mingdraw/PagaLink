@@ -1,0 +1,2885 @@
+//! Component tests use GPUI's in-memory platform. No desktop events or live credentials.
+use super::{Dashboard, Protocol, Settings};
+use crate::backend::{Action, Client, PluginInventory, ready_status};
+use async_channel::Receiver;
+use pagalink_contracts::{Entry, Pattern, Phase, Profile, Rule, RuleKind, Uuid, wire::*};
+use pagalink_core::ProfileStatus;
+use std::sync::Arc;
+
+#[test]
+fn tcp_node_dates_distinguish_expired_future_and_missing_timestamps() {
+    use super::{Fault, certificate::node_note};
+    let summary = |expired, boundary| Fault::NodeValidity {
+        expired,
+        boundary,
+        port: 441,
+        published: 2,
+        attempted: 3,
+    };
+    let expired = summary(true, Some(1_262_304_000));
+    assert!(expired.to_string().contains("已过期"));
+    assert!(expired.to_string().contains("441"));
+    let note = node_note(expired).unwrap();
+    assert!(note.contains("到期时间 2010-01-01 00:00:00 UTC"));
+    assert!(note.contains("2 个入口") && note.contains("3 个地址"));
+    let future = summary(false, Some(1_893_456_000));
+    assert!(future.to_string().contains("尚未生效"));
+    assert!(
+        node_note(future)
+            .unwrap()
+            .contains("生效时间 2030-01-01 00:00:00 UTC")
+    );
+    for boundary in [None, Some(u64::MAX)] {
+        assert!(!node_note(summary(true, boundary)).unwrap().contains(" UTC"));
+    }
+    assert!(node_note(Fault::NodeIssuer).is_none());
+}
+
+#[test]
+fn shipping_assets_include_every_navigation_and_action_icon() {
+    use gpui_kit::AssetSource;
+    for name in [
+        "activity",
+        "arrow-down-left",
+        "arrow-up-right",
+        "blocks",
+        "cable",
+        "check",
+        "chevron-first",
+        "chevron-last",
+        "chevron-left",
+        "chevron-right",
+        "circle-alert",
+        "clock",
+        "copy",
+        "database",
+        "ellipsis",
+        "flask-conical",
+        "folder",
+        "folder-open",
+        "globe",
+        "info",
+        "key-round",
+        "layout-dashboard",
+        "link",
+        "lock",
+        "network",
+        "pencil",
+        "play",
+        "plus",
+        "power",
+        "refresh-cw",
+        "route",
+        "search",
+        "server",
+        "settings",
+        "shield-check",
+        "square",
+        "square-check",
+        "toggle-left",
+        "toggle-right",
+        "trash",
+        "unplug",
+        "x",
+    ] {
+        let icon = gpui_kit::assets::AllAssets
+            .load(&format!("icons/{name}.svg"))
+            .unwrap();
+        assert!(
+            icon.is_some_and(|bytes| !bytes.is_empty()),
+            "missing icon {name}"
+        );
+    }
+}
+use gpui_kit::{
+    App, AppContext, SharedString, TestAppContext, Window, base::Root, px, size,
+    test::TestWindowExt,
+};
+
+fn mount(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    config: Settings,
+    run: impl FnOnce(&mut Window, &Client, Receiver<Action>, &mut App),
+) {
+    let (client, rx, window) = open_dashboard(cx, width, height, config);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        run(window, &client, rx, cx);
+    })
+    .unwrap();
+}
+
+fn open_dashboard(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    mut config: Settings,
+) -> (Client, Receiver<Action>, gpui_kit::AnyWindowHandle) {
+    cx.update(gpui_kit::init);
+    crate::backend::prepare_entries(&mut config);
+    let (client, rx) = Client::for_test(config);
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let content = cx.new(|cx| Dashboard::new(client.clone(), window, cx));
+        Root::new(content, window, cx)
+    });
+    (client, rx, handle.into())
+}
+
+fn apply(client: &Client, rx: &Receiver<Action>, window: &mut Window, cx: &mut App) {
+    let Action::Save(v, cfg) = rx.try_recv().expect("expected save") else {
+        panic!("wrong action")
+    };
+    client.apply_test_save(v, cfg);
+    window.render_frame(cx);
+}
+
+fn expect_problem(w: &mut Window, cx: &mut App, field: &'static str, message: &str) {
+    w.simulate_next_frame(cx);
+    w.render_frame(cx);
+    let alert = w.find("field-error");
+    let input = w.find(field);
+    assert_eq!(alert.label(), Some(message));
+    assert!(alert.visible() && input.visible());
+    assert_eq!(input.focused(), Some(true));
+    assert!(alert.bounds().bottom() < input.bounds().top());
+}
+
+#[gpui_kit::test]
+fn report_the_first_problem_next_to_its_editor_without_losing_other_values(
+    cx: &mut TestAppContext,
+) {
+    let (client, rx, window) = open_dashboard(cx, 1080., 725., Settings::default());
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("first", cx);
+        assert!(w.try_find("登录账号").is_none());
+        w.click("网关地址", cx);
+    })
+    .unwrap();
+    for (field, message, answer) in [
+        ("项目名称", "请输入项目名称", "研发环境"),
+        ("网关地址", "请输入网关地址", "https://vpn.example"),
+    ] {
+        cx.update_window(window, |_, w, cx| {
+            w.click("save-edit", cx);
+            expect_problem(w, cx, field, message);
+            assert!(rx.is_empty());
+        })
+        .unwrap();
+        // Let GPUI deliver the edit event before inspecting the next frame.
+        cx.update_window(window, |_, w, cx| {
+            w.input(answer, cx);
+            assert_eq!(w.find(field).value(), Some(answer));
+        })
+        .unwrap();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("field-error").is_none(), "{field}");
+        })
+        .unwrap();
+    }
+    cx.update_window(window, |_, w, cx| {
+        w.click("save-edit", cx);
+        apply(&client, &rx, w, cx);
+        let v = client.view();
+        let p = &v.config.profiles[0];
+        assert_eq!(
+            (&*p.alias, &*p.gateway, &*p.username),
+            ("研发环境", "https://vpn.example", "")
+        );
+        assert!(p.realm.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn scrolled_edit_reveals_the_missing_name_and_preserves_gateway_and_account(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ScrollDelta, point};
+    let mut p = Profile::demo(false);
+    p.protocol = Protocol::ATrust;
+    p.username = "tester".into();
+    p.gateway = "https://vpn.example".into();
+    let id = p.id;
+    let config = Settings {
+        profiles: vec![p],
+        idle_targets: [(
+            id,
+            pagalink_contracts::Target::new("portal.example", 443)
+                .unwrap()
+                .into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    mount(cx, 860., 470., config, |w, _, rx, cx| {
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("edit", cx);
+        w.press("cmd-a", cx);
+        w.press("backspace", cx);
+        assert_eq!(w.find("项目名称").value(), Some(""));
+        w.click("网关地址", cx);
+        w.scroll(
+            "网关地址",
+            ScrollDelta::Pixels(point(px(0.), px(-640.))),
+            cx,
+        );
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        // The label above this input has scrolled beyond the viewport.
+        assert!(w.find("项目名称").bounds().top() < px(24.));
+        w.click("save-edit", cx);
+        expect_problem(w, cx, "项目名称", "请输入项目名称");
+        assert!(w.find("field-error").bounds().top() >= px(0.));
+        assert!(w.try_find("登录账号").is_none());
+        assert_eq!(w.find("网关地址").value(), Some("https://vpn.example"));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn invalid_and_duplicate_mapping_ports_focus_the_editor(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [id, _] = crate::desktop::demo(&mut cfg);
+    cfg.entries.push(Entry::forward(
+        id,
+        15432,
+        pagalink_contracts::Target::new("db.test", 5432).unwrap(),
+    ));
+    mount(cx, 1080., 725., cfg, |w, _, rx, cx| {
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click(SharedString::from(format!("add-rule{id}")), cx);
+        w.click("forward", cx);
+        for (port, message) in [
+            ("0", "请输入 1–65535 之间的整数端口"),
+            ("15432", "其他本机入口已使用此端口，请更换端口"),
+        ] {
+            w.click("本机监听端口", cx);
+            w.press("cmd-a", cx);
+            w.input(port, cx);
+            w.click("save-map", cx);
+            expect_problem(w, cx, "本机监听端口", message);
+            assert!(rx.is_empty());
+        }
+        w.click("back-map", cx);
+        assert!(w.try_find("field-error").is_none());
+    });
+}
+
+fn plugin_build(version: &str, ipc: u16) -> pagalink_contracts::PluginBuild {
+    pagalink_contracts::PluginBuild {
+        version: version.into(),
+        ipc,
+    }
+}
+
+#[gpui_kit::test]
+fn plugin_inventory_is_local_lazy_and_survives_individual_failures(cx: &mut TestAppContext) {
+    use pagalink_contracts::Fault;
+    mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
+        assert!(rx.is_empty());
+        w.click("blocks", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ReadPluginVersions)));
+        assert!(rx.is_empty());
+        for p in Protocol::SUPPORTED {
+            let key = SharedString::from(format!("plugin-{}", p.plugin().id));
+            assert!(w.find(key).visible());
+        }
+        assert!(w.try_find("plugin-demo").is_none());
+        let mut inventory = PluginInventory {
+            reading: true,
+            ..Default::default()
+        };
+        inventory
+            .versions
+            .insert("atrust", Ok(plugin_build("2.3.4+local", BASELINE)));
+        client.test_plugins(Arc::new(inventory.clone()));
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("plugin-atrust").label(),
+            Some("aTrust · 2.3.4+local · IPC 20 · 未配置 · 可用")
+        );
+        assert!(
+            w.find("plugin-easyconnect")
+                .label()
+                .unwrap()
+                .ends_with("读取中")
+        );
+        assert!(w.try_find("read-plugin-versions").is_none());
+        w.click("layout-dashboard", cx);
+        w.click("blocks", cx);
+        assert!(rx.is_empty());
+        inventory.reading = false;
+        inventory.read_at = Some(1_800_000_000);
+        inventory
+            .versions
+            .insert("easyconnect", Err(Fault::MissingProcess));
+        inventory
+            .versions
+            .insert("tailscale", Err(Fault::PluginMismatch));
+        inventory
+            .versions
+            .insert("forticlient", Err(Fault::PluginVersion));
+        inventory
+            .versions
+            .insert("anyconnect", Err(Fault::PluginCapability));
+        let long = format!("1.0.0+{}", "a".repeat(58));
+        inventory
+            .versions
+            .insert("pagagateway", Ok(plugin_build(&long, VERSION)));
+        assert_eq!(inventory.available(), 2);
+        client.test_plugins(Arc::new(inventory));
+        w.render_frame(cx);
+        assert!(
+            w.find("plugin-forticlient")
+                .label()
+                .unwrap()
+                .ends_with("版本不符")
+        );
+        assert!(
+            w.find("plugin-anyconnect")
+                .label()
+                .unwrap()
+                .ends_with("缺少能力")
+        );
+        assert!(
+            w.find("plugin-easyconnect")
+                .label()
+                .unwrap()
+                .ends_with("无法启动")
+        );
+        assert!(
+            w.find("plugin-tailscale")
+                .label()
+                .unwrap()
+                .ends_with("握手失败")
+        );
+        assert!(
+            w.find("plugin-pagagateway")
+                .label()
+                .unwrap()
+                .contains(&long)
+        );
+        assert!(
+            w.find("plugin-pagagateway").bounds().size.height
+                > w.find("plugin-atrust").bounds().size.height
+        );
+        w.click("layout-dashboard", cx);
+        w.click("blocks", cx);
+        assert!(rx.is_empty());
+        w.click("read-plugin-versions", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ReadPluginVersions)));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn plugin_inventory_counts_parallel_profiles_and_compares_live_versions(cx: &mut TestAppContext) {
+    let profiles = [false, true].map(|second| Profile {
+        protocol: Protocol::ATrust,
+        gateway: "https://vpn.example.test".into(),
+        ..Profile::demo(second)
+    });
+    let config = Settings {
+        profiles: profiles.to_vec(),
+        ..Default::default()
+    };
+    mount(cx, 860., 600., config, |w, client, rx, cx| {
+        for (p, version) in profiles.iter().zip([
+            plugin_build("2.0.1", VERSION),
+            plugin_build("1.9.0", BASELINE),
+        ]) {
+            let mut s = ready_status(p.id, 1, vec![]);
+            s.plugin_version = Some(version);
+            client.test_status(s);
+        }
+        client.test_plugins(Arc::new(PluginInventory {
+            versions: [("atrust", Ok(plugin_build("2.0.1", VERSION)))].into(),
+            read_at: Some(1_800_000_000),
+            reading: false,
+        }));
+        w.click("blocks", cx);
+        assert_eq!(
+            w.find("plugin-atrust").label(),
+            Some("aTrust · 2.0.1 · IPC 21 · 2 / 2 · 可用 · 在线项目仍在使用 1.9.0 · IPC 20")
+        );
+        let mut previous = ready_status(profiles[1].id, 1, vec![]);
+        previous.plugin_version = Some(plugin_build("2.0.1", BASELINE));
+        client.test_status(previous);
+        w.render_frame(cx);
+        assert!(
+            w.find("plugin-atrust")
+                .label()
+                .unwrap()
+                .ends_with("在线项目仍在使用 2.0.1 · IPC 20")
+        );
+        assert!(
+            client
+                .view()
+                .report()
+                .contains("会话插件 atrust 2.0.1  IPC 20")
+        );
+        let mut offline = ready_status(profiles[1].id, 1, vec![]);
+        offline.phase = Phase::Offline;
+        offline.plugin_version = Some(plugin_build("1.9.0", BASELINE));
+        client.test_status(offline);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("plugin-atrust").label(),
+            Some("aTrust · 2.0.1 · IPC 21 · 1 / 2 · 可用")
+        );
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut TestAppContext) {
+    for (width, height, wraps) in [(860., 600., true), (1080., 725., false)] {
+        mount(cx, width, height, Settings::default(), |w, _, rx, cx| {
+            w.click("first", cx);
+            let name = w.find("项目名称").bounds();
+            let first = w.find("aTrust").bounds();
+            let last = w.find("PagaGateway").bounds();
+            assert!(name.bottom() < first.top());
+            assert!((first.left() - name.left()).abs() < px(4.));
+            assert!((last.right() - name.right()).abs() < px(4.));
+            assert_eq!(first.bottom() < last.top(), wraps);
+            assert!(last.bottom() < w.find("网关地址").bounds().top());
+            for (i, protocol) in Protocol::SUPPORTED.iter().enumerate() {
+                let picker = w.find(protocol.label());
+                assert!(picker.visible());
+                let bounds = picker.bounds();
+                assert_eq!(bounds.top(), if i < 3 { first.top() } else { last.top() });
+                assert!(bounds.size.width >= px(120.));
+                w.click(protocol.label(), cx);
+                let bottom = w.find("save-edit").bounds().bottom();
+                assert!(
+                    bottom <= px(height),
+                    "{protocol:?} save button ends at {bottom:?}"
+                );
+            }
+            assert!(w.find("Client ID").visible());
+            assert!(rx.is_empty());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn ssl_vpn_editors_roundtrip_group_and_show_only_tls_probe(cx: &mut TestAppContext) {
+    for (protocol, field) in [
+        (Protocol::FortiClient, "认证域 Realm（可选）"),
+        (Protocol::AnyConnect, "用户组（可选）"),
+    ] {
+        mount(cx, 1080., 760., Settings::default(), |w, client, rx, cx| {
+            w.click("first", cx);
+            w.click(protocol.label(), cx);
+            for (key, text) in [
+                ("项目名称", "研发"),
+                ("网关地址", "vpn.example.test:8443"),
+                (field, "Staff"),
+            ] {
+                w.click(key, cx);
+                w.input(text, cx);
+            }
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            let view = client.view();
+            let p = &view.config.profiles[0];
+            p.validate().unwrap();
+            assert_eq!((p.protocol, p.realm.as_str()), (protocol, "Staff"));
+            assert!(!p.realm_selected && p.username.is_empty());
+            assert!(w.find("check-gateway").visible());
+            w.click("edit", cx);
+            assert_eq!(w.find(field).value(), Some("Staff"));
+            assert_eq!(
+                w.find("网关地址").value(),
+                Some(if protocol == Protocol::FortiClient {
+                    "vpn.example.test:8443"
+                } else {
+                    "https://vpn.example.test:8443"
+                })
+            );
+            w.click("cancel-edit", cx);
+            w.click("connect", cx);
+            assert!(w.find("登录账号").visible() && rx.is_empty());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn fortigate_endpoint_roundtrips_without_changing_login_or_certificate(cx: &mut TestAppContext) {
+    use pagalink_contracts::GatewayCertificate;
+    for (saved, displayed) in [
+        ("https://VPN.example.test:443/", "vpn.example.test"),
+        ("https://192.0.2.10:10443", "192.0.2.10:10443"),
+        ("vpn.example.test", "vpn.example.test"),
+        (
+            "http://vpn.example.test:8080",
+            "http://vpn.example.test:8080",
+        ),
+    ] {
+        let mut p = Profile {
+            protocol: Protocol::FortiClient,
+            gateway: saved.into(),
+            username: "fixture".into(),
+            auto_connect: true,
+            ..Profile::demo(false)
+        };
+        if let Ok(target) = p.https_endpoint() {
+            p.certificate = Some(GatewayCertificate {
+                profile: p.id,
+                protocol: p.protocol,
+                target,
+                sha256: [0x51; 32],
+                not_after: now() + 3600,
+                name_matches: true,
+            });
+        }
+        let cfg = Settings {
+            profiles: vec![p.clone()],
+            ..Default::default()
+        };
+        mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+            assert_eq!(
+                super::connection::connection_info(&p),
+                format!("FortiClient  ·  {displayed}")
+            );
+            w.click(SharedString::from(format!("go{}", p.id)), cx);
+            w.click("edit", cx);
+            assert_eq!(w.find("网关地址").value(), Some(displayed));
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            assert_eq!(client.view().config.profiles[0], p);
+            assert!(rx.is_empty());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn keys_are_only_entered_at_login_and_the_device_or_relay_id_is_read_only(cx: &mut TestAppContext) {
+    use pagalink_contracts::{ConnectionOptions, TAILSCALE_CONTROL};
+    for mode in ["官方", "自建", "中转"] {
+        mount(cx, 1080., 800., Settings::default(), |w, client, rx, cx| {
+            let relay = mode == "中转";
+            let custom = mode == "自建";
+            w.click("first", cx);
+            w.click("项目名称", cx);
+            w.input(mode, cx);
+            w.click(if relay { "PagaGateway" } else { "Tailscale" }, cx);
+            assert!(w.try_find("login-password").is_none());
+            let identity = if relay { "Client ID" } else { "设备名称" };
+            let server = if relay {
+                "中转服务器（主机和端口）"
+            } else {
+                "Headscale 地址（HTTPS）"
+            };
+            if relay {
+                w.click("save-edit", cx);
+                expect_problem(
+                    w,
+                    cx,
+                    "服务端证书指纹（SHA-256）",
+                    "请粘贴完整的 SHA-256 指纹，可带冒号分隔符",
+                );
+                w.input(&"AB".repeat(32), cx);
+                w.click("验证目标（主机和端口）", cx);
+                w.input("db.corp.test:5432", cx);
+            } else {
+                assert!(w.try_find(server).is_none());
+                assert!(w.find(identity).value().unwrap().starts_with("pagalink-"));
+                if custom {
+                    w.click("Headscale 自建", cx);
+                    w.click("accept-routes", cx);
+                }
+            }
+            if relay || custom {
+                w.click(server, cx);
+                w.input("vpn.example.test:8443", cx);
+            }
+            w.click(identity, cx);
+            w.press("cmd-a", cx);
+            w.input("lab-01", cx);
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            let view = client.view();
+            let p = &view.config.profiles[0];
+            p.validate_login().unwrap();
+            assert_eq!(p.username, "lab-01");
+            if relay {
+                assert_eq!(p.protocol, Protocol::PagaGateway);
+                assert_eq!(
+                    p.options,
+                    ConnectionOptions::Relay {
+                        fingerprint: [0xab; 32],
+                        check: pagalink_contracts::Target::new("db.corp.test", 5432).unwrap()
+                    }
+                );
+            } else {
+                assert_eq!(p.protocol, Protocol::Tailscale);
+                assert_eq!(
+                    p.options,
+                    ConnectionOptions::Tailnet {
+                        headscale: custom,
+                        accept_routes: custom
+                    }
+                );
+                assert_eq!(
+                    p.gateway,
+                    if custom {
+                        "https://vpn.example.test:8443"
+                    } else {
+                        TAILSCALE_CONTROL
+                    }
+                );
+            }
+            assert_eq!(w.try_find("check-gateway").is_some(), custom);
+            assert!(w.try_find("login-methods").is_none());
+            w.click("edit", cx);
+            assert_eq!(w.find(identity).value(), Some("lab-01"));
+            if relay || custom {
+                assert!(
+                    w.find(server)
+                        .value()
+                        .unwrap()
+                        .ends_with("vpn.example.test:8443")
+                );
+            }
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            assert_eq!(&client.view().config.profiles[0], p);
+            w.click("connect", cx);
+            assert!(w.try_find("登录账号").is_none());
+            assert_eq!(w.try_find("remember").is_some(), relay);
+            assert_eq!(w.try_find("auto-connect").is_some(), relay);
+            if relay {
+                w.click("auto-connect", cx);
+            }
+            w.click("login-password", cx);
+            w.input("synthetic", cx);
+            w.click("login", cx);
+            let Action::Start {
+                password: Some(input),
+                remember,
+                profile,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected credentials")
+            };
+            assert_eq!(profile, p.id);
+            assert!(input.auto_connect && input.password.matches(b"synthetic"));
+            assert_eq!(input.username, p.username);
+            assert_eq!(remember, relay);
+            if !relay {
+                client.test_resumable(p.id, true);
+                w.render_frame(cx);
+                w.click("connect", cx);
+                assert!(matches!(rx.try_recv(), Ok(Action::Start {
+                    profile, password: None, remember: false
+                }) if profile == p.id));
+                assert!(w.try_find("login-password").is_none());
+                w.click("prefs", cx);
+                w.click(SharedString::from(format!("forget{}", p.id)), cx);
+                assert!(matches!(rx.try_recv(), Ok(Action::Forget(id)) if id == p.id));
+                client.test_resumable(p.id, false);
+                w.click("layout-dashboard", cx);
+                w.click(SharedString::from(format!("go{}", p.id)), cx);
+                w.click("connect", cx);
+                assert!(w.try_find("login-password").is_some() && rx.is_empty());
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn overlap_is_marked_on_the_affected_route_only(cx: &mut TestAppContext) {
+    use pagalink_contracts::{Channel, ConnectionOptions, Resource, TAILSCALE_CONTROL};
+    let p = Profile {
+        gateway: TAILSCALE_CONTROL.into(),
+        protocol: Protocol::Tailscale,
+        username: "test-node".into(),
+        options: ConnectionOptions::Tailnet {
+            headscale: false,
+            accept_routes: true,
+        },
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    mount(
+        cx,
+        1080.,
+        900.,
+        Settings {
+            profiles: vec![p],
+            ..Default::default()
+        },
+        |w, client, _, cx| {
+            let resources = ["192.168.0.0/16", "100.64.0.7", "10.20.0.0/16"].map(|host| Resource {
+                pattern: Pattern::parse(host).unwrap(),
+                first: 1,
+                last: 65535,
+                channel: Channel::Userspace,
+            });
+            client.test_networks(pagalink_core::LocalNetworks::new(["192.168.1.0/24"
+                .parse()
+                .unwrap()]));
+            client.test_status(ready_status(id, 1, resources.into()));
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("go{id}")), cx);
+            for (i, label) in ["本地优先", "节点地址", "子网路由"].into_iter().enumerate()
+            {
+                assert!(
+                    w.find(SharedString::from(format!("resource-{i}")))
+                        .label()
+                        .unwrap()
+                        .contains(label)
+                );
+            }
+            client.test_networks(Default::default());
+            w.render_frame(cx);
+            assert!(w.find("resource-0").label().unwrap().contains("子网路由"));
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn add_chinese_profile_and_login_requires_explicit_secret(cx: &mut TestAppContext) {
+    mount(cx, 1080., 725., Settings::default(), |w, client, rx, cx| {
+        assert!(w.find("first").visible());
+        assert!(w.try_find("demo").is_none());
+        w.click("prefs", cx);
+        assert!(w.try_find("show-demo").is_none());
+        w.click("layout-dashboard", cx);
+        w.click("first", cx);
+        let alias = w.find("项目名称").bounds();
+        let gateway = w.find("网关地址").bounds();
+        assert!(w.try_find("登录账号").is_none());
+        let realm = w.find("认证域（可选）").bounds();
+        assert!(w.try_find("专属 SOCKS5 端口").is_none());
+        assert!(alias.size.height >= px(24.) && alias.bottom() < gateway.top());
+        assert_eq!(gateway.top(), realm.top());
+        assert!(gateway.right() < realm.left());
+        assert!(w.try_find("request-terminal-trust").is_none());
+        assert!(w.find("skip-node-certificate-check").visible());
+        w.click("skip-node-certificate-check", cx);
+        w.click("EasyConnect", cx);
+        assert!(w.try_find("认证域（可选）").is_none());
+        assert!(w.try_find("request-terminal-trust").is_none());
+        assert!(w.try_find("skip-node-certificate-check").is_none());
+        assert!(w.find("idle-enabled").visible());
+        for (field, text) in [
+            ("项目名称", "研发双线"),
+            ("网关地址", "https://VPN.example:8443/"),
+        ] {
+            w.click(field, cx);
+            w.input(text, cx);
+            assert_eq!(w.find(field).value(), Some(text));
+        }
+        assert!(w.find("save-edit").visible());
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        let p = &view.config.profiles[0];
+        assert_eq!(p.alias, "研发双线");
+        assert_eq!(p.protocol, Protocol::EasyConnect);
+        assert!(!p.skip_node_certificate_check && p.device_id.is_none());
+        assert_eq!(p.gateway, "https://vpn.example:8443");
+        assert!(w.try_find("本机入口").is_none());
+        assert_eq!(
+            view.config.entries.len(),
+            usize::from(!cfg!(target_os = "macos"))
+        );
+        assert!(
+            view.config
+                .entries
+                .iter()
+                .all(|e| !e.enabled && e.kind.profile().is_none())
+        );
+        assert!(p.username.is_empty());
+        assert!(view.config.idle_targets.is_empty());
+        w.click("connect", cx);
+        w.click("login", cx);
+        expect_problem(w, cx, "登录账号", "请输入登录账号");
+        w.input("tester", cx);
+        w.click("login", cx);
+        expect_problem(w, cx, "login-password", "请输入 VPN 登录密码");
+        assert!(rx.is_empty());
+        w.click("login-password", cx);
+        w.input("test-only", cx);
+        w.click("login", cx);
+        let Action::Start {
+            profile,
+            password,
+            remember,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected login")
+        };
+        assert_eq!(p.id, profile);
+        let login = password.unwrap();
+        assert!(!login.auto_connect && login.realm.is_none() && login.approval.is_none());
+        assert_eq!(login.username, "tester");
+        assert_eq!(login.version, view.version);
+        assert!(!remember && login.password.matches(b"test-only"));
+        assert!(w.try_find("login-password").is_none());
+        w.click("connect", cx);
+        w.click("login-password", cx);
+        w.input("abandoned", cx);
+        let mut changed = view.config.clone();
+        changed.profiles[0].gateway = "replacement.example".into();
+        client.apply_test_save(view.version, changed);
+        w.render_frame(cx);
+        assert!(w.try_find("login-password").is_none() && rx.is_empty());
+    });
+}
+
+fn password_methods(domains: &[&str]) -> GatewayInfo {
+    GatewayInfo::LoginMethods(LoginMethods {
+        passwords: domains
+            .iter()
+            .map(|d| LoginRealm {
+                name: String::new(),
+                domain: d.to_string(),
+            })
+            .collect(),
+        other: vec!["单点登录".into()],
+    })
+}
+
+fn supply_methods(w: &mut Window, cx: &mut App, rx: &Receiver<Action>, id: Uuid, domains: &[&str]) {
+    assert!(w.try_find("登录账号").is_none() && w.try_find("login-password").is_none());
+    let Action::CheckGateway {
+        profile,
+        approved: None,
+        reply,
+        ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected credential-free discovery");
+    };
+    assert_eq!(profile, id);
+    reply.try_send(Ok(password_methods(domains))).unwrap();
+    w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn choose_atrust_realm_before_collecting_any_credentials(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [id, _] = crate::desktop::demo(&mut cfg);
+    let p = &mut cfg.profiles[0];
+    p.protocol = Protocol::ATrust;
+    p.gateway = "https://vpn.test".into();
+    p.username = "existing".into();
+    p.realm = "staff".into();
+    p.realm_selected = true;
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("connect", cx);
+        supply_methods(w, cx, &rx, id, &[]);
+        assert!(w.try_find("login-password").is_none());
+        w.click("retry-realms", cx);
+        supply_methods(w, cx, &rx, id, &["staff", ""]);
+        assert!(w.try_find("登录账号").is_none() && rx.is_empty());
+        w.click("pick-realm-0", cx);
+        assert_eq!(w.find("登录账号").value(), Some("existing"));
+        w.click("login-password", cx);
+        w.input("discard", cx);
+        w.click("change-realm", cx);
+        assert!(w.try_find("login-password").is_none());
+        w.click("pick-realm-1", cx);
+        assert_eq!(w.find("登录账号").value(), Some(""));
+        w.click("登录账号", cx);
+        w.input("local", cx);
+        w.click("login", cx);
+        expect_problem(w, cx, "login-password", "请输入 VPN 登录密码");
+        w.input("fresh", cx);
+        w.click("login", cx);
+        let Action::Start {
+            profile,
+            password: Some(input),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(profile, id);
+        assert_eq!(input.username, "local");
+        assert_eq!(input.realm.as_deref(), Some(""));
+        assert!(input.password.matches(b"fresh") && input.approval.is_none());
+        assert!(client.view().sessions.is_empty() && rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn auto_connect_keeps_explicit_realm_and_opt_in_after_session_expiry(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [id, _] = crate::desktop::demo(&mut cfg);
+    let p = &mut cfg.profiles[0];
+    p.protocol = Protocol::ATrust;
+    p.gateway = "https://vpn.test".into();
+    p.username = "existing".into();
+    p.realm = "staff".into();
+    p.realm_selected = true;
+    p.auto_connect = true;
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        client.test_terminal_only(id);
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("connect", cx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Start { profile, password: None, .. }) if profile == id)
+        );
+        assert!(rx.is_empty() && w.try_find("login-password").is_none());
+        let mut signed_out = ready_status(id, 1, vec![]);
+        signed_out.phase = Phase::Reauthenticate;
+        signed_out.authenticated = false;
+        signed_out.snapshot = None;
+        signed_out.error = Some(super::Fault::PasswordRequired);
+        client.test_status(signed_out);
+        w.render_frame(cx);
+        supply_methods(w, cx, &rx, id, &["other", "staff"]);
+        assert_eq!(w.find("登录账号").value(), Some("existing"));
+        w.click("login-password", cx);
+        w.input("local-fixture", cx);
+        w.click("login", cx);
+        let Action::Start {
+            password: Some(input),
+            remember,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected one explicit password login")
+        };
+        assert_eq!(input.realm.as_deref(), Some("staff"));
+        assert!(input.auto_connect && !remember && rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn atrust_realm_discovery_approval_is_scoped_to_one_connection(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [id, _] = crate::desktop::demo(&mut cfg);
+    let p = &mut cfg.profiles[0];
+    p.protocol = Protocol::ATrust;
+    p.gateway = "https://vpn.test".into();
+    p.username = "fixture".into();
+    let cert = pagalink_contracts::GatewayCertificate {
+        profile: id,
+        protocol: p.protocol,
+        target: p.https_endpoint().unwrap(),
+        sha256: [0xab; 32],
+        not_after: now() + 3600,
+        name_matches: true,
+    };
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        w.click(SharedString::from(format!("go{id}")), cx);
+        for remember in [None, Some(true), Some(false)] {
+            w.click("connect", cx);
+            let Action::CheckGateway {
+                approved: None,
+                reply,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            reply
+                .try_send(Ok(GatewayInfo::Untrusted(cert.clone())))
+                .unwrap();
+            w.render_frame(cx);
+            assert!(w.find("continue-certificate").visible() && w.try_find("登录账号").is_none());
+            let Some(remember) = remember else {
+                w.click("cancel-certificate", cx);
+                assert!(rx.is_empty());
+                continue;
+            };
+            if remember {
+                w.click("remember-certificate", cx);
+            }
+            w.click("continue-certificate", cx);
+            let Action::CheckGateway {
+                profile,
+                approved: Some(pin),
+                reply,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(profile, id);
+            assert_eq!(pin, cert);
+            reply.try_send(Ok(password_methods(&["staff"]))).unwrap();
+            w.render_frame(cx);
+            assert!(w.try_find("continue-certificate").is_none());
+            w.click("login-password", cx);
+            w.input("only-local", cx);
+            w.click("login", cx);
+            let Action::Start {
+                password: Some(input),
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(input.approval, Some((cert.clone(), remember)));
+            assert_eq!(input.realm.as_deref(), Some("staff"));
+            assert!(rx.is_empty() && client.view().config.profiles[0].certificate.is_none());
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn login_auto_connect_does_not_require_storing_the_atrust_password(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    for p in &mut cfg.profiles {
+        p.protocol = if p.id == a {
+            Protocol::ATrust
+        } else {
+            Protocol::EasyConnect
+        };
+        p.username = "fixture".into();
+        p.gateway = "https://vpn.example".into();
+    }
+    mount(cx, 860., 600., cfg, |w, _, rx, cx| {
+        for id in [a, b] {
+            w.click("layout-dashboard", cx);
+            w.click(SharedString::from(format!("go{id}")), cx);
+            w.click("connect", cx);
+            if id == a {
+                supply_methods(w, cx, &rx, id, &["staff"]);
+            }
+            assert!(w.try_find("request-terminal-trust").is_none());
+            assert!(w.try_find("skip-node-certificate-check").is_none());
+            assert!(w.find("auto-connect").visible());
+            w.click("auto-connect", cx);
+            w.click("login-password", cx);
+            w.input("only-local", cx);
+            w.click("login", cx);
+            let Action::Start {
+                profile,
+                password: Some(input),
+                remember,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("missing automatic login choice")
+            };
+            assert_eq!(profile, id);
+            assert!(input.auto_connect);
+            assert_eq!(input.username, "fixture");
+            assert_eq!(input.realm.as_deref(), (id == a).then_some("staff"));
+            assert_eq!(remember, id == b);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn online_conflicts_are_selectable_and_empty_routes_can_be_maintained(cx: &mut TestAppContext) {
+    use pagalink_contracts::{Channel, Resource};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    for p in &mut cfg.profiles {
+        p.protocol = Protocol::EasyConnect;
+        p.gateway = "https://vpn.example".into();
+        p.username = "fixture".into();
+    }
+    mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
+        let publish = |profile, resources| client.test_status(ready_status(profile, 1, resources));
+        for id in [a, b] {
+            publish(
+                id,
+                vec![Resource {
+                    pattern: Pattern::parse("*.office.test").unwrap(),
+                    first: 443,
+                    last: 443,
+                    channel: Channel::Userspace,
+                }],
+            );
+        }
+        w.render_frame(cx);
+        w.click("review-conflicts", cx);
+        w.click(SharedString::from(format!("prefer-0-{b}")), cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().conflicts.items[0].selected, Some(b));
+        publish(a, vec![]);
+        w.render_frame(cx);
+        assert!(client.view().conflicts.items.is_empty());
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click(SharedString::from(format!("add-rule{a}")), cx);
+        w.click("手动 IP 路由", cx);
+        w.click("IPv4 地址或网段", cx);
+        w.input("10.1.2.0/24", cx);
+        w.click("save-rule", cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().config.manual_routes(a).len(), 1);
+        w.click(SharedString::from(format!("add-rule{a}")), cx);
+        w.click("域名、子域名或 IPv4 网段", cx);
+        w.input("*.office.test", cx);
+        w.click("save-rule", cx);
+        apply(client, &rx, w, cx);
+        assert!(
+            client
+                .view()
+                .config
+                .manual_routes(a)
+                .iter()
+                .any(|r| r.channel == Channel::ManualDns)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shared_choices_follow_live_routes_and_can_be_switched_or_forgotten(cx: &mut TestAppContext) {
+    use pagalink_contracts::{Channel, Resource};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        let route = |pattern, first, last| Resource {
+            pattern: Pattern::parse(pattern).unwrap(),
+            first,
+            last,
+            channel: Channel::Simulated,
+        };
+        let small = vec![route("10.42.0.5", 8080, 8090)];
+        client.test_status(ready_status(a, 1, vec![route("10.42.0.0/24", 8090, 9000)]));
+        client.test_status(ready_status(b, 1, small.clone()));
+        w.render_frame(cx);
+        w.click("route", cx);
+        w.click("filter-routes", cx);
+        w.input("网关 IP", cx);
+        w.render_frame(cx);
+        assert!(w.find("route-0-0").label().unwrap().contains("部分冲突"));
+        w.click("route-0-0", cx);
+        let choose = |id| SharedString::from(format!("prefer-0-{id}"));
+        w.click(choose(a), cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        let hit = &view.conflicts.items[0];
+        assert_eq!((hit.first, hit.last, hit.selected), (8090, 8090, Some(a)));
+        w.click(choose(a), cx);
+        assert!(rx.is_empty(), "selecting the checked route must be a no-op");
+        w.click(choose(b), cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        assert_eq!(view.conflicts.items[0].selected, Some(b));
+        let rules: Vec<_> = view
+            .config
+            .rules
+            .iter()
+            .filter(|r| hit.same_scope(r))
+            .collect();
+        assert_eq!(rules.len(), 1);
+        let key = rules[0].id;
+        w.click("show-online", cx);
+        assert!(w.find("route-1-0").label().unwrap().contains("部分首选"));
+        let mut down = ready_status(b, 2, small.clone());
+        down.phase = Phase::Offline;
+        client.test_status(down);
+        w.render_frame(cx);
+        assert!(w.find("route-0-0").label().unwrap().contains("自动"));
+        assert!(w.try_find("route-1-0").is_none());
+        w.click("show-preferences", cx);
+        let forget = SharedString::from(format!("remove-preference-{key}"));
+        assert!(w.find(forget.clone()).visible());
+        client.test_status(ready_status(b, 3, small));
+        w.render_frame(cx);
+        assert_eq!(client.view().conflicts.items[0].selected, Some(b));
+        w.click(forget, cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().conflicts.items[0].selected, None);
+        assert!(!client.view().config.rules.iter().any(|r| r.id == key));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn conflict_pages_search_the_exact_overlap_and_preserve_the_selected_scope(
+    cx: &mut TestAppContext,
+) {
+    use pagalink_contracts::{Channel, Resource};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        let routes = (1..=24)
+            .map(|n| Resource {
+                pattern: Pattern::parse(&format!("10.44.5.{n}")).unwrap(),
+                first: 443,
+                last: 443,
+                channel: Channel::Simulated,
+            })
+            .collect::<Vec<_>>();
+        for id in [a, b] {
+            client.test_status(ready_status(id, 1, routes.clone()));
+        }
+        w.render_frame(cx);
+        w.click("review-conflicts", cx);
+        w.click("routes-last", cx);
+        let last = SharedString::from(format!("prefer-23-{a}"));
+        assert!(w.find(last.clone()).visible());
+        w.click("filter-routes", cx);
+        w.input("10.44.5.24:443", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("routes-prev").is_none());
+        w.click(last, cx);
+        apply(client, &rx, w, cx);
+        w.click("show-preferences", cx);
+        let view = client.view();
+        let saved = view
+            .config
+            .rules
+            .iter()
+            .find(|r| matches!(r.kind, RuleKind::Preferred { .. }))
+            .unwrap();
+        assert_eq!(saved.pattern.to_string(), "10.44.5.24");
+        assert!(
+            w.find(SharedString::from(format!(
+                "remove-preference-{}",
+                saved.id
+            )))
+            .visible()
+        );
+        w.click("show-online", cx);
+        assert!(w.find("route-0-23").label().unwrap().contains("首选"));
+        assert!(w.find("route-1-23").label().unwrap().contains("备用"));
+        assert!(w.try_find("route-0-0").is_none());
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn live_routes_search_all_pages_and_follow_session_changes(cx: &mut TestAppContext) {
+    use pagalink_contracts::{Channel, Resource};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    cfg.profiles[0].alias = "North".into();
+    cfg.profiles[1].alias = "South".into();
+    let route = |s: &str, first, last, channel| Resource {
+        pattern: Pattern::parse(s).unwrap(),
+        first,
+        last,
+        channel,
+    };
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        let mut list: Vec<_> = (1..=60)
+            .map(|i| route(&format!("10.1.0.{i}"), 443, 443, Channel::Userspace))
+            .collect();
+        list.push(route("10.6.0.0/16", 8080, 8090, Channel::Manual));
+        client.test_status(ready_status(a, 1, list));
+        let dns = route("*.internal.test", 1, 65535, Channel::ManualDns);
+        client.test_status(ready_status(b, 1, vec![dns.clone()]));
+        w.render_frame(cx);
+        w.click("route", cx);
+        assert!(w.find("route-0-0").visible() && w.find("route-0-9").visible());
+        assert!(w.try_find("route-0-10").is_none());
+        assert_eq!(w.find("routes-next").label(), Some("下一页"));
+        w.click("routes-next", cx);
+        assert!(w.find("route-0-10").visible());
+        w.click("routes-last", cx);
+        assert!(w.find("route-0-60").visible() && w.find("route-1-0").visible());
+        assert!(w.try_find("routes-next").is_none());
+        w.click("routes-first", cx);
+        w.click("routes-domains", cx);
+        assert!(w.find("route-1-0").visible() && w.try_find("route-0-0").is_none());
+        w.click("routes-ip", cx);
+        w.click("routes-last", cx);
+        assert!(w.try_find("route-1-0").is_none());
+        w.click("filter-routes", cx);
+        w.input("nORth 10.6.9.4:8088", cx);
+        w.render_frame(cx);
+        assert!(w.find("route-0-60").visible());
+        assert!(w.try_find("routes-prev").is_none() && w.try_find("route-0-0").is_none());
+        client.test_status(ready_status(
+            a,
+            2,
+            vec![route("10.6.9.4", 80, 80, Channel::Manual)],
+        ));
+        w.render_frame(cx);
+        assert!(w.try_find("route-0-60").is_none() && w.try_find("route-0-0").is_none());
+        w.click("layout-dashboard", cx);
+        w.click("route", cx);
+        w.click("filter-routes", cx);
+        w.input("api.internal.test", cx);
+        w.render_frame(cx);
+        assert!(w.find("route-1-0").visible());
+        let mut down = ready_status(b, 1, vec![dns]);
+        down.phase = Phase::Offline;
+        client.test_status(down);
+        w.render_frame(cx);
+        assert!(w.try_find("route-1-0").is_none());
+        assert!(rx.is_empty(), "search and navigation must be local");
+    });
+}
+
+#[gpui_kit::test]
+fn http_origin_round_trips_without_adding_an_explicit_default_port(cx: &mut TestAppContext) {
+    mount(cx, 1080., 725., Settings::default(), |w, client, rx, cx| {
+        w.click("first", cx);
+        for (field, text) in [("项目名称", "研发"), ("网关地址", "HTTP://VPN.example/")] {
+            w.click(field, cx);
+            w.input(text, cx);
+        }
+        assert!(w.find("save-edit").visible());
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        let p = &view.config.profiles[0];
+        assert_eq!(p.gateway, "http://vpn.example");
+        assert_eq!(p.endpoint().unwrap().port, 80);
+        w.click("edit", cx);
+        assert_eq!(w.find("网关地址").value(), Some("http://vpn.example"));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn minimum_window_selection_diagnosis_and_preferences(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [_, id] = crate::desktop::demo(&mut cfg);
+    for p in &mut cfg.profiles {
+        p.protocol = Protocol::ATrust;
+        p.gateway = "https://vpn.example".into();
+        p.username = "tester".into();
+    }
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        assert!(w.try_find("verify-demo").is_none());
+        w.click(SharedString::from(format!("check{id}")), cx);
+        w.click("all-on", cx);
+        supply_methods(w, cx, &rx, id, &["staff"]);
+        assert!(rx.is_empty());
+        assert_eq!(w.find("登录账号").value(), Some("tester"));
+        w.click("login-password", cx);
+        w.input("test-only", cx);
+        w.click("login", cx);
+        let Action::Start { profile, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(profile, id);
+        assert!(rx.is_empty());
+        w.click("activity", cx);
+        w.click("diagnose", cx);
+        expect_problem(
+            w,
+            cx,
+            "目标地址",
+            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432",
+        );
+        w.click("目标地址", cx);
+        w.input("db.corp.test:5432", cx);
+        w.click("diagnose", cx);
+        assert!(w.find("configure").visible());
+        assert!(rx.is_empty(), "local diagnosis must not start a probe");
+        w.click("prefs", cx);
+        assert_eq!(w.find("open-logs").label(), Some("打开 logs"));
+        for p in &client.view().config.profiles {
+            assert_eq!(
+                w.find(SharedString::from(format!("open-log-{}", p.id)))
+                    .label(),
+                Some("打开目录")
+            );
+        }
+        assert_eq!(
+            client.view().config.appearance,
+            pagalink_contracts::Appearance::Auto
+        );
+        assert!(w.find("report").bounds().bottom() < w.find("open-logs").bounds().top());
+        for (button, expected) in [
+            ("appearance-dark", pagalink_contracts::Appearance::Dark),
+            ("appearance-light", pagalink_contracts::Appearance::Light),
+            ("appearance-auto", pagalink_contracts::Appearance::Auto),
+        ] {
+            w.click(button, cx);
+            apply(client, &rx, w, cx);
+            assert_eq!(client.view().config.appearance, expected);
+        }
+        w.click("appearance-auto", cx);
+        assert!(rx.is_empty());
+    });
+}
+
+#[test]
+fn appearance_resolution_matches_mode_and_system_setting() {
+    use gpui_kit::WindowAppearance;
+    use pagalink_contracts::Appearance;
+    assert!(!Appearance::Auto.is_dark(false));
+    assert!(Appearance::Auto.is_dark(true));
+    assert!(!Appearance::Light.is_dark(false));
+    assert!(!Appearance::Light.is_dark(true));
+    assert!(Appearance::Dark.is_dark(false));
+    assert!(Appearance::Dark.is_dark(true));
+    assert!(!crate::desktop::is_system_dark(WindowAppearance::Light));
+    assert!(!crate::desktop::is_system_dark(
+        WindowAppearance::VibrantLight
+    ));
+    assert!(crate::desktop::is_system_dark(WindowAppearance::Dark));
+    assert!(crate::desktop::is_system_dark(
+        WindowAppearance::VibrantDark
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn mac_service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppContext) {
+    use pagalink_tun::{ServiceAction, ServiceState};
+    for (state, button, label, action) in [
+        (
+            ServiceState::Missing,
+            "install-service",
+            "安装组件",
+            ServiceAction::Install,
+        ),
+        (
+            ServiceState::Update,
+            "install-service",
+            "更新组件",
+            ServiceAction::Install,
+        ),
+        (
+            ServiceState::Ready,
+            "remove-service",
+            "卸载组件",
+            ServiceAction::Remove,
+        ),
+        (
+            ServiceState::Unavailable,
+            "inspect-service",
+            "重新检查",
+            ServiceAction::Check,
+        ),
+    ] {
+        mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
+            client.test_service(state);
+            w.render_frame(cx);
+            assert_eq!(
+                w.try_find("toggle-tunnel").is_some(),
+                state == ServiceState::Ready
+            );
+            assert_eq!(w.find(button).label(), Some(label));
+            assert!(rx.try_recv().is_err());
+            w.click(button, cx);
+            assert!(matches!(rx.try_recv(),Ok(Action::TunnelService(op)) if op==action));
+            assert!(!client.view().config.tunnel_enabled);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn mac_tunnel_controls_do_not_need_or_restore_a_socks_listener(cx: &mut TestAppContext) {
+    let p = Profile::demo(false);
+    let cfg = Settings {
+        entries: vec![Entry::socks(None, 28080), Entry::socks(Some(p.id), 11080)],
+        profiles: vec![p],
+        ..Default::default()
+    };
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        w.click("open-unified", cx);
+        assert!(w.try_find("toggle-tunnel").is_none());
+        assert!(w.try_find("tun-split").is_none());
+        w.click("layout-dashboard", cx);
+        assert!(client.view().config.entries.is_empty());
+        assert!(!client.view().config.tunnel_enabled && !client.view().config.tunnel_all);
+        assert!(w.try_find("global").is_none() && w.try_find("本机监听端口").is_none());
+        assert_eq!(w.find("toggle-tunnel").label(), Some("启用"));
+        for (button, enabled, all) in [
+            ("tun-all", false, true),
+            ("toggle-tunnel", true, true),
+            ("tun-split", true, false),
+            ("toggle-tunnel", false, false),
+        ] {
+            w.click(button, cx);
+            apply(client, &rx, w, cx);
+            let view = client.view();
+            assert_eq!(view.config.tunnel_enabled, enabled);
+            assert_eq!(view.config.tunnel_all, all);
+            assert!(view.config.entries.is_empty() && view.socks.is_empty());
+            assert_eq!(
+                w.find("toggle-tunnel").label(),
+                Some(if enabled { "停用" } else { "启用" })
+            );
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn retry_full_capture_without_restarting_the_tunnel(cx: &mut TestAppContext) {
+    let cfg = Settings {
+        tunnel_enabled: true,
+        tunnel_all: true,
+        ..Default::default()
+    };
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        client.test_tunnel(pagalink_tun::Status::Fallback("全流量检查未通过"));
+        w.render_frame(cx);
+        assert_eq!(w.find("tun-all").label(), Some("重试全部流量"));
+        assert_eq!(w.find("toggle-tunnel").label(), Some("停用"));
+        w.click("tun-all", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::RetryTunnel)));
+        w.click("tun-split", cx);
+        apply(client, &rx, w, cx);
+        let v = client.view();
+        assert!(v.config.tunnel_enabled && !v.config.tunnel_all);
+        assert!(v.config.entries.is_empty() && v.socks.is_empty());
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn unified_port_is_prefilled_and_rechecked_on_save(cx: &mut TestAppContext) {
+    let p = Profile::demo(false);
+    let reserved = Entry::forward(
+        p.id,
+        28080,
+        pagalink_contracts::Target::new("db.test", 443).unwrap(),
+    );
+    let cfg = Settings {
+        profiles: vec![p],
+        entries: vec![reserved],
+        ..Default::default()
+    };
+    mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
+        let id = client.view().config.entries[1].id;
+        let button = |name: &str| SharedString::from(format!("{name}-{id}"));
+        assert!(w.try_find("global").is_none() && w.try_find(button("del")).is_none());
+        assert_eq!(w.find(button("switch")).label(), Some("启用"));
+        w.click(button("edit"), cx);
+        let suggested = w
+            .find("本机监听端口")
+            .value()
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        assert!(suggested >= 28081);
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, suggested)).unwrap();
+        w.click("save-map", cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        let entry = &view.config.entries[1];
+        assert!(entry.port > suggested);
+        assert!(!entry.enabled && entry.kind.profile().is_none());
+        assert_eq!(view.config.entries[0].port, 28080);
+        drop(held);
+        w.click(button("switch"), cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.entries[1].enabled);
+        assert!(w.try_find(button("del")).is_none());
+        w.click(button("edit"), cx);
+        w.click("save-map", cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.entries[1].enabled);
+        assert_eq!(client.view().config.entries.len(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn saved_routes_are_editable_and_removable_on_the_offline_vpn_only(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [id, other] = crate::desktop::demo(&mut cfg);
+    cfg.profiles[0].protocol = Protocol::EasyConnect;
+    cfg.profiles[0].gateway = "https://vpn.test".into();
+    let key = Uuid::new_v4();
+    cfg.rules.push(Rule {
+        id: key,
+        profile: id,
+        kind: RuleKind::Explicit,
+        port: None,
+        pattern: Pattern::parse("*.office.test").unwrap(),
+    });
+    let edit = SharedString::from(format!("edit-rule-{key}"));
+    let delete = SharedString::from(format!("delete{key}"));
+    mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
+        w.click("route", cx);
+        assert!(w.try_find(edit.clone()).is_none() && w.try_find(delete.clone()).is_none());
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{other}")), cx);
+        assert!(w.try_find(edit.clone()).is_none());
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{id}")), cx);
+        assert_eq!(
+            w.find(SharedString::from(format!("add-rule{id}"))).label(),
+            Some("添加路由")
+        );
+        assert!(w.try_find("forward").is_none());
+        w.click(edit.clone(), cx);
+        assert_eq!(
+            w.find("域名、子域名或 IPv4 网段").value(),
+            Some("*.office.test")
+        );
+        w.click("限定 TCP 端口（可选）", cx);
+        w.input("443", cx);
+        w.click("save-rule", cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        assert!(view.sessions.is_empty());
+        assert_eq!(view.config.rules.len(), 1);
+        assert_eq!(view.config.rules[0].port, Some(443));
+        assert_eq!(w.find(delete.clone()).label(), Some("移除"));
+        w.click(delete, cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.rules.is_empty() && w.try_find(edit).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn fixed_mapping_requires_separate_opt_in_and_global_block_is_sticky(cx: &mut TestAppContext) {
+    let mut config = Settings::default();
+    let [a, _] = crate::desktop::demo(&mut config);
+    mount(cx, 1080., 725., config, |w, client, rx, cx| {
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click(SharedString::from(format!("add-rule{a}")), cx);
+        w.click("forward", cx);
+        w.click("save-map", cx);
+        expect_problem(w, cx, "本机监听端口", "请输入 1–65535 之间的整数端口");
+        w.click("本机监听端口", cx);
+        w.input("15432", cx);
+        w.click("save-map", cx);
+        expect_problem(
+            w,
+            cx,
+            "目标地址与端口",
+            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432",
+        );
+        w.click("目标地址与端口", cx);
+        w.input("db.corp.test:5432", cx);
+        w.click("save-map", cx);
+        apply(client, &rx, w, cx);
+        let cfg = client.view();
+        let index = cfg
+            .config
+            .entries
+            .iter()
+            .position(|e| e.kind.profile() == Some(a))
+            .unwrap();
+        let entry = &cfg.config.entries[index];
+        assert!(!entry.enabled);
+        assert_eq!(entry.kind.profile(), Some(a));
+        let switch = SharedString::from(format!("switch-{}", entry.id));
+        w.click(switch.clone(), cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.entries[index].enabled);
+        w.click("prefs", cx);
+        w.click("pref1", cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.forbid_forward);
+        assert!(!client.view().config.entries[index].enabled);
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click(switch, cx);
+        assert!(rx.is_empty());
+        w.click(SharedString::from(format!("del-{}", entry.id)), cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(
+            client.view().config.entries.len(),
+            usize::from(!cfg!(target_os = "macos"))
+        );
+    });
+}
+
+#[test]
+fn idle_countdown_rounds_up_and_handles_long_intervals_without_wrapping() {
+    use super::profiles::idle_countdown;
+    use std::time::Duration;
+
+    assert_eq!(idle_countdown(Duration::ZERO), None);
+    for (left, expected) in [
+        (Duration::from_nanos(1), "00:01"),
+        (Duration::from_millis(59_001), "01:00"),
+        (Duration::from_secs(120), "02:00"),
+        (Duration::from_secs(3599), "59:59"),
+        (Duration::from_millis(3_599_001), "01:00:00"),
+        (Duration::from_secs(65_535 * 60), "1092:15:00"),
+    ] {
+        assert_eq!(idle_countdown(left).as_deref(), Some(expected));
+    }
+}
+
+#[gpui_kit::test]
+fn idle_interval_accepts_only_positive_whole_minutes(cx: &mut TestAppContext) {
+    const FIELD: &str = "保活间隔（分钟）";
+    let p = Profile {
+        protocol: Protocol::EasyConnect,
+        gateway: "https://vpn.example".into(),
+        username: "tester".into(),
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    let cfg = Settings {
+        profiles: vec![p.clone()],
+        idle_targets: [(
+            id,
+            pagalink_contracts::Target::new("app.example", 443)
+                .unwrap()
+                .into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let (client, rx, window) = open_dashboard(cx, 860., 690., cfg);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("edit", cx);
+        assert_eq!(w.find(FIELD).value(), Some("2"));
+        for value in ["", "0", "-1", "0.5", "1.5", "1e2", "3分钟", "65536"] {
+            w.click(FIELD, cx);
+            w.press("cmd-a", cx);
+            if value.is_empty() {
+                w.press("backspace", cx);
+            } else {
+                w.input(value, cx);
+            }
+            w.click("save-edit", cx);
+            expect_problem(w, cx, FIELD, "请输入 1–65535 之间的正整数");
+            assert!(rx.is_empty());
+        }
+        w.press("cmd-a", cx);
+        w.input("1", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        apply(&client, &rx, w, cx);
+        let saved = &client.view().config;
+        assert_eq!(saved.idle_targets[&id].interval_minutes.get(), 1);
+        assert_eq!(saved.profiles[0], p);
+        w.click("edit", cx);
+        assert_eq!(w.find(FIELD).value(), Some("1"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn per_vpn_idle_check_requires_explicit_target_and_can_be_disabled(cx: &mut TestAppContext) {
+    const FIELD: &str = "获准的保活目标（IP 或域名，需带端口）";
+    const PERIOD: &str = "保活间隔（分钟）";
+    mount(cx, 1080., 990., Settings::default(), |w, client, rx, cx| {
+        w.click("first", cx);
+        for (protocol, value, minutes) in [
+            ("aTrust", "App.Example:8443", "5"),
+            ("EasyConnect", "192.0.2.22:443", "2"),
+        ] {
+            if protocol == "EasyConnect" {
+                w.click("new", cx);
+                w.click(protocol, cx);
+            }
+            w.click("项目名称", cx);
+            w.input(protocol, cx);
+            w.click("网关地址", cx);
+            w.input("https://vpn.example", cx);
+            assert!(w.try_find(FIELD).is_none());
+            assert!(w.try_find(PERIOD).is_none());
+            w.click("idle-enabled", cx);
+            assert_eq!(w.find(PERIOD).value(), Some("2"));
+            w.click("save-edit", cx);
+            expect_problem(
+                w,
+                cx,
+                FIELD,
+                "请填写单个 IP:端口 或 域名:端口，端口范围为 1–65535",
+            );
+            assert!(rx.is_empty());
+            w.input("127.0.0.1:8888", cx);
+            w.click("save-edit", cx);
+            expect_problem(
+                w,
+                cx,
+                FIELD,
+                "请使用获准的远程服务地址，不能使用本机或登录网关",
+            );
+            w.press("cmd-a", cx);
+            w.input(value, cx);
+            if minutes != "2" {
+                w.click(PERIOD, cx);
+                w.press("cmd-a", cx);
+                w.input(minutes, cx);
+            }
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            let cfg = &client.view().config;
+            let id = cfg.profiles.last().unwrap().id;
+            assert_eq!(
+                cfg.idle_targets[&id].target.to_string(),
+                value.to_ascii_lowercase()
+            );
+            assert_eq!(cfg.idle_targets[&id].interval_minutes.to_string(), minutes);
+            assert_eq!(cfg.idle_targets.len(), cfg.profiles.len());
+            assert!(cfg.manual_routes(id).is_empty());
+            w.click("edit", cx);
+            assert_eq!(w.find(FIELD).value(), Some(value.to_lowercase().as_str()));
+            assert_eq!(w.find(PERIOD).value(), Some(minutes));
+            w.click("cancel-edit", cx);
+        }
+        w.click("edit", cx);
+        w.click("idle-enabled", cx);
+        assert!(w.try_find(FIELD).is_none());
+        assert!(w.try_find(PERIOD).is_none());
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        let cfg = &client.view().config;
+        assert_eq!(cfg.idle_targets.len(), 1);
+        assert_eq!(
+            cfg.idle_targets[&cfg.profiles[0].id].interval_minutes.get(),
+            5
+        );
+
+        // Deletion validates the updated settings in the UI before sending
+        // them to the backend. No dangling target may reach that validation.
+        w.click("edit", cx);
+        w.click("idle-enabled", cx);
+        w.click(FIELD, cx);
+        w.input("192.0.2.22:443", cx);
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().config.idle_targets.len(), 2);
+        w.click("remove-profile", cx);
+        w.click("delete", cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().config.idle_targets, cfg.idle_targets);
+        assert_eq!(client.view().config.profiles.len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn atrust_edit_preserves_device_for_renames_and_rotates_it_for_other_gateways(
+    cx: &mut TestAppContext,
+) {
+    mount(cx, 1080., 820., Settings::default(), |w, client, rx, cx| {
+        w.click("first", cx);
+        w.click("项目名称", cx);
+        w.input("first project", cx);
+        w.click("网关地址", cx);
+        w.input("https://vpn.example", cx);
+        w.click("skip-node-certificate-check", cx);
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        let original = client.view().config.profiles[0].clone();
+        let terminal = original.device_id.unwrap();
+        assert!(original.skip_node_certificate_check);
+        assert_ne!(terminal, original.id);
+
+        for (field, value, same_device) in [
+            ("项目名称", "renamed", true),
+            ("网关地址", "https://VPN.example:443/", true),
+            ("网关地址", "https://other.example", false),
+        ] {
+            w.click("edit", cx);
+            w.click(field, cx);
+            w.press("cmd-a", cx);
+            w.input(value, cx);
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            let v = client.view();
+            let edited = &v.config.profiles[0];
+            assert_eq!(edited.id, original.id);
+            assert_eq!(edited.alias, "renamed");
+            assert_eq!(edited.device_id.unwrap() == terminal, same_device);
+            assert_eq!(edited.skip_node_certificate_check, same_device);
+        }
+        for enabled in [true, false] {
+            w.click("edit", cx);
+            w.click("skip-node-certificate-check", cx);
+            w.click("save-edit", cx);
+            apply(client, &rx, w, cx);
+            assert_eq!(
+                client.view().config.profiles[0].skip_node_certificate_check,
+                enabled
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn changing_login_identity_retains_rules_only_after_explicit_review(cx: &mut TestAppContext) {
+    let mut p = Profile::demo(false);
+    p.protocol = Protocol::ATrust;
+    p.gateway = "vpn.example".into();
+    p.username = "tester".into();
+    let id = p.id;
+    let rule = Rule {
+        id: Uuid::new_v4(),
+        profile: id,
+        kind: RuleKind::Explicit,
+        pattern: Pattern::parse("db.corp.test").unwrap(),
+        port: Some(5432),
+    };
+    let config = Settings {
+        profiles: vec![p],
+        rules: vec![rule.clone()],
+        ..Default::default()
+    };
+    mount(cx, 1080., 880., config, |w, client, rx, cx| {
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("edit", cx);
+        assert_eq!(w.find("网关地址").value(), Some("https://vpn.example"));
+        w.click("EasyConnect", cx);
+        w.click("save-edit", cx);
+        assert!(rx.is_empty());
+        // A further change invalidates the pending confirmation.
+        w.click("网关地址", cx);
+        w.press("cmd-a", cx);
+        w.input("https://updated.example", cx);
+        w.click("save-edit", cx);
+        assert!(rx.is_empty());
+        w.click("save-edit", cx);
+        apply(client, &rx, w, cx);
+        let view = client.view();
+        assert_eq!(view.config.profiles[0].protocol, Protocol::EasyConnect);
+        assert_eq!(view.config.rules, vec![rule]);
+    });
+}
+
+#[gpui_kit::test]
+fn login_method_preview_is_scoped_to_one_page_and_never_starts_a_login(cx: &mut TestAppContext) {
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    for (index, p) in config.profiles.iter_mut().enumerate() {
+        p.protocol = if index == 0 {
+            Protocol::ATrust
+        } else {
+            Protocol::EasyConnect
+        };
+        p.gateway = format!("https://gateway-{index}.test");
+        p.username = "alex.z".into();
+    }
+    mount(cx, 860., 600., config, |w, client, rx, cx| {
+        let open = |id| SharedString::from(format!("go{id}"));
+        let lookup = |w: &mut Window, cx: &mut App| {
+            w.click("login-methods", cx);
+            let Action::CheckGateway {
+                profile,
+                version,
+                approved: None,
+                reply,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("the preview must not start a login")
+            };
+            assert_eq!((profile, version), (a, client.view().version));
+            assert!(w.find("close-methods").visible());
+            assert_eq!(w.find("close-methods").label(), Some("取消查询"));
+            reply
+        };
+        w.click(open(a), cx);
+        assert!(rx.is_empty() && w.find("login-methods").visible());
+        let reply = lookup(w, cx);
+        w.click("close-methods", cx);
+        assert!(reply.is_closed());
+        let reply = lookup(w, cx);
+        w.click("layout-dashboard", cx);
+        w.click(open(b), cx);
+        assert!(reply.is_closed() && w.try_find("login-methods").is_none());
+        assert_eq!(w.find("check-gateway").label(), Some("检查网关"));
+        w.click("check-gateway", cx);
+        let Action::CheckGateway {
+            profile,
+            version,
+            approved: None,
+            reply,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("gateway check must never submit credentials");
+        };
+        assert_eq!((profile, version), (b, client.view().version));
+        assert_eq!(w.find("close-methods").label(), Some("取消查询"));
+        reply
+            .try_send(Ok(GatewayInfo::PasswordSetup { captcha: true }))
+            .unwrap();
+        w.render_frame(cx);
+        assert_eq!(w.find("close-methods").label(), Some("收起检查结果"));
+        assert!(rx.is_empty() && client.view().sessions.is_empty());
+        w.click("layout-dashboard", cx);
+        assert!(reply.is_closed());
+        w.click(open(a), cx);
+        let reply = lookup(w, cx);
+        reply
+            .try_send(Ok(GatewayInfo::LoginMethods(LoginMethods {
+                passwords: vec![LoginRealm {
+                    name: "员工统一认证".into(),
+                    domain: "internal-staff".into(),
+                }],
+                other: vec!["外部专用入口".into()],
+            })))
+            .unwrap();
+        w.render_frame(cx);
+        assert_eq!(w.find("close-methods").label(), Some("收起登录方式"));
+        let report = client.view().report();
+        assert!(!report.contains("internal-staff") && !report.contains("外部专用入口"));
+        w.click("close-methods", cx);
+        let reply = lookup(w, cx);
+        let mut config = client.view().config.clone();
+        config.profiles[0].gateway = "https://changed.example".into();
+        client.apply_test_save(0, config);
+        w.render_frame(cx);
+        assert!(reply.is_closed() && w.find("login-methods").visible());
+        assert!(rx.is_empty() && client.view().sessions.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn gateway_certificate_requires_review_and_is_revocable_without_a_login(cx: &mut TestAppContext) {
+    use pagalink_contracts::GatewayCertificate;
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    for p in &mut config.profiles {
+        p.protocol = Protocol::EasyConnect;
+        p.gateway = "https://192.0.2.123:4430".into();
+        p.username = "test".into();
+    }
+    let offered = GatewayCertificate {
+        profile: a,
+        protocol: Protocol::EasyConnect,
+        target: config.profiles[0].https_endpoint().unwrap(),
+        sha256: [0xab; 32],
+        not_after: now() + 3600,
+        name_matches: false,
+    };
+    let entries = config.entries.clone();
+    mount(cx, 860., 600., config, |w, client, rx, cx| {
+        let open = |id| SharedString::from(format!("go{id}"));
+        let check = |cert: GatewayCertificate, w: &mut Window, cx: &mut App| {
+            w.click("check-gateway", cx);
+            let Action::CheckGateway {
+                profile,
+                version,
+                approved: None,
+                reply,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!((profile, version), (a, client.view().version));
+            reply.try_send(Ok(GatewayInfo::Untrusted(cert))).unwrap();
+            w.render_frame(cx);
+            assert!(w.try_find("trust-certificate").is_none());
+        };
+        w.click(open(a), cx);
+        check(
+            GatewayCertificate {
+                profile: b,
+                ..offered.clone()
+            },
+            w,
+            cx,
+        );
+        assert!(w.try_find("certificate-ack").is_none());
+        w.click("close-methods", cx);
+        check(
+            GatewayCertificate {
+                not_after: now() - 1,
+                ..offered.clone()
+            },
+            w,
+            cx,
+        );
+        assert!(w.try_find("certificate-ack").is_none());
+        w.click("close-methods", cx);
+        check(offered.clone(), w, cx);
+        assert!(w.find("certificate-ack").visible());
+        w.click("certificate-ack", cx);
+        assert!(w.find("trust-certificate").visible());
+        assert!(rx.is_empty());
+        w.click("close-methods", cx);
+        check(offered.clone(), w, cx);
+        w.click("certificate-ack", cx);
+        client.apply_test_save(0, client.view().config.clone());
+        w.render_frame(cx);
+        assert!(w.try_find("trust-certificate").is_none());
+        check(offered.clone(), w, cx);
+        w.click("certificate-ack", cx);
+        w.click("trust-certificate", cx);
+        apply(client, &rx, w, cx);
+        let v = client.view();
+        assert_eq!(v.config.profiles[0].certificate.as_ref(), Some(&offered));
+        assert!(v.config.profiles[1].certificate.is_none());
+        assert_eq!(v.config.entries, entries);
+        assert!(rx.is_empty() && v.sessions.is_empty());
+        assert!(!v.report().contains("AB:AB") && !v.report().contains("192.0.2.123"));
+        assert!(w.find("certificate-details").visible());
+        w.click("edit", cx);
+        w.click("项目名称", cx);
+        w.input("2", cx);
+        let save_after_scroll = |w: &mut Window, cx: &mut App| {
+            w.scroll(
+                "网关地址",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-640.))),
+                cx,
+            );
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            w.click("save-edit", cx);
+        };
+        save_after_scroll(w, cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(
+            client.view().config.profiles[0].certificate.as_ref(),
+            Some(&offered)
+        );
+        w.click("certificate-details", cx);
+        w.click("forget-certificate", cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.profiles[0].certificate.is_none());
+        assert!(w.try_find("certificate-details").is_none());
+        assert!(rx.is_empty() && client.view().sessions.is_empty());
+        check(offered.clone(), w, cx);
+        w.click("certificate-ack", cx);
+        w.click("trust-certificate", cx);
+        apply(client, &rx, w, cx);
+        w.click("edit", cx);
+        w.click("aTrust", cx);
+        save_after_scroll(w, cx);
+        apply(client, &rx, w, cx);
+        assert!(client.view().config.profiles[0].certificate.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn certificate_dialog_continues_only_the_displayed_login_and_resets_each_time(
+    cx: &mut TestAppContext,
+) {
+    use crate::backend::CertificateDecision;
+    use pagalink_contracts::GatewayCertificate;
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    for p in &mut cfg.profiles {
+        p.protocol = if p.id == a {
+            Protocol::EasyConnect
+        } else {
+            Protocol::ATrust
+        };
+        p.gateway = "https://192.0.2.123:4430".into();
+        p.username = "test".into();
+    }
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        let prompt = |profile, generation| {
+            let v = client.view();
+            let p = v.config.profiles.iter().find(|p| p.id == profile).unwrap();
+            let id = SessionId {
+                profile,
+                generation,
+                boot: a,
+            };
+            let cert = GatewayCertificate {
+                profile,
+                protocol: p.protocol,
+                target: p.https_endpoint().unwrap(),
+                sha256: [generation as u8; 32],
+                not_after: now() + 3600,
+                name_matches: profile == b,
+            };
+            let question = Uuid::new_v4();
+            client.test_status(ProfileStatus {
+                id,
+                phase: Phase::Waiting,
+                error: None,
+                snapshot: None,
+                challenge: Some(Arc::new(Challenge {
+                    id: question,
+                    kind: ChallengeKind::Certificate(cert.clone()),
+                    expires_at: now() + 120,
+                    image: vec![],
+                })),
+                authenticated: false,
+                login_path: None,
+                last_grants: 0,
+                opened: 0,
+                last_tcp: None,
+                derp_retry: None,
+                idle_check: None,
+                idle_schedule: None,
+                flows: 0,
+                sent: 0,
+                received: 0,
+                peak_queued: 0,
+                pid: None,
+                plugin_version: None,
+                attempts: 0,
+                since: None,
+                synced_at: None,
+            });
+            (id, question, cert)
+        };
+        let finish = |profile| {
+            let mut state = client.view().sessions[&profile].clone();
+            state.phase = Phase::Offline;
+            state.challenge = None;
+            client.test_status(state);
+        };
+        let check = |(id, q, cert): &(SessionId, Uuid, GatewayCertificate), expected| {
+            let Action::Certificate {
+                session,
+                question,
+                sha256,
+                version,
+                decision,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected certificate decision")
+            };
+            assert_eq!((session, question, sha256), (*id, *q, cert.sha256));
+            assert_eq!(version, client.view().version);
+            assert_eq!(decision, expected);
+            assert!(rx.is_empty());
+        };
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click("connect", cx);
+        w.click("login-password", cx);
+        w.input("test-only", cx);
+        w.click("login", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Start { profile, .. }) if profile == a));
+        let first = prompt(a, 1);
+        w.render_frame(cx);
+        assert!(w.find("continue-certificate").visible());
+        assert!(w.find("cancel-certificate").visible());
+        assert!(w.try_find("answer").is_none() && w.try_find("login-password").is_none());
+        w.click("edit", cx);
+        assert!(w.try_find("save-edit").is_none() && rx.is_empty());
+        w.click("continue-certificate", cx);
+        w.click("continue-certificate", cx);
+        check(&first, CertificateDecision::Once);
+        finish(a);
+        w.render_frame(cx);
+        assert!(w.try_find("continue-certificate").is_none());
+        let second = prompt(a, 3);
+        w.render_frame(cx);
+        w.click("remember-certificate", cx);
+        let queued = prompt(b, 2);
+        w.render_frame(cx);
+        assert!(rx.is_empty());
+        w.click("continue-certificate", cx);
+        check(&second, CertificateDecision::Remember);
+        let mut config = client.view().config.clone();
+        config.profiles[0].certificate = Some(second.2);
+        client.apply_test_save(0, config);
+        finish(a);
+        w.render_frame(cx);
+        w.click("continue-certificate", cx);
+        check(&queued, CertificateDecision::Once);
+        let escape = prompt(b, 4);
+        w.render_frame(cx);
+        w.click("remember-certificate", cx);
+        w.press("escape", cx);
+        check(&escape, CertificateDecision::Cancel);
+        let cancel = prompt(b, 5);
+        w.render_frame(cx);
+        w.click("cancel-certificate", cx);
+        check(&cancel, CertificateDecision::Cancel);
+        finish(b);
+        w.render_frame(cx);
+        assert!(w.try_find("continue-certificate").is_none());
+        assert!(w.find("certificate-details").visible());
+
+        // A batch can advance to A's password form while B awaits consent.
+        w.click("connect", cx);
+        w.click("login-password", cx);
+        w.input("first-", cx);
+        let other = prompt(b, 6);
+        w.render_frame(cx);
+        w.click("remember-certificate", cx);
+        w.click("continue-certificate", cx);
+        check(&other, CertificateDecision::Remember);
+        let mut config = client.view().config.clone();
+        config.profiles[1].certificate = Some(other.2);
+        client.apply_test_save(1, config);
+        finish(b);
+        w.render_frame(cx);
+        w.input("part", cx);
+        w.click("login", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Start {
+            profile, password: Some(input), ..
+        }) if profile == a && input.version == 2 && input.password.matches(b"first-part")));
+    });
+}
+
+#[gpui_kit::test]
+fn expired_node_dialog_follows_the_live_session_and_is_revocable(cx: &mut TestAppContext) {
+    use crate::backend::CertificateDecision;
+    use pagalink_contracts::NodeCertificate;
+    use pagalink_core::NodeQuestion;
+
+    let mut cfg = Settings::default();
+    let [id, _] = crate::desktop::demo(&mut cfg);
+    let p = &mut cfg.profiles[0];
+    p.protocol = Protocol::ATrust;
+    p.gateway = "https://gateway.test".into();
+    p.username = "test".into();
+    let live = SessionId {
+        profile: id,
+        generation: 1,
+        boot: Uuid::new_v4(),
+    };
+    let cert = NodeCertificate {
+        profile: id,
+        gateway: p.https_endpoint().unwrap(),
+        endpoint: "data.test:441".into(),
+        sha256: [3; 32],
+        chain_sha256: [4; 32],
+        expired_at: now() - 500,
+        name_matches: false,
+    };
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        let mut state = ProfileStatus {
+            id: live,
+            phase: Phase::Ready,
+            error: None,
+            snapshot: None,
+            challenge: None,
+            authenticated: true,
+            login_path: None,
+            last_grants: 0,
+            opened: 0,
+            last_tcp: None,
+            derp_retry: None,
+            idle_check: None,
+            idle_schedule: None,
+            flows: 0,
+            sent: 0,
+            received: 0,
+            peak_queued: 0,
+            pid: None,
+            plugin_version: None,
+            attempts: 0,
+            since: None,
+            synced_at: None,
+        };
+        client.test_status(state.clone());
+        let prompt = |session, expires_at| {
+            let id = Uuid::new_v4();
+            client.test_node_question(Some(NodeQuestion {
+                session,
+                id,
+                cert: cert.clone(),
+                expires_at,
+            }));
+            id
+        };
+        let check = |id, expected| {
+            let Action::NodeCertificate {
+                session,
+                question,
+                sha256,
+                version,
+                decision,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected a node certificate decision")
+            };
+            assert_eq!((session, question, sha256), (live, id, cert.sha256));
+            assert_eq!(version, client.view().version);
+            assert_eq!(decision, expected);
+            assert!(rx.is_empty());
+        };
+        prompt(
+            SessionId {
+                generation: 2,
+                ..live
+            },
+            now() + 120,
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("continue-certificate").is_none());
+        prompt(live, now() - 1);
+        w.render_frame(cx);
+        assert!(w.try_find("continue-certificate").is_none());
+        let a = prompt(live, now() + 120);
+        w.render_frame(cx);
+        assert!(w.find("continue-certificate").visible());
+        assert!(w.find("copy-node-certificate").visible());
+        w.click("remember-certificate", cx);
+        w.press("escape", cx);
+        check(a, CertificateDecision::Cancel);
+        let b = prompt(live, now() + 120);
+        w.render_frame(cx);
+        w.click("continue-certificate", cx);
+        w.click("continue-certificate", cx);
+        check(b, CertificateDecision::Once);
+        let c = prompt(live, now() + 120);
+        w.render_frame(cx);
+        w.click("remember-certificate", cx);
+        w.click("continue-certificate", cx);
+        check(c, CertificateDecision::Remember);
+        client.test_node_question(None);
+        let mut config = client.view().config.clone();
+        cert.remember(&mut config.profiles[0].node_certificates);
+        client.apply_test_save(0, config);
+        state.phase = Phase::Offline;
+        client.test_status(state);
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("node-details", cx);
+        w.click("forget-node-0", cx);
+        apply(client, &rx, w, cx);
+        assert!(
+            client.view().config.profiles[0]
+                .node_certificates
+                .is_empty()
+        );
+        assert!(w.try_find("node-details").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut TestAppContext) {
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    for (i, profile) in config.profiles.iter_mut().enumerate() {
+        profile.protocol = if i == 0 {
+            Protocol::ATrust
+        } else {
+            Protocol::EasyConnect
+        };
+        profile.username = "alex.z".into();
+        profile.gateway = format!("https://gateway-{i}.test");
+    }
+    mount(cx, 860., 600., config, |w, client, rx, cx| {
+        let prompt = |profile, image, ttl| {
+            let id = SessionId {
+                profile,
+                generation: 1,
+                boot: a,
+            };
+            let q = Challenge {
+                id: Uuid::new_v4(),
+                kind: ChallengeKind::Captcha,
+                expires_at: now() + ttl,
+                image,
+            };
+            let question = q.id;
+            client.test_status(ProfileStatus {
+                id,
+                phase: Phase::Waiting,
+                error: None,
+                snapshot: None,
+                challenge: Some(Arc::new(q)),
+                authenticated: false,
+                login_path: None,
+                last_grants: 0,
+                opened: 0,
+                last_tcp: None,
+                derp_retry: None,
+                idle_check: None,
+                idle_schedule: None,
+                flows: 0,
+                sent: 0,
+                received: 0,
+                peak_queued: 0,
+                pid: None,
+                plugin_version: None,
+                attempts: 0,
+                since: None,
+                synced_at: None,
+            });
+            (id, question)
+        };
+        let create = || prompt(a, super::captcha::test_image(), 120);
+        create();
+        w.click(SharedString::from(format!("go{a}")), cx);
+        let click = |w: &mut Window, cx: &mut App, x: f32, y: f32| {
+            let size = w.find("captcha-image").bounds().size;
+            w.click_at(
+                "captcha-image",
+                gpui_kit::point(size.width * x, size.height * y),
+                cx,
+            );
+        };
+        assert!(w.find("captcha-image").visible() && w.find("answer").visible());
+        w.click("answer", cx);
+        assert!(rx.is_empty());
+        click(w, cx, 0.1, 0.2);
+        w.click("captcha-clear", cx);
+        w.click("answer", cx);
+        assert!(rx.is_empty());
+        click(w, cx, 0.3, 0.6);
+        let (session, question) = create();
+        w.render_frame(cx);
+        w.click("answer", cx);
+        assert!(rx.is_empty(), "a replacement image must clear points");
+        click(w, cx, 0.25, 0.2);
+        click(w, cx, 0.4, 0.4);
+        w.click("captcha-undo", cx);
+        click(w, cx, 0.75, 0.8);
+        click(w, cx, 0.5, 0.6);
+        assert!(rx.is_empty(), "selection must not submit automatically");
+        w.click("answer", cx);
+        let Action::Answer(s, q, answer) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((s, q), (session, question));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(answer.expose()).unwrap(),
+            serde_json::json!({"width":320,"height":250,"coordinates":[[80,50],[240,200],[160,150]]})
+        );
+        assert!(w.try_find("answer").is_none() && rx.is_empty());
+        assert!(!client.view().report().contains("coordinates"));
+        create();
+        w.render_frame(cx);
+        click(w, cx, 0.6, 0.6);
+        w.click("captcha-mode", cx);
+        assert!(w.try_find("captcha-image").is_none());
+        w.click("captcha-mode", cx);
+        w.click("answer", cx);
+        assert!(rx.is_empty());
+        w.click("captcha-mode", cx);
+        w.click("图形验证码", cx);
+        w.input("XYZ", cx);
+        w.click("answer", cx);
+        assert!(matches!(rx.try_recv(),Ok(Action::Answer(_,_,answer)) if answer.matches(b"XYZ")));
+        prompt(a, vec![0; 5], 120);
+        w.render_frame(cx);
+        assert!(w.try_find("captcha-image").is_none() && w.try_find("answer").is_none());
+        prompt(a, super::captcha::test_image(), 0);
+        w.render_frame(cx);
+        assert!(w.try_find("captcha-image").is_none() && w.try_find("answer").is_none());
+        prompt(b, super::captcha::test_image(), 120);
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{b}")), cx);
+        assert!(w.try_find("captcha-mode").is_none());
+        w.click("图形验证码", cx);
+        w.input("ABCD", cx);
+        w.click("answer", cx);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::Answer(s,_,answer)) if s.profile==b && answer.matches(b"ABCD"))
+        );
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn atrust_terminal_details_are_log_only_and_sms_confirmation_is_explicit(cx: &mut TestAppContext) {
+    let p = Profile {
+        protocol: Protocol::ATrust,
+        gateway: "https://vpn.example".into(),
+        username: "employee".into(),
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    let config = Settings {
+        profiles: vec![p],
+        ..Default::default()
+    };
+    mount(cx, 860., 600., config, |w, client, rx, cx| {
+        let mut status = ready_status(id, 1, vec![]);
+        status.phase = Phase::Waiting;
+        status.authenticated = false;
+        status.snapshot = None;
+        let dispatch = |ttl| {
+            Arc::new(Challenge {
+                id: Uuid::new_v4(),
+                kind: ChallengeKind::ATrustSmsDispatch,
+                expires_at: now() + ttl,
+                image: vec![],
+            })
+        };
+        status.challenge = Some(dispatch(120));
+        client.test_status(status.clone());
+        w.click(SharedString::from(format!("go{id}")), cx);
+        assert!(w.find("copy-terminal").visible());
+        assert!(w.find("request-sms").visible() && w.try_find("answer").is_none());
+        assert!(w.try_find("terminal-details").is_none());
+        assert!(rx.is_empty(), "viewing status must not contact a gateway");
+        w.click("request-sms", cx);
+        let Action::Answer(session, question, answer) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(session, status.id);
+        assert_eq!(question, status.challenge.as_ref().unwrap().id);
+        assert!(answer.matches(SEND_ATRUST_SMS.as_bytes()));
+        w.render_frame(cx);
+        assert!(w.try_find("request-sms").is_none());
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{id}")), cx);
+        assert!(w.try_find("request-sms").is_none() && rx.is_empty());
+        status.challenge = Some(dispatch(0));
+        client.test_status(status.clone());
+        w.render_frame(cx);
+        assert!(w.try_find("request-sms").is_none() && rx.is_empty());
+        status.id.generation += 1;
+        status.challenge = Some(dispatch(120));
+        client.test_status(status);
+        w.render_frame(cx);
+        assert!(w.find("request-sms").visible() && rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn challenge_input_does_not_follow_a_new_session_or_another_project(cx: &mut TestAppContext) {
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    mount(cx, 1080., 820., config, |w, client, rx, cx| {
+        let prompt = |profile, generation, kind| {
+            let id = SessionId {
+                profile,
+                generation,
+                boot: Uuid::new_v4(),
+            };
+            let q = Challenge {
+                id: Uuid::new_v4(),
+                kind,
+                expires_at: now() + 120,
+                image: vec![],
+            };
+            let question = q.id;
+            client.test_status(ProfileStatus {
+                id,
+                phase: Phase::Waiting,
+                error: None,
+                snapshot: None,
+                challenge: Some(Arc::new(q)),
+                authenticated: false,
+                login_path: None,
+                last_grants: 0,
+                opened: 0,
+                last_tcp: None,
+                derp_retry: None,
+                idle_check: None,
+                idle_schedule: None,
+                flows: 0,
+                sent: 0,
+                received: 0,
+                peak_queued: 0,
+                pid: None,
+                plugin_version: None,
+                attempts: 0,
+                since: None,
+                synced_at: None,
+            });
+            (id, question)
+        };
+        prompt(a, 1, ChallengeKind::Demo);
+        let (session_b, question_b) = prompt(b, 1, ChallengeKind::Demo);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        let field = ChallengeKind::Demo.label();
+        w.click(field, cx);
+        w.input("123", cx);
+        assert!(
+            w.find(field).value().is_none(),
+            "masked values stay private"
+        );
+        prompt(a, 2, ChallengeKind::Demo);
+        w.render_frame(cx);
+        w.click("answer", cx);
+        assert!(rx.is_empty(), "previous generation input was reused");
+        w.click(field, cx);
+        w.input("456", cx);
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{b}")), cx);
+        w.click("answer", cx);
+        assert!(rx.is_empty(), "previous project input was reused");
+        w.click(field, cx);
+        w.input("246810", cx);
+        w.click("answer", cx);
+        let Action::Answer(session, question, value) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((session, question), (session_b, question_b));
+        assert!(value.matches(b"246810") && rx.is_empty());
+        let choice = ChallengeKind::LoginRealm(vec![
+            LoginRealm {
+                name: "员工".into(),
+                domain: "internal-a".into(),
+            },
+            LoginRealm {
+                name: "访客".into(),
+                domain: "internal-b".into(),
+            },
+        ]);
+        let (a_session, a_question) = prompt(a, 3, choice);
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        assert!(rx.is_empty());
+        assert!(!client.view().report().contains("internal-b"));
+        w.click("realm-1", cx);
+        let Action::Answer(session, question, value) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((session, question), (a_session, a_question));
+        assert!(value.matches(b"1") && rx.is_empty());
+
+        let (sms_session, sms_id) = prompt(
+            a,
+            4,
+            ChallengeKind::ATrustSms {
+                custom: true,
+                previous: false,
+                status: 200,
+            },
+        );
+        w.render_frame(cx);
+        let report = client.view().report();
+        assert!(
+            report.contains("自定义短信")
+                && report.contains("HTTP 200")
+                && report.contains("送达未知")
+        );
+        assert!(!report.contains(&sms_id.to_string()));
+        w.click("短信验证码", cx);
+        w.input("765432", cx);
+        w.click("answer", cx);
+        assert!(matches!(rx.try_recv(),Ok(Action::Answer(s,q,answer))
+            if s==sms_session && q==sms_id && answer.matches(b"765432")));
+        let mut ended = client.view().sessions[&a].clone();
+        ended.challenge = None;
+        ended.phase = Phase::Reauthenticate;
+        ended.error = Some(super::Fault::Expired);
+        client.test_status(ended);
+        let report = client.view().report();
+        assert!(report.contains("自定义短信") && !report.contains("765432"));
+        prompt(a, 5, ChallengeKind::Demo);
+        assert!(!client.view().report().contains("自定义短信"));
+    });
+}
+
+#[gpui_kit::test]
+fn details_filter_updates_immediately_enter_submits_forms_and_error_dismisses(
+    cx: &mut TestAppContext,
+) {
+    use pagalink_contracts::{Channel, Resource};
+    let mut cfg = Settings::default();
+    let [a, _] = crate::desktop::demo(&mut cfg);
+    cfg.profiles[0].protocol = Protocol::EasyConnect;
+    cfg.profiles[0].gateway = "https://vpn.example".into();
+    cfg.profiles[0].username = "tester".into();
+    cfg.rules.push(Rule {
+        id: Uuid::new_v4(),
+        profile: a,
+        kind: RuleKind::Explicit,
+        pattern: Pattern::parse("keep.corp.test").unwrap(),
+        port: None,
+    });
+    let (client, rx, window) = open_dashboard(cx, 1080., 725., cfg);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        client.test_status(ready_status(
+            a,
+            1,
+            vec![
+                Resource {
+                    pattern: Pattern::parse("alpha.corp.test").unwrap(),
+                    first: 443,
+                    last: 443,
+                    channel: Channel::Userspace,
+                },
+                Resource {
+                    pattern: Pattern::parse("10.88.1.2").unwrap(),
+                    first: 5432,
+                    last: 5432,
+                    channel: Channel::GatewayRoute,
+                },
+            ],
+        ));
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        assert!(
+            w.find("resource-0")
+                .label()
+                .unwrap()
+                .contains("alpha.corp.test")
+        );
+        assert!(w.find("resource-1").label().unwrap().contains("10.88.1.2"));
+        w.click("filter-resources", cx);
+        w.input("alpha", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("resource-match-count").visible());
+        assert!(
+            w.find("resource-0")
+                .label()
+                .unwrap()
+                .contains("alpha.corp.test")
+        );
+        assert!(w.try_find("resource-1").is_none());
+
+        // Diagnose page Enter triggers validation on the empty input.
+        w.click("activity", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        expect_problem(
+            w,
+            cx,
+            "目标地址",
+            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432",
+        );
+        w.input("db.corp.test:5432", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("configure").visible());
+        assert!(rx.is_empty());
+
+        // Error banner triggered by identity change review can be dismissed manually.
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click("edit", cx);
+        w.click("网关地址", cx);
+        w.press("cmd-a", cx);
+        w.input("https://other.example", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("dismiss-error").visible());
+        w.click("dismiss-error", cx);
+        assert!(w.try_find("dismiss-error").is_none());
+
+        // Offline EasyConnect login supports Enter in the password input.
+        let mut offline = ready_status(a, 1, vec![]);
+        offline.phase = Phase::Offline;
+        client.test_status(offline);
+        w.render_frame(cx);
+        w.click("layout-dashboard", cx);
+        w.click(SharedString::from(format!("go{a}")), cx);
+        w.click("connect", cx);
+        w.click("login-password", cx);
+        w.input("secret-pass", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    let sid = SessionId {
+        profile: a,
+        generation: 2,
+        boot: Uuid::new_v4(),
+    };
+    let qid = Uuid::new_v4();
+    cx.update_window(window, |_, w, cx| {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Start {
+                profile,
+                password: Some(_),
+                ..
+            }) if profile == a
+        ));
+
+        // Text challenge supports Enter submission.
+        let mut waiting = ready_status(a, 1, vec![]);
+        waiting.id = sid;
+        waiting.phase = Phase::Waiting;
+        waiting.challenge = Some(Arc::new(Challenge {
+            id: qid,
+            kind: ChallengeKind::Otp,
+            expires_at: now() + 120,
+            image: vec![],
+        }));
+        client.test_status(waiting);
+        w.render_frame(cx);
+        w.click(ChallengeKind::Otp.label(), cx);
+        w.input("123456", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, _, _| {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Answer(s, q, val)) if s == sid && q == qid && val.matches(b"123456")
+        ));
+    })
+    .unwrap();
+}

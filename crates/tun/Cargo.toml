@@ -1,0 +1,28 @@
+[package]
+name = "pagalink-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+integration-tests = []
+
+[dependencies]
+pagalink-core.workspace = true
+pagalink-contracts.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ipnet.workspace = true
+pagalink-platform.workspace = true
+pagalink-transport.workspace = true
+netstack-smoltcp = "=0.2.5"
+futures-util = { version = "0.3", features = ["sink"] }
+socket2 = { version = "0.6", features = ["all"] }
+nix = { version = "0.31", features = ["socket", "net", "uio", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = "3"
+etherparse = "0.16"
+

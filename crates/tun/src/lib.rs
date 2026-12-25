@@ -1,0 +1,159 @@
+//! Unified transparent routing. The desktop hands packets directly to the
+//! engine; VPN workers do not need system network configuration.
+use pagalink_contracts::{Settings, Uuid};
+use pagalink_core::{Engine, ProfileStatus};
+use std::collections::HashMap;
+use tokio::{sync::watch, task::JoinHandle};
+
+#[cfg(target_os = "macos")]
+mod dns;
+#[cfg(target_os = "macos")]
+mod forward;
+#[cfg(target_os = "macos")]
+mod macos;
+mod service;
+pub use service::{ServiceAction, ServiceState, manage_service};
+#[cfg(target_os = "macos")]
+mod split;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Off,
+    Authorizing,
+    Running,
+    Full,
+    Fallback(&'static str),
+    Failed(&'static str),
+}
+
+#[derive(Default)]
+pub struct Controller {
+    state: Option<watch::Receiver<Status>>,
+    task: Option<JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    policy: Option<watch::Sender<dns::Policy>>,
+    #[cfg(target_os = "macos")]
+    retry_full: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Controller {
+    pub fn status(&self) -> Status {
+        let Some(state) = &self.state else {
+            return Status::Off;
+        };
+        let status = *state.borrow();
+        if !matches!(status, Status::Failed(_))
+            && self.task.as_ref().is_some_and(|t| t.is_finished())
+        {
+            Status::Failed("虚拟网卡已停止，请重新启用")
+        } else {
+            status
+        }
+    }
+    pub async fn changed(&mut self) {
+        match &mut self.state {
+            Some(rx) => {
+                if rx.changed().await.is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            None => std::future::pending().await,
+        }
+    }
+    pub async fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.policy = None;
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.state = None;
+    }
+    pub fn start(
+        &mut self,
+        engine: &Engine,
+        settings: &Settings,
+        sessions: &HashMap<Uuid, ProfileStatus>,
+    ) {
+        if self.state.is_some() || !settings.tunnel_enabled {
+            return;
+        }
+        let (tx, rx) = watch::channel(Status::Authorizing);
+        self.state = Some(rx);
+        #[cfg(target_os = "macos")]
+        {
+            let (rules, changes) = watch::channel(dns::Policy::new(
+                settings,
+                sessions,
+                &engine.local_networks(),
+            ));
+            self.policy = Some(rules);
+            self.retry_full = Default::default();
+            let retry = self.retry_full.clone();
+            let engine = engine.clone();
+            self.task = Some(tokio::spawn(async move {
+                let result = macos::run(engine, changes, &tx, &retry).await;
+                tx.send_replace(Status::Failed(result.err().unwrap_or("虚拟网卡已停止")));
+            }));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (engine, settings, sessions);
+            tx.send_replace(Status::Failed("当前平台仅提供统一 SOCKS5 入口"));
+        }
+    }
+    pub fn retry_full(&self) {
+        #[cfg(target_os = "macos")]
+        if matches!(self.status(), Status::Fallback(_)) {
+            self.retry_full.notify_one();
+        }
+    }
+    pub fn update(
+        &self,
+        settings: &Settings,
+        sessions: &HashMap<Uuid, ProfileStatus>,
+        local: &pagalink_core::LocalNetworks,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Some(tx) = &self.policy {
+            let next = dns::Policy::new(settings, sessions, local);
+            tx.send_if_modified(|current| {
+                if *current == next {
+                    return false;
+                }
+                *current = next;
+                true
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (settings, sessions, local);
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Exercise the real packet pump with a socket pair. No privileged helper,
+/// no outgoing socket can be opened (both egress interfaces are absent).
+#[cfg(all(target_os = "macos", feature = "integration-tests"))]
+pub async fn test_packets(
+    device: tokio::net::UnixDatagram,
+    engine: Engine,
+    settings: &Settings,
+) -> std::io::Result<()> {
+    let (_tx, rx) = watch::channel(dns::Policy::new(
+        settings,
+        &engine.statuses(),
+        &engine.local_networks(),
+    ));
+    let (_l, link) = watch::channel(std::sync::Arc::new(forward::Link::default()));
+    let (reports, _observations) = tokio::sync::mpsc::channel(1);
+    forward::run(device, engine, rx, link, reports).await
+}

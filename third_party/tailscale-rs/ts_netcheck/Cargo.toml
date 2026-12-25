@@ -1,0 +1,129 @@
+# Derived from the 0.70.0 library manifest. No external-network test suite.
+
+[package]
+edition = "2024"
+rust-version = "1.94.1"
+name = "geiserx_ts_netcheck"
+version = "0.70.0"
+publish = false
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "tailscale network checks"
+readme = "README.md"
+keywords = [
+    "tailscale",
+    "network",
+    "netcheck",
+]
+categories = ["network-programming"]
+license = "BSD-3-Clause"
+repository = "https://github.com/GeiserX/tailscale-rs"
+
+[lib]
+name = "ts_netcheck"
+path = "src/lib.rs"
+
+# Standalone tests need the same relay types (including those used by
+# ts_control) as the main workspace. Cargo uses only the root's patches.
+[patch.crates-io]
+geiserx_ts_derp = { path = "../ts_derp" }
+geiserx_ts_netns = { path = "../ts_netns" }
+geiserx_ts_tls_util = { path = "../ts_tls_util" }
+
+[dependencies.chrono]
+version = "0.4"
+features = [
+    "clock",
+    "serde",
+]
+default-features = false
+
+[dependencies.rand]
+version = "0.10"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.socket2]
+version = "0.6"
+features = ["all"]
+
+[dependencies.thiserror]
+version = "2"
+default-features = false
+
+[dependencies.tokio]
+version = "1.53.3"
+features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "sync",
+    "io-util",
+    "time",
+]
+default-features = false
+
+[dependencies.tracing]
+version = "0.1"
+features = ["attributes"]
+default-features = false
+
+[dependencies.ts_control]
+version = "0.70.0"
+package = "geiserx_ts_control"
+
+[dependencies.ts_derp]
+version = "0.70.0"
+package = "geiserx_ts_derp"
+
+[dependencies.ts_http_util]
+version = "0.70.0"
+package = "geiserx_ts_http_util"
+
+[dependencies.ts_netns]
+version = "0.70.0"
+package = "geiserx_ts_netns"
+
+[dependencies.url]
+version = "2"
+default-features = false
+
+[dev-dependencies.tokio]
+version = "1.53.3"
+features = [
+    "rt-multi-thread",
+    "macros",
+    "test-util",
+    "rt",
+]
+default-features = false
+
+[dev-dependencies.ts_netns]
+version = "0.70.0"
+features = ["test-util"]
+package = "geiserx_ts_netns"
+
+[lints.clippy]
+multiple_crate_versions = "allow"
+too_many_arguments = "allow"
+
+[lints.clippy.cargo]
+level = "warn"
+priority = -1
+
+[lints.rust]
+closure_returning_async_block = "warn"
+let_underscore = "warn"
+missing_docs = "warn"
+
+[lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+invalid_html_tags = "deny"
+private_intra_doc_links = "deny"

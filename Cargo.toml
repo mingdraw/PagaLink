@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["apps/*", "crates/*", "adapters/*", "tests/fixtures", "third_party/ec-compat"]
+exclude = ["vendor", "third_party/libreatrust-core", "third_party/tailscale-rs"]
+
+[patch.crates-io]
+geiserx_ts_derp = { path = "third_party/tailscale-rs/ts_derp" }
+geiserx_ts_netcheck = { path = "third_party/tailscale-rs/ts_netcheck" }
+# Even a userspace tailnet must respect the *desktop's* existing utun.
+geiserx_ts_netns = { path = "third_party/tailscale-rs/ts_netns" }
+geiserx_ts_tls_util = { path = "third_party/tailscale-rs/ts_tls_util" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+pagalink-contracts = { path = "crates/contracts" }
+pagalink-gateway-tls = { path = "crates/gateway-tls" }
+pagalink-transport = { path = "crates/transport" }
+pagalink-atrust = { path = "adapters/atrust" }
+pagalink-easyconnect = { path = "adapters/easyconnect" }
+pagalink-vpn-net = { path = "crates/vpn-net" }
+pagalink-forticlient = { path = "adapters/forticlient" }
+pagalink-anyconnect = { path = "adapters/anyconnect" }
+pagalink-tailscale = { path = "adapters/tailscale" }
+pagalink-pagagateway = { path = "adapters/pagagateway" }
+pagalink-fixtures = { path = "tests/fixtures" }
+pagalink-core = { path = "crates/core" }
+pagalink-underlay = { path = "crates/underlay" }
+pagalink-platform = { path = "crates/platform" }
+pagalink-tun = { path = "crates/tun" }
+async-channel = "2"
+async-trait = "0.1"
+directories = "6"
+ipnet = { version = "2", features = ["serde"] }
+postcard = { version = "1", features = ["alloc"], default-features = false }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tailscale = { package = "geiserx_tailscale", version = "=0.70.0", default-features = false }
+ts_derp = { package = "geiserx_ts_derp", version = "=0.70.0" }
+ts_tls_util = { package = "geiserx_ts_tls_util", version = "=0.70.0" }
+ts_netns = { package = "geiserx_ts_netns", version = "=0.70.0" }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive", "serde"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"

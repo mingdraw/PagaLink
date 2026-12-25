@@ -1,0 +1,25 @@
+[package]
+name = "pagalink-easyconnect"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagalink-contracts.workspace = true
+pagalink-gateway-tls.workspace = true
+hex = "0.4"
+pagalink-transport.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+ec-compat = { path = "../../third_party/ec-compat" }
+serde_json.workspace = true
+zeroize.workspace = true
+simple-dns = "0.13"
+ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "=0.43.0", features = ["std", "tokio"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+rsa = "0.9"
+sha2 = "0.10"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

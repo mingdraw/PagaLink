@@ -1,0 +1,257 @@
+//! Business traffic and DNS are session-local. Only outer gateway connections
+//! may use the original network while the macOS packet tunnel is running.
+#![forbid(unsafe_code)]
+pub mod dns;
+#[cfg(target_os = "macos")]
+pub mod egress;
+pub mod mux;
+
+use async_trait::async_trait;
+use pagalink_contracts::{
+    Fault, GatewayAddress, GatewayCertificate, NodeCertificate, PluginInfo, Profile, Resource,
+    Result, Secret, Target, Uuid, wire::*,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+pub struct Tcp {
+    pub stream: Box<dyn Stream>,
+    /// Additional grants used to reach the peer, e.g. CNAMEs and the selected A record.
+    /// These remain session-private, including during a policy update.
+    pub required: Vec<Target>,
+}
+impl Tcp {
+    pub fn new(stream: impl Stream + 'static, required: Vec<Target>) -> Self {
+        Self {
+            stream: Box::new(stream),
+            required,
+        }
+    }
+}
+
+pub enum LoginEvent {
+    SessionExpired {
+        terminal: Option<Secret>,
+        sent: oneshot::Sender<()>,
+    },
+    Challenge {
+        challenge: Challenge,
+        reply: oneshot::Sender<Secret>,
+    },
+    Preparing,
+}
+#[derive(Clone)]
+pub struct Prompts {
+    sender: mpsc::Sender<LoginEvent>,
+    certificate_review: bool,
+    pub resume: Option<Arc<Secret>>,
+}
+impl Prompts {
+    pub fn channel() -> (Self, mpsc::Receiver<LoginEvent>) {
+        let (sender, receiver) = mpsc::channel(1);
+        (
+            Self {
+                sender,
+                certificate_review: false,
+                resume: None,
+            },
+            receiver,
+        )
+    }
+    pub fn enable_certificate_review(&mut self) {
+        self.certificate_review = true;
+    }
+    pub fn can_review_certificate(&self) -> bool {
+        self.certificate_review
+    }
+    pub fn confirm_certificate_blocking(
+        &self,
+        profile: &Profile,
+        sha256: [u8; 32],
+        not_after: u64,
+        name_matches: bool,
+    ) -> Result<()> {
+        if !self.certificate_review || profile.certificate.is_some() || profile.protocol.is_demo() {
+            return Err(Fault::Protocol);
+        }
+        if not_after <= now() {
+            return Err(Fault::CertificateTime);
+        }
+        let certificate = GatewayCertificate {
+            profile: profile.id,
+            protocol: profile.protocol,
+            target: profile.https_endpoint()?,
+            sha256,
+            not_after,
+            name_matches,
+        };
+        let reply = self.ask_blocking(ChallengeKind::Certificate(certificate), vec![])?;
+        if !reply.matches(b"confirmed") {
+            return Err(Fault::Cancelled);
+        }
+        if now() >= not_after {
+            return Err(Fault::CertificateTime);
+        }
+        Ok(())
+    }
+    pub async fn ask(&self, kind: ChallengeKind, image: Vec<u8>) -> Result<Secret> {
+        if image.len() > 512 * 1024 {
+            return Err(Fault::Unsupported);
+        }
+        let issued = now();
+        let ttl = match &kind {
+            ChallengeKind::Certificate(cert) => CODE_TTL.min(cert.not_after.saturating_sub(issued)),
+            _ => CODE_TTL,
+        };
+        if ttl == 0 {
+            return Err(Fault::CertificateTime);
+        }
+        let (tx, rx) = oneshot::channel();
+        let challenge = Challenge {
+            id: Uuid::new_v4(),
+            kind,
+            image,
+            expires_at: issued + ttl,
+        };
+        self.sender
+            .send(LoginEvent::Challenge {
+                challenge,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| Fault::Cancelled)?;
+        timeout(Duration::from_secs(ttl), rx)
+            .await
+            .map_err(|_| Fault::Expired)?
+            .map_err(|_| Fault::Cancelled)
+    }
+    /// Only for a synchronous protocol library already running on a blocking worker.
+    pub fn ask_blocking(&self, kind: ChallengeKind, image: Vec<u8>) -> Result<Secret> {
+        tokio::runtime::Handle::current().block_on(self.ask(kind, image))
+    }
+    /// Authentication succeeded. The tunnel and its routes still have to
+    /// be negotiated and validated before the session may become ready.
+    pub async fn preparing(&self) -> Result<()> {
+        self.sender
+            .send(LoginEvent::Preparing)
+            .await
+            .map_err(|_| Fault::Cancelled)
+    }
+    pub fn preparing_blocking(&self) -> Result<()> {
+        self.sender
+            .blocking_send(LoginEvent::Preparing)
+            .map_err(|_| Fault::Cancelled)
+    }
+    /// Order retirement before a possible password challenge or failure,
+    /// including when the authentication worker finishes immediately.
+    pub fn session_expired_blocking(&self, terminal: Option<Secret>) -> Result<()> {
+        let (sent, ack) = oneshot::channel();
+        self.sender
+            .blocking_send(LoginEvent::SessionExpired { terminal, sent })
+            .map_err(|_| Fault::Cancelled)?;
+        ack.blocking_recv().map_err(|_| Fault::Cancelled)
+    }
+}
+
+#[async_trait]
+pub trait Adapter: Send + Sync {
+    /// Fixed at build time, independent of any request from the host.
+    fn plugin(&self) -> PluginInfo;
+    /// An adapter can raise its minimum or require a feature independently.
+    fn ipc_offer(&self) -> IpcOffer {
+        IpcOffer::CURRENT
+    }
+    async fn check_gateway(
+        &self,
+        _address: &GatewayAddress,
+        _pin: Option<[u8; 32]>,
+        _review: Option<pagalink_gateway_tls::Review>,
+    ) -> Result<GatewayInfo> {
+        Err(Fault::Unsupported)
+    }
+    /// Only the optional, credential-free HTTP upgrade can fail here.
+    fn portal_error(&self, error: Fault) -> Fault {
+        error
+    }
+    async fn authenticate(
+        &self,
+        id: SessionId,
+        config: Profile,
+        password: Secret,
+        prompts: Prompts,
+    ) -> Result<Arc<dyn Tunnel>>;
+}
+pub enum Dial {
+    Connected(Tcp),
+    Review(Box<NodeCertificate>),
+}
+
+#[async_trait]
+pub trait Tunnel: Send + Sync {
+    /// Extra constraints for a previously authorized name's resolved IP.
+    /// This must never be used to authorize a direct connection.
+    fn permits_resolved_ip(&self, _target: &Target) -> bool {
+        false
+    }
+    fn saved_session(&self) -> Option<Secret> {
+        None
+    }
+    fn take_terminal_login(&self) -> Option<Secret> {
+        None
+    }
+    fn login_path(&self) -> Option<LoginPath> {
+        None
+    }
+    /// Optional non-fatal telemetry sampled on the existing process heartbeat.
+    fn derp_retry(&self) -> Option<DerpRetry> {
+        None
+    }
+    fn set_manual_routes(&self, _routes: Vec<Resource>) -> Result<()> {
+        Err(Fault::Protocol)
+    }
+    /// Called on first login and periodically. An error invalidates this session.
+    async fn resources(&self) -> Result<Vec<Resource>>;
+    async fn dial_tcp(&self, target: Target) -> Result<Tcp>;
+    async fn dial_with_nodes(
+        &self,
+        _target: Target,
+        _trusted: Vec<NodeCertificate>,
+    ) -> Result<Dial> {
+        Err(Fault::Protocol)
+    }
+    async fn health(&self) -> Result<()>;
+    /// Streaming links can report channel loss without waiting for a refresh.
+    async fn closed(&self) -> Fault {
+        std::future::pending().await
+    }
+    /// Wake the normal refresh path when a server pushes a new policy or
+    /// device identity. Must tolerate cancellation by IPC and timer events.
+    async fn resources_changed(&self) -> Result<()> {
+        std::future::pending().await
+    }
+    /// A broken data channel can race an explicit gateway logout. A bounded
+    /// final check may refine the failure, but cannot restore the session.
+    async fn disconnect_reason(&self, failure: Fault) -> Fault {
+        failure
+    }
+    async fn shutdown(&self);
+    fn demo(&self, _action: DemoAction) -> Result<()> {
+        Err(Fault::Unsupported)
+    }
+}
+
+/// Runs bounded synchronous SDK calls outside async I/O workers. The process
+/// supervisor remains responsible for killing a worker that never returns.
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Fault::ProcessLost)?
+}

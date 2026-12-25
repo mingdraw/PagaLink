@@ -1,0 +1,426 @@
+#![doc = include_str!("../README.md")]
+
+use std::{
+    io,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{bind_to_interface_index, interface_index_by_name, set_excluded_interface_luid};
+
+/// Firewall mark set on Linux underlay sockets so policy routing rules send
+/// them to the host `main` table instead of Tailscale's table 52.
+///
+/// Go v1.106.0 `tsconst/linuxfw.go:42` (`LinuxBypassMarkNum`).
+pub const LINUX_BYPASS_MARK: u32 = 0x8_0000;
+
+/// Firewall mark mask claiming bits 16..=23 for Tailscale.
+///
+/// Go v1.106.0 `tsconst/linuxfw.go:32` (`LinuxFwmarkMaskNum`).
+pub const LINUX_FWMARK_MASK: u32 = 0xff_0000;
+
+/// Process-wide toggle mirroring Go `net/netns/netns.go:29-35` (`SetEnabled`).
+/// Enabled by default; disabling skips mark/bind on all subsequent sockets.
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+// One PagaLink session process serves one profile. Limit scoped DNS to
+// that exact control endpoint, without changing resolution for DERP.
+static CONTROL: std::sync::OnceLock<(String, u16)> = std::sync::OnceLock::new();
+
+/// Register the control host for the lifetime of this session process.
+/// Certificate approval may cause the same address to be dialed twice.
+pub fn set_control_endpoint(host: &str, port: u16) -> io::Result<()> {
+    let (name, service) = CONTROL.get_or_init(|| (host.to_owned(), port));
+    if !name.eq_ignore_ascii_case(host) || *service != port {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn is_control(host: &str, port: u16) -> bool {
+    CONTROL.get().is_some_and(|(name, service)| *service == port && name.eq_ignore_ascii_case(host))
+}
+
+/// Enable or disable underlay socket bypass for the process.
+///
+/// Matches Go v1.106.0 `net/netns/netns.go:31-35` (`netns.SetEnabled`).
+pub fn set_enabled(on: bool) {
+    DISABLED.store(!on, Ordering::Relaxed);
+}
+
+/// Report whether underlay socket bypass is currently enabled.
+pub fn is_enabled() -> bool {
+    !DISABLED.load(Ordering::Relaxed)
+}
+
+/// Process-wide bypass hook for unit tests in this crate and downstream crates.
+///
+/// Only compiled under `#[cfg(test)]` or the dev-only `test-util` feature.
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_hooks {
+    use std::{
+        io,
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
+
+    type BypassHook = Arc<dyn Fn(SocketAddr) -> io::Result<()> + Send + Sync>;
+
+    static HOOK: Mutex<Option<BypassHook>> = Mutex::new(None);
+    static SERIALIZE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Guard that uninstalls the active bypass hook and releases test serialization on drop.
+    pub struct BypassHookGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for BypassHookGuard {
+        fn drop(&mut self) {
+            *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Install a process-wide hook invoked on every [`crate::apply_underlay_bypass`] call
+    /// (including loopback addresses, before the platform mark/bind runs).
+    ///
+    /// Serializes concurrent tests in the same binary via an async mutex so parallel tests
+    /// cannot clobber each other's hook. Returning `Err` from `hook` aborts the bypass
+    /// (and therefore `connect_tcp` / `connect_tcp_host` / `bind_udp`) before any syscall.
+    pub async fn install_bypass_hook(
+        hook: impl Fn(SocketAddr) -> io::Result<()> + Send + Sync + 'static,
+    ) -> BypassHookGuard {
+        let lock = SERIALIZE.lock().await;
+        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        BypassHookGuard { _lock: lock }
+    }
+
+    /// Blocking variant of [`install_bypass_hook`] for synchronous unit tests.
+    pub fn install_bypass_hook_blocking(
+        hook: impl Fn(SocketAddr) -> io::Result<()> + Send + Sync + 'static,
+    ) -> BypassHookGuard {
+        let lock = SERIALIZE.blocking_lock();
+        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        BypassHookGuard { _lock: lock }
+    }
+
+    pub(crate) fn run(addr: SocketAddr) -> io::Result<()> {
+        let hook = HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(addr)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply platform underlay bypass options to `sock` for traffic associated with `addr`.
+///
+/// Loopback addresses are skipped (Go `net/netns/netns_linux.go:92-95`,
+/// `net/netns/netns_darwin.go:44-46`), because binding a loopback socket to an
+/// external interface breaks localhost delivery on macOS and is unnecessary on Linux.
+///
+/// - **Linux**: sets `SO_MARK = LINUX_BYPASS_MARK` (`0x80000`). If the process
+///   lacks permission (`EPERM`/`EACCES` or non-root `geteuid() != 0`), the error
+///   is ignored so unprivileged / netstack-mode callers keep working
+///   (Go `net/netns/netns_linux.go:75-81,108-112`).
+/// - **macOS**: binds to the interface of the unscoped `/0` default route via
+///   `IP_BOUND_IF` (v4) or `IPV6_BOUND_IF` (v6). The TUN's own exit-node routes are
+///   `/1` halves, so they never count as the default. The routing table is read again
+///   for every socket, so a rebind after a link change follows the new default. If no
+///   default route is present, fails closed. PagaLink's desktop may own a
+///   utun even when the embedded node is running in netstack mode.
+/// - **Windows**: binds to an on-link physical interface or physical default via
+///   `IP_UNICAST_IF` (big-endian index, v4) and/or `IPV6_UNICAST_IF` (host-endian
+///   index, v6), binding both on dual-stack IPv6 sockets. Queries the IP Helper
+///   routing table on every socket so a rebind after a link change follows the new
+///   default. A connection to a concrete destination requires successful binding.
+/// - **Other platforms**: no-op.
+pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    test_hooks::run(addr)?;
+
+    if (!cfg!(any(target_os = "macos", windows)) && !is_enabled()) || addr.ip().is_loopback() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_bypass_mark(sock)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pagalink_transport::egress::bind_underlay(sock, addr)
+    }
+    #[cfg(windows)]
+    {
+        windows::bind_to_default_interface(sock, addr)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = sock;
+        Ok(())
+    }
+}
+
+/// Create a nonblocking UDP socket, apply [`apply_underlay_bypass`], and bind it to `addr`.
+///
+/// For IPv6 bind addresses, clears `IPV6_V6ONLY` to match `tokio::net::UdpSocket::bind`'s
+/// dual-stack default.
+pub fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(false)?;
+    }
+    s.set_nonblocking(true)?;
+    apply_underlay_bypass(&SockRef::from(&s), addr)?;
+    s.bind(&addr.into())?;
+    UdpSocket::from_std(s.into())
+}
+
+/// Dial a TCP connection to `addr` with [`apply_underlay_bypass`] applied before `connect(2)`.
+pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
+    if addr.ip().is_unspecified() || addr.ip().is_multicast()
+        || addr.ip().to_canonical() != addr.ip()
+        || matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.octets()[..2] == [198, 19])
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    apply_underlay_bypass(&SockRef::from(&socket), addr)?;
+    socket.connect(addr).await
+}
+
+/// Resolve `(host, port)` and dial the first address that connects, applying
+/// [`apply_underlay_bypass`] to each socket before `connect(2)`.
+pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_tcp_host_where(host, port, |_| true).await
+}
+
+/// [`connect_tcp_host`], but only to the resolved addresses that `wanted` accepts, such as those
+/// of one address family.
+pub async fn connect_tcp_host_where(
+    host: &str,
+    port: u16,
+    wanted: impl Fn(&SocketAddr) -> bool,
+) -> io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    #[cfg(target_os = "macos")]
+    let addrs = {
+        let address = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{host}:{port}"),
+        };
+        let control = is_control(host, port);
+        tokio::task::spawn_blocking(move || {
+            if control {
+                pagalink_transport::egress::control_addresses(&address)
+            } else {
+                pagalink_transport::egress::node_addresses(&address)
+            }
+        })
+            .await.map_err(io::Error::other)??
+            .into_iter()
+    };
+    #[cfg(windows)]
+    let addrs = if is_control(host, port) {
+        let host = host.to_owned();
+        tokio::task::spawn_blocking(move || windows::control_addresses(&host, port))
+            .await.map_err(io::Error::other)??
+    } else {
+        tokio::net::lookup_host((host, port)).await?.collect::<Vec<_>>()
+    }.into_iter();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let addrs = tokio::net::lookup_host((host, port)).await?;
+    let mut last_err = None;
+    for addr in addrs.filter(wanted) {
+        match connect_tcp(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn synthetic_and_mapped_targets_are_refused_before_tcp() {
+        for addr in ["198.19.0.2:443", "[::ffff:198.19.0.2]:443"] {
+            assert_eq!(connect_tcp(addr.parse().unwrap()).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_udp_loopback_skips_bypass_and_binds() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let sock = bind_udp(addr).expect("loopback UDP bind succeeds");
+        assert!(sock.local_addr().unwrap().ip().is_loopback());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                SockRef::from(&sock).mark().unwrap(),
+                0,
+                "loopback sockets must not be marked"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                SockRef::from(&sock).device_index_v4().unwrap(),
+                None,
+                "loopback sockets must not be bound to an interface"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_udp_unspecified_succeeds() {
+        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let sock = bind_udp(addr).expect("unspecified UDP bind succeeds");
+        assert!(sock.local_addr().unwrap().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_loopback_succeeds() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(connect_tcp(addr), listener.accept());
+        assert!(client.is_ok());
+        assert!(server.is_ok());
+    }
+
+    /// PagaLink can activate a desktop tunnel after the userspace node starts.
+    /// Netstack mode must not undo the physical binding on desktop platforms.
+    #[test]
+    fn netstack_mode_respects_the_platform_underlay_policy() {
+        let _guard = test_hooks::install_bypass_hook_blocking(|_| Ok(()));
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 41641));
+        set_enabled(false);
+        let res = apply_underlay_bypass(&SockRef::from(&s), addr);
+        set_enabled(true);
+        res.unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(SockRef::from(&s).mark().unwrap(), 0);
+        #[cfg(target_os = "macos")]
+        assert!(SockRef::from(&s).device_index_v4().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn control_registration_cannot_change_origin_or_dial_the_synthetic_pool() {
+        set_control_endpoint("control.example.test", 8443).unwrap();
+        set_control_endpoint("CONTROL.EXAMPLE.TEST", 8443).unwrap();
+        assert!(set_control_endpoint("control.example.test", 443).is_err());
+        assert!(set_control_endpoint("other.example.test", 8443).is_err());
+        assert_eq!(connect_tcp("198.19.7.1:8443".parse().unwrap()).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn bypass_hook_records_udp_and_tcp_calls() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tcp_addr = listener.local_addr().unwrap();
+        let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == udp_addr || addr == tcp_addr {
+                rec.lock().unwrap().push(addr);
+            }
+            Ok(())
+        })
+        .await;
+
+        let _udp = bind_udp(udp_addr).unwrap();
+
+        let (c1, s1) = tokio::join!(connect_tcp(tcp_addr), listener.accept());
+        c1.unwrap();
+        s1.unwrap();
+
+        let (c2, s2) = tokio::join!(
+            connect_tcp_host("127.0.0.1", tcp_addr.port()),
+            listener.accept()
+        );
+        c2.unwrap();
+        s2.unwrap();
+
+        let seen = recorded.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|&&a| a == tcp_addr).count(), 2);
+        assert!(seen.contains(&udp_addr));
+    }
+
+    #[tokio::test]
+    async fn bypass_hook_error_aborts_before_connect() {
+        use std::sync::{Arc, Mutex};
+
+        let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        let err = connect_tcp(target).await.unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_host_strips_ipv6_brackets() {
+        use std::{
+            net::Ipv6Addr,
+            sync::{Arc, Mutex},
+        };
+
+        let target = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        let err = connect_tcp_host("[::1]", 8443).await.unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
+    }
+}

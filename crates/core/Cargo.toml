@@ -1,0 +1,20 @@
+[package]
+name = "pagalink-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+integration-tests = []
+
+[dependencies]
+pagalink-contracts.workspace = true
+ipnet.workspace = true
+pagalink-transport.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

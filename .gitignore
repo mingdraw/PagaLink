@@ -1,0 +1,16 @@
+/target/
+/dist/
+.DS_Store
+*.sqlite*
+*.db*
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+__pycache__/
+*.pyc

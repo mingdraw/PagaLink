@@ -1,0 +1,1896 @@
+//! Single owner of persistent settings and listeners. UI and tray only exchange commands and snapshots.
+use async_channel::{Receiver, Sender};
+use pagalink_contracts::{wire::*, *};
+use pagalink_core::{
+    Engine, Entrances, LocalAuth, LocalNetworks, ProfileStatus, Router, SessionUpdate,
+};
+use pagalink_platform::{Network, Store};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    thread,
+    time::Duration,
+};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior, interval},
+};
+
+pub(crate) mod logs;
+mod terminal;
+
+#[cfg(test)]
+pub(crate) fn ready_status(
+    profile: Uuid,
+    revision: u64,
+    resources: Vec<Resource>,
+) -> ProfileStatus {
+    ProfileStatus {
+        id: SessionId {
+            profile,
+            boot: profile,
+            generation: 1,
+        },
+        phase: Phase::Ready,
+        error: None,
+        last_grants: resources.len(),
+        synced_at: Some(now()),
+        snapshot: Some(Arc::new(Snapshot {
+            revision,
+            refresh_epoch: 0,
+            resources,
+        })),
+        challenge: None,
+        authenticated: true,
+        login_path: None,
+        opened: 0,
+        last_tcp: None,
+        derp_retry: None,
+        idle_check: None,
+        idle_schedule: None,
+        flows: 0,
+        sent: 0,
+        received: 0,
+        peak_queued: 0,
+        pid: None,
+        plugin_version: None,
+        attempts: 0,
+        since: None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificateDecision {
+    Cancel,
+    Once,
+    Remember,
+}
+
+pub struct LoginInput {
+    pub version: u64,
+    pub username: String,
+    pub password: Secret,
+    pub auto_connect: bool,
+    pub realm: Option<String>,
+    pub approval: Option<(GatewayCertificate, bool)>,
+}
+
+pub enum Action {
+    Save(u64, Settings),
+    Start {
+        profile: Uuid,
+        // A manually entered password may only be used with the exact
+        // settings revision visible when the login form was opened.
+        password: Option<Box<LoginInput>>,
+        remember: bool,
+    },
+    Stop(Uuid),
+    StopAll,
+    Answer(SessionId, Uuid, Secret),
+    Certificate {
+        session: SessionId,
+        question: Uuid,
+        sha256: [u8; 32],
+        version: u64,
+        decision: CertificateDecision,
+    },
+    NodeCertificate {
+        session: SessionId,
+        question: Uuid,
+        sha256: [u8; 32],
+        version: u64,
+        decision: CertificateDecision,
+    },
+    Forget(Uuid),
+    Refresh(SessionId),
+    CheckGateway {
+        profile: Uuid,
+        version: u64,
+        approved: Option<GatewayCertificate>,
+        reply: Sender<Result<GatewayInfo>>,
+    },
+    CheckMapping {
+        entry: Uuid,
+        session: SessionId,
+        revision: u64,
+    },
+    CheckPath {
+        bound: Option<Uuid>,
+        session: SessionId,
+        revision: u64,
+        target: Target,
+        reply: Sender<Result<Duration>>,
+    },
+    RetryPorts,
+    RetryTunnel,
+    ReadPluginVersions,
+    TunnelService(pagalink_tun::ServiceAction),
+    VerifyDemo([SessionId; 2]),
+}
+#[derive(Clone, Copy)]
+pub struct DemoTest {
+    pub pair: [SessionId; 2],
+    pub outcome: Option<Result<Duration>>,
+}
+#[derive(Clone)]
+pub struct Check {
+    id: Uuid,
+    session: SessionId,
+    revision: u64,
+    pub outcome: Option<Result<Duration>>,
+    pub when: Instant,
+}
+struct Checked {
+    entry: Uuid,
+    id: Uuid,
+    result: Result<Duration>,
+}
+#[derive(Default, Clone)]
+pub struct PluginInventory {
+    pub versions: HashMap<&'static str, Result<PluginBuild>>,
+    pub reading: bool,
+    pub read_at: Option<u64>,
+}
+impl PluginInventory {
+    pub fn available(&self) -> usize {
+        self.versions.values().filter(|v| v.is_ok()).count()
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct View {
+    pub config: Settings,
+    pub version: u64,
+    pub plugins: Arc<PluginInventory>,
+    pub sessions: HashMap<Uuid, ProfileStatus>,
+    pub local: LocalNetworks,
+    pub node_question: Option<pagalink_core::NodeQuestion>,
+    pub conflicts: Arc<pagalink_core::route::Conflicts>,
+    pub tun: pagalink_tun::Status,
+    pub service: pagalink_tun::ServiceState,
+    pub saved: HashSet<Uuid>,
+    pub resumable: HashSet<Uuid>,
+    pub terminal_only: HashSet<Uuid>,
+    pub ports: HashMap<Uuid, Fault>,
+    pub socks: HashMap<Uuid, Arc<LocalAuth>>,
+    pub checks: HashMap<Uuid, Check>,
+    pub demo_test: Option<DemoTest>,
+    pub start_errors: HashMap<Uuid, Fault>,
+    pub temporary: bool,
+    pub log_root: PathBuf,
+    pub log_error: bool,
+    // Keep the dispatch result if the input timer expires, scoped to this
+    // login only. An unrelated project or a later login cannot inherit it.
+    last_sms: HashMap<SessionId, String>,
+    pub notice: Option<(u64, String)>,
+    pub stopped: bool,
+}
+impl View {
+    pub fn live_routes(&self) -> impl Iterator<Item = (&Profile, &Resource)> {
+        self.config.profiles.iter().flat_map(|p| {
+            self.sessions
+                .get(&p.id)
+                .filter(|s| s.phase == Phase::Ready)
+                .and_then(|s| s.snapshot.as_ref())
+                .into_iter()
+                .flat_map(|s| &s.resources)
+                .map(move |r| (p, r))
+        })
+    }
+    pub fn live_route_count(&self) -> usize {
+        self.config
+            .profiles
+            .iter()
+            .filter_map(|p| {
+                self.sessions
+                    .get(&p.id)
+                    .filter(|s| s.phase == Phase::Ready)
+                    .and_then(|s| s.snapshot.as_ref())
+                    .map(|s| s.resources.len())
+            })
+            .sum()
+    }
+    pub fn update_conflicts(&mut self) {
+        if let Ok(router) = Router::compile(&self.config) {
+            // Keep the published list intact for explicit mappings. Only
+            // automatic candidates participate in preference conflicts.
+            let mut remote = Vec::new();
+            let mut entries = Vec::new();
+            for (p, r) in self.live_routes() {
+                if let Pattern::Network(net) = r.pattern
+                    && self.local.overlaps(p.protocol, &r.pattern)
+                {
+                    remote.extend(self.local.remote_ranges(net).into_iter().map(|(a, b)| {
+                        (
+                            p.id,
+                            Resource {
+                                pattern: Pattern::Range(a, b),
+                                ..r.clone()
+                            },
+                        )
+                    }));
+                } else {
+                    entries.push((p.id, r));
+                }
+            }
+            let report = router.conflicts(
+                entries
+                    .into_iter()
+                    .chain(remote.iter().map(|(id, r)| (*id, r))),
+            );
+            self.conflicts = Arc::new(report);
+        }
+    }
+    pub fn can_connect(&self, id: Uuid) -> bool {
+        (self.saved.contains(&id)
+            || self.resumable.contains(&id)
+            || self.terminal_only.contains(&id))
+            && !self.sessions.get(&id).is_some_and(|s| {
+                matches!(
+                    s.error,
+                    Some(
+                        Fault::RealmChanged
+                            | Fault::PasswordRequired
+                            | Fault::Authentication
+                            | Fault::RelayAuth
+                            | Fault::TailnetExpired
+                    )
+                )
+            })
+    }
+    pub fn demo_pair(&self) -> Option<[SessionId; 2]> {
+        let ready = |protocol| {
+            let profile = self
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.protocol == protocol && self.phase(p.id) == Phase::Ready)?;
+            Some(self.sessions.get(&profile.id)?.id)
+        };
+        Some([ready(Protocol::DemoA)?, ready(Protocol::DemoB)?])
+    }
+
+    pub fn phase(&self, id: Uuid) -> Phase {
+        self.sessions.get(&id).map_or(Phase::Offline, |s| s.phase)
+    }
+    pub fn unified_status(&self) -> String {
+        use pagalink_tun::Status;
+        if cfg!(target_os = "macos") {
+            let mode = match self.tun {
+                Status::Off
+                    if self.config.tunnel_enabled
+                        && self.service != pagalink_tun::ServiceState::Ready =>
+                {
+                    "等待组件就绪"
+                }
+                Status::Off if self.config.tunnel_enabled => "启动中",
+                Status::Off => "未启用",
+                Status::Authorizing => "正在检查网络",
+                Status::Running => "已启用  ·  仅 VPN 流量",
+                Status::Full => "已启用  ·  全部流量",
+                Status::Fallback(_) => "已回退到仅 VPN 流量",
+                Status::Failed(_) => "启动失败",
+            };
+            return format!("虚拟网卡{mode}");
+        }
+        let Some(entry) = self
+            .config
+            .entries
+            .iter()
+            .find(|e| e.kind.profile().is_none())
+        else {
+            return "本机代理等待配置端口".into();
+        };
+        let state = if self.ports.contains_key(&entry.id) {
+            "端口绑定失败"
+        } else if self.socks.contains_key(&entry.id) {
+            "已启用"
+        } else if entry.enabled {
+            "启动中"
+        } else {
+            "未启用"
+        };
+        format!("本机代理{state}  ·  127.0.0.1:{}", entry.port)
+    }
+    pub fn connection_error(&self, id: Uuid) -> Option<String> {
+        if let Some(err) = self.start_errors.get(&id) {
+            return Some(err.to_string());
+        }
+        let session = self.sessions.get(&id)?;
+        self.session_error(session)
+    }
+    fn session_error(&self, session: &ProfileStatus) -> Option<String> {
+        let err = session.error?;
+        if self
+            .config
+            .profiles
+            .iter()
+            .any(|p| p.id == session.id.profile && p.protocol == Protocol::FortiClient)
+        {
+            let message = match (session.authenticated, err) {
+                (false, Fault::GatewayTransfer | Fault::Network) => {
+                    "未能读完 FortiClient 登录响应，请核对 SSL VPN 网关地址和端口。"
+                }
+                (true, Fault::GatewayTransfer | Fault::Network) => {
+                    "FortiClient 已通过认证，但与 SSL VPN 网关的通信中断。"
+                }
+                (true, Fault::ResourceResponse) => {
+                    "FortiClient 已通过认证，但未能读取有效的 SSL VPN 隧道配置。"
+                }
+                (true, Fault::TunnelSetup) => {
+                    "FortiClient 已通过认证，但 IPv4 隧道未就绪，请检查地址分配和 PPP 配置。"
+                }
+                _ => return Some(err.to_string()),
+            };
+            return Some(message.into());
+        }
+        if err == Fault::GatewayTimeout && session.authenticated && session.last_grants > 0 {
+            return Some(
+                "登录后检查会话或刷新授权时网关请求超时，请检查原网络出口和网关连接。".into(),
+            );
+        }
+        Some(err.to_string())
+    }
+    pub fn attempt(s: &ProfileStatus) -> String {
+        let login = match s.login_path {
+            Some(LoginPath::Restored) => "已恢复上次会话",
+            Some(LoginPath::GatewaySession) => "网关已签发新会话，未提交密码",
+            Some(LoginPath::Password) => "账号密码登录",
+            Some(LoginPath::SmsVerified) => "已完成短信验证",
+            None if s.authenticated => "认证已完成",
+            None => "认证未完成",
+        };
+        let policy = if s.last_grants == 0 && s.phase == Phase::Ready {
+            "未获取到 TCP 路由".into()
+        } else if s.last_grants == 0 {
+            "通道未就绪".into()
+        } else {
+            format!("已加载 {} 项授权", s.last_grants)
+        };
+        format!(
+            "最近一次登录  ·  {login}  ·  {policy}  ·  成功建立 {} 次 TCP",
+            s.opened
+        )
+    }
+
+    /// A redacted receipt for troubleshooting. Don't include gateway text,
+    /// credentials, the recipient, or a linkable device / challenge ID.
+    fn sms_receipt(s: &ProfileStatus) -> Option<String> {
+        let q = s.challenge.as_ref()?;
+        let ChallengeKind::ATrustSms {
+            custom,
+            previous,
+            status,
+        } = q.kind
+        else {
+            return None;
+        };
+        let channel = if custom {
+            "自定义短信"
+        } else {
+            "标准短信"
+        };
+        let result = if previous {
+            "上次验证码仍有效"
+        } else {
+            "网关已受理，送达未知"
+        };
+        let timestamp = time::OffsetDateTime::from_unix_timestamp(
+            q.expires_at.saturating_sub(CODE_TTL).try_into().ok()?,
+        )
+        .ok()?;
+        Some(format!(
+            "{channel}  ·  HTTP {status}  ·  {result}  ·  {} {:02}:{:02}:{:02} UTC",
+            timestamp.date(),
+            timestamp.hour(),
+            timestamp.minute(),
+            timestamp.second()
+        ))
+    }
+
+    pub fn report(&self) -> String {
+        let mut text = format!(
+            "PagaLink {}  {} / {}\n",
+            crate::version_label(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        for (index, p) in self.config.profiles.iter().enumerate() {
+            let s = self.sessions.get(&p.id);
+            text.push_str(&format!(
+                "项目 {}  {}  {}  ↑ {} B  ↓ {} B  {}\n",
+                index + 1,
+                p.protocol.label(),
+                self.phase_label(p.id),
+                s.map_or(0, |s| s.sent),
+                s.map_or(0, |s| s.received),
+                self.connection_error(p.id).unwrap_or_default()
+            ));
+            if let Some(s) = s {
+                if let Some(version) = &s.plugin_version {
+                    text.push_str(&format!(
+                        "会话插件 {} {}  IPC {}\n",
+                        p.protocol.plugin().id,
+                        version.version,
+                        version.ipc
+                    ));
+                }
+                text.push_str(&format!(
+                    "{}  ·  重连 {} 次\n",
+                    Self::attempt(s),
+                    s.attempts
+                ));
+                if let Some(receipt) = self.last_sms.get(&s.id) {
+                    text.push_str(receipt);
+                    text.push('\n');
+                }
+                if let Some(retry) = s.derp_retry {
+                    text.push_str(&retry.to_string());
+                    text.push('\n');
+                }
+            }
+        }
+        text.push_str(&format!(
+            "入口异常 {}  归属规则 {}\n",
+            self.ports.len(),
+            self.config.rules.len()
+        ));
+        text
+    }
+}
+#[derive(Clone)]
+pub struct Client {
+    sender: Sender<Action>,
+    wake_tx: Sender<()>,
+    wake_rx: Receiver<()>,
+    tick_needed: Arc<std::sync::atomic::AtomicBool>,
+    data: Arc<RwLock<Arc<View>>>,
+    pub engine: Engine,
+}
+impl Client {
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn for_test(config: Settings) -> (Self, Receiver<Action>) {
+        let (sender, rx) = async_channel::bounded(64);
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let engine = Engine::new(&config).unwrap();
+        let data = Arc::new(RwLock::new(Arc::new(View {
+            config,
+            service: pagalink_tun::ServiceState::Ready,
+            ..View::default()
+        })));
+        (
+            Self {
+                sender,
+                wake_tx,
+                wake_rx,
+                tick_needed: Arc::default(),
+                data,
+                engine,
+            },
+            rx,
+        )
+    }
+    #[cfg(test)]
+    pub fn test_resumable(&self, id: Uuid, saved: bool) {
+        let mut view = self.data.write().unwrap();
+        let v = Arc::make_mut(&mut view);
+        if saved {
+            v.resumable.insert(id);
+        } else {
+            v.resumable.remove(&id);
+        }
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_networks(&self, local: LocalNetworks) {
+        self.engine.set_local_networks(local.clone(), false);
+        let mut view = self.data.write().unwrap();
+        let v = Arc::make_mut(&mut view);
+        v.local = local;
+        v.update_conflicts();
+    }
+    #[cfg(test)]
+    pub fn test_terminal_only(&self, id: Uuid) {
+        Arc::make_mut(&mut self.data.write().unwrap())
+            .terminal_only
+            .insert(id);
+    }
+    #[cfg(test)]
+    pub fn apply_test_save(&self, version: u64, config: Settings) {
+        self.engine.configure(&config).unwrap();
+        let mut view = self.data.write().unwrap();
+        assert_eq!(version, view.version);
+        let v = Arc::make_mut(&mut view);
+        v.config = config;
+        v.version += 1;
+        v.update_conflicts();
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_status(&self, status: ProfileStatus) {
+        let mut view = self.data.write().unwrap();
+        let v = Arc::make_mut(&mut view);
+        if let Some(receipt) = View::sms_receipt(&status) {
+            v.last_sms.insert(status.id, receipt);
+        }
+        v.sessions.insert(status.id.profile, status);
+        v.update_conflicts();
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_node_question(&self, q: Option<pagalink_core::NodeQuestion>) {
+        Arc::make_mut(&mut self.data.write().unwrap()).node_question = q;
+    }
+    #[cfg(any(
+        all(test, target_os = "macos"),
+        all(feature = "visual-check", debug_assertions)
+    ))]
+    pub fn test_tunnel(&self, status: pagalink_tun::Status) {
+        Arc::make_mut(&mut self.data.write().unwrap()).tun = status;
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_service(&self, status: pagalink_tun::ServiceState) {
+        Arc::make_mut(&mut self.data.write().unwrap()).service = status;
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_plugins(&self, plugins: Arc<PluginInventory>) {
+        Arc::make_mut(&mut self.data.write().unwrap()).plugins = plugins;
+    }
+    pub fn view(&self) -> Arc<View> {
+        self.data.read().unwrap().clone()
+    }
+    pub fn updates(&self) -> Receiver<()> {
+        self.wake_rx.clone()
+    }
+    pub fn wake_sender(&self) -> Sender<()> {
+        self.wake_tx.clone()
+    }
+    pub fn wake(&self) {
+        let _ = self.wake_tx.try_send(());
+    }
+    pub fn set_tick_needed(&self, needed: bool) {
+        if self
+            .tick_needed
+            .swap(needed, std::sync::atomic::Ordering::AcqRel)
+            != needed
+            && needed
+        {
+            self.wake();
+        }
+    }
+    pub fn tick_needed(&self) -> bool {
+        self.tick_needed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn send(&self, cmd: Action) -> Result<()> {
+        self.sender.try_send(cmd).map_err(|_| Fault::Busy)
+    }
+    pub fn quit(&self) {
+        self.sender.close();
+        self.wake();
+    }
+}
+
+pub struct Backend {
+    pub client: Client,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// The macOS desktop uses utun directly. Strip even enabled legacy SOCKS
+/// entries before synchronization; do not probe or reserve a fallback port.
+pub(crate) fn prepare_entries(config: &mut Settings) {
+    if cfg!(target_os = "macos") {
+        config
+            .entries
+            .retain(|e| matches!(e.kind, EntryKind::Forward { .. }));
+        return;
+    }
+    let mut has_unified = false;
+    config.entries.retain(|e| match e.kind {
+        EntryKind::Forward { .. } => true,
+        EntryKind::Socks { profile: None } if !has_unified => {
+            has_unified = true;
+            true
+        }
+        EntryKind::Socks { .. } => false,
+    });
+    if !has_unified
+        && let Ok(port) =
+            pagalink_core::suggest_unified_port(config, pagalink_core::DEFAULT_UNIFIED_PORT, None)
+    {
+        let mut entry = Entry::socks(None, port);
+        entry.enabled = false;
+        config.entries.push(entry);
+    }
+}
+
+/// Older builds could persist local test projects. Exclude them before
+/// opening listeners, without writing to the user's store at startup.
+fn live_settings(mut config: Settings) -> Result<Settings> {
+    let mut removed = HashSet::new();
+    config.profiles.retain(|p| {
+        if p.protocol.is_demo() {
+            removed.insert(p.id);
+            return false;
+        }
+        true
+    });
+    config
+        .entries
+        .retain(|e| e.kind.profile().is_none_or(|id| !removed.contains(&id)));
+    config.rules.retain(|r| !removed.contains(&r.profile));
+    for p in &mut config.profiles {
+        p.gateway = p.address()?.to_string();
+    }
+    prepare_entries(&mut config);
+    Ok(config)
+}
+
+impl Backend {
+    pub fn start(
+        store: Store,
+        temporary: Option<tempfile::TempDir>,
+        directory: &Path,
+    ) -> Result<Self> {
+        let mut config = store.load()?;
+        let config = if temporary.is_none() {
+            live_settings(config)?
+        } else {
+            prepare_entries(&mut config);
+            config
+        };
+        let passwords = store.passwords();
+        let sessions = store.sessions();
+        let engine = Engine::new(&config)?
+            .with_certificate_prompts()
+            .with_session_source(Arc::new(move |id| sessions.get(id)))
+            .with_password_source(Arc::new(move |id| passwords.get(id)));
+        let (sender, rx) = async_channel::bounded(64);
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let view = View {
+            config,
+            log_root: directory.join("logs"),
+            temporary: temporary.is_some(),
+            ..Default::default()
+        };
+        let data = Arc::new(RwLock::new(Arc::new(view.clone())));
+        let client = Client {
+            sender,
+            wake_tx: wake_tx.clone(),
+            wake_rx,
+            tick_needed: Arc::default(),
+            data: data.clone(),
+            engine: engine.clone(),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .map_err(|_| Fault::ProcessLost)?;
+        let mut worker = Worker {
+            store,
+            logs: logs::Journal::default(),
+            view,
+            engine,
+            entries: Entrances::default(),
+            tunnel: pagalink_tun::Controller::default(),
+            service_jobs: JoinSet::new(),
+            plugin_jobs: JoinSet::new(),
+            data,
+            wake: wake_tx.clone(),
+            credentials_dirty: true,
+            remember: HashMap::new(),
+            checks: JoinSet::new(),
+            login_checks: JoinSet::new(),
+            demo_tests: JoinSet::new(),
+            sequence: 0,
+        };
+        let handle = thread::Builder::new()
+            .name("pagalink-control".into())
+            .spawn(move || {
+                runtime.block_on(worker.run(rx));
+                runtime.shutdown_timeout(Duration::from_secs(1));
+                // AppKit can exit the process inside quit(). Drop the lock and temporary
+                // database before advertising shutdown to the UI, including on Windows.
+                let data = worker.data.clone();
+                drop(worker);
+                drop(temporary);
+                Arc::make_mut(&mut data.write().unwrap()).stopped = true;
+                let _ = wake_tx.try_send(());
+            })
+            .map_err(|_| Fault::ProcessLost)?;
+        Ok(Self {
+            client,
+            thread: Some(handle),
+        })
+    }
+    pub fn join(&mut self) {
+        self.client.quit();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Fixed mappings and background checks must not inherit a different VPN identity.
+fn invalidate_entries(previous: &Settings, next: &mut Settings) {
+    next.idle_targets
+        .retain(|id, _| next.profiles.iter().any(|p| p.id == *id));
+    for p in &mut next.profiles {
+        // Ordinary edits can remove exceptions but can never create or
+        // transfer one, including when switching account or gateway trust.
+        p.node_certificates.retain(|cert| {
+            previous
+                .profiles
+                .iter()
+                .any(|old| old.id == p.id && old.node_certificates.contains(cert))
+        });
+        if !previous.profiles.iter().any(|old| old.same_login(p)) {
+            p.node_certificates.clear();
+        }
+        if previous.profiles.iter().any(|old| {
+            if old.id != p.id {
+                return false;
+            }
+            let mut original = old.clone();
+            // The first account assigned to a new project has no
+            // earlier VPN session or local user to revoke.
+            if original.username.is_empty() {
+                original.username.clone_from(&p.username);
+                if !original.realm_selected && original.realm.is_empty() {
+                    original.realm.clone_from(&p.realm);
+                    original.realm_selected = p.realm_selected;
+                }
+                if let Some(pin) = &p.certificate
+                    && let Ok(upgraded) = pin.confirmed_profile(&original)
+                    && upgraded.address() == p.address()
+                {
+                    original.gateway = upgraded.gateway;
+                }
+            }
+            !original.same_identity(p)
+        }) {
+            next.idle_targets.remove(&p.id);
+            next.rules.retain(|r| {
+                r.profile != p.id
+                    || !matches!(r.kind, RuleKind::Manual | RuleKind::Preferred { .. })
+            });
+            for entry in next
+                .entries
+                .iter_mut()
+                .filter(|e| e.kind.profile() == Some(p.id))
+            {
+                entry.enabled = false;
+            }
+        }
+    }
+}
+
+struct Worker {
+    store: Store,
+    logs: logs::Journal,
+    view: View,
+    engine: Engine,
+    entries: Entrances,
+    tunnel: pagalink_tun::Controller,
+    service_jobs: JoinSet<(pagalink_tun::ServiceState, Option<&'static str>)>,
+    plugin_jobs: JoinSet<(&'static str, Result<PluginBuild>)>,
+    data: Arc<RwLock<Arc<View>>>,
+    wake: Sender<()>,
+    credentials_dirty: bool,
+    remember: HashMap<Uuid, (SessionId, Secret)>,
+    checks: JoinSet<Checked>,
+    login_checks: JoinSet<Option<(Uuid, logs::Probe)>>,
+    demo_tests: JoinSet<DemoTest>,
+    sequence: u64,
+}
+impl Worker {
+    async fn sample_network(&self, previous: &mut Option<Network>) -> Result<()> {
+        let sample = tokio::task::spawn_blocking(Network::read)
+            .await
+            .ok()
+            .flatten()
+            .ok_or(Fault::Network)?;
+        let local = LocalNetworks::attached(sample.local_interfaces());
+        let changed = Network::changed(previous, Some(sample));
+        self.engine.set_local_networks(local, changed);
+        Ok(())
+    }
+    fn notice(&mut self, s: impl Into<String>) {
+        self.sequence += 1;
+        self.view.notice = Some((self.sequence, s.into()));
+    }
+    fn warn_vault_cleanup(&mut self) {
+        if self.store.cleanup_pending() {
+            self.notice("旧凭据已停用。系统凭据库尚未完成清理，下次启动时将重试。");
+        }
+    }
+    async fn run(&mut self, rx: Receiver<Action>) {
+        let mut engine_events = self.engine.subscribe();
+        let mut stats_tick = interval(Duration::from_millis(500));
+        stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut idle_tick = interval(Duration::from_secs(2));
+        idle_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut interfaces = interval(Duration::from_secs(3));
+        interfaces.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut maintenance = interval(Duration::from_secs(60));
+        maintenance.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut previous = None;
+        if cfg!(target_os = "macos") && !self.view.temporary {
+            self.service_jobs.spawn(pagalink_tun::manage_service(
+                pagalink_tun::ServiceAction::Check,
+            ));
+        } else {
+            self.view.service = pagalink_tun::ServiceState::Unavailable;
+        }
+        self.bind().await;
+        self.warn_vault_cleanup();
+        self.engine.controller_tick();
+        self.publish();
+        loop {
+            let action = tokio::select! {
+                biased;
+                cmd=rx.recv()=>match cmd {Err(_)=>break,Ok(a)=>Some(a)},
+                Some(result)=self.plugin_jobs.join_next()=>{
+                    let plugins = Arc::make_mut(&mut self.view.plugins);
+                    if let Ok((id, version)) = result {
+                        plugins.versions.insert(id, version);
+                    }
+                    if self.plugin_jobs.is_empty() {
+                        plugins.reading = false;
+                        plugins.read_at = Some(now());
+                    }
+                    self.publish();
+                    continue;
+                }
+                Some(result)=self.service_jobs.join_next()=>{
+                    let (state, error) = result.unwrap_or((pagalink_tun::ServiceState::Unavailable,Some("虚拟网卡组件检查失败")));
+                    self.view.service = state;
+                    if let Some(message) = error {
+                        self.notice(message);
+                    }
+                    self.sync_tunnel().await;
+                    self.publish();
+                    continue;
+                }
+                Some(res)=self.demo_tests.join_next()=>{
+                    self.view.demo_test=res.ok();
+                    self.publish();
+                    continue;
+                }
+                Some(result)=self.login_checks.join_next()=>{
+                    self.logs.pending = result.ok().flatten();
+                    self.publish();
+                    continue;
+                }
+                Some(res)=self.checks.join_next()=>{
+                    if let Ok(result) = res
+                        && let Some(check) = self.view.checks.get_mut(&result.entry)
+                        && result.id == check.id {
+                        check.outcome=Some(result.result);
+                        check.when=Instant::now();
+                        self.logs.pending = Some((check.session.profile, logs::Probe::Mapping(result.result)));
+                    }
+                    self.publish();
+                    continue;
+                }
+                changed=engine_events.changed()=>{
+                    if changed.is_err() {
+                        continue;
+                    }
+                    None
+                }
+                _=self.tunnel.changed()=>None,
+                _=maintenance.tick()=>{
+                    // Retire old days even when every VPN is offline.
+                    if self.logs.maintenance_due(now()) {
+                        self.publish();
+                    }
+                    continue;
+                }
+                _=interfaces.tick()=>{
+                    if self.view.config.profiles.iter().any(|p| !p.protocol.is_demo() && self.view.phase(p.id).active()) {
+                        // Keep the last successful sample on a transient OS read error.
+                        let _ = self.sample_network(&mut previous).await;
+                    } else {
+                        previous = None;
+                        continue;
+                    }
+                    None
+                }
+                _=stats_tick.tick()=>{
+                    if !self.view.sessions.values().any(|s| s.phase.active())
+                        && !self.view.config.tunnel_enabled
+                        && self.view.tun == pagalink_tun::Status::Off
+                    {
+                        continue;
+                    }
+                    None
+                }
+                _=idle_tick.tick()=>None,
+            };
+            self.engine.controller_tick();
+            if let Some(action) = action {
+                let starting = if let Action::Start { profile, .. } = &action {
+                    self.view.start_errors.remove(profile);
+                    Some(*profile)
+                } else {
+                    None
+                };
+                // A first tailnet snapshot may arrive before the next 3 s tick.
+                // Establish LAN protection before handing over a registration key.
+                let starts_node = starting.is_some_and(|id| {
+                    self.view
+                        .config
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == id && p.protocol == Protocol::Tailscale)
+                });
+                let result = if starts_node && self.sample_network(&mut previous).await.is_err() {
+                    Err(Fault::Network)
+                } else {
+                    self.handle(action).await
+                };
+                if let Err(e) = result {
+                    if let Some(id) = starting {
+                        self.view.start_errors.insert(id, e);
+                    }
+                    self.notice(e.to_string());
+                }
+            } else if self.engine.statuses() == self.view.sessions
+                && self.engine.local_networks() == self.view.local
+                && self.tunnel.status() == self.view.tun
+                && self.engine.node_question() == self.view.node_question
+            {
+                continue;
+            }
+            self.publish();
+        }
+        self.plugin_jobs.shutdown().await;
+        self.service_jobs.shutdown().await;
+        self.tunnel.stop().await;
+        self.checks.shutdown().await;
+        self.login_checks.shutdown().await;
+        self.demo_tests.shutdown().await;
+        self.entries.shutdown().await;
+        // Drain any last session update before the engine revokes its slots.
+        self.publish();
+        self.engine.shutdown().await;
+        self.remember.clear();
+        self.publish();
+    }
+    async fn bind(&mut self) {
+        if let Err(err) = self
+            .entries
+            .synchronize(&self.view.config, &self.engine)
+            .await
+        {
+            self.notice(err.to_string());
+        }
+        self.view.ports.clear();
+        self.view.socks.clear();
+        let mut moved = Vec::new();
+        let mut unsaved = false;
+        for e in &mut self.view.config.entries {
+            if let Some(port) = self.entries.bound_port(e.id)
+                && e.port != port
+            {
+                let old = std::mem::replace(&mut e.port, port);
+                unsaved |= self.store.save_unified_port(e, old).is_err();
+                moved.push((old, port));
+            }
+            if let Some(err) = self.entries.error(e.id) {
+                self.view.ports.insert(e.id, err);
+            }
+            if let Some(auth) = self.entries.auth(e.id) {
+                self.view.socks.insert(e.id, auth);
+            }
+        }
+        // A saved port may have been taken between launches or after the
+        // editor preview. Show and persist the port of the live listener.
+        if let Some((old, port)) = moved.first() {
+            self.view.version += 1;
+            let suffix = if unsaved {
+                "，有新端口暂未保存"
+            } else {
+                ""
+            };
+            self.notice(if moved.len() == 1 {
+                format!("端口 {old} 已占用，本机代理已改用 127.0.0.1:{port}{suffix}")
+            } else {
+                format!(
+                    "有 {} 个端口已占用，请在连接概览中查看新端口{suffix}",
+                    moved.len()
+                )
+            });
+        }
+        self.sync_tunnel().await;
+    }
+    async fn sync_tunnel(&mut self) {
+        let enabled = cfg!(target_os = "macos")
+            && !self.view.temporary
+            && self.view.config.tunnel_enabled
+            && self.view.service == pagalink_tun::ServiceState::Ready;
+        if enabled {
+            self.tunnel
+                .start(&self.engine, &self.view.config, &self.engine.statuses());
+        } else {
+            self.tunnel.stop().await;
+        }
+    }
+    async fn save_settings(&mut self, version: u64, mut config: Settings) -> Result<()> {
+        if version != self.view.version {
+            return Err(Fault::Stale);
+        }
+        if !self.view.temporary && config.profiles.iter().any(|p| p.protocol.is_demo()) {
+            return Err(Fault::InvalidProfile);
+        }
+        prepare_entries(&mut config);
+        invalidate_entries(&self.view.config, &mut config);
+        Router::compile(&config)?;
+        self.login_checks.shutdown().await;
+        for p in &self.view.config.profiles {
+            if !config.profiles.contains(p) {
+                self.remember.remove(&p.id);
+                self.engine.disconnect(p.id).await;
+            }
+        }
+        self.store.save(&config)?;
+        self.engine.configure(&config)?;
+        self.view.checks.retain(|id, _| {
+            self.view
+                .config
+                .entries
+                .iter()
+                .any(|e| e.id == *id && config.entries.contains(e))
+        });
+        self.view.start_errors.clear();
+        self.view.config = config;
+        self.view.version += 1;
+        self.bind().await;
+        self.warn_vault_cleanup();
+        Ok(())
+    }
+    async fn handle(&mut self, cmd: Action) -> Result<()> {
+        match cmd {
+            Action::Save(version, config) => self.save_settings(version, config).await?,
+            Action::Start {
+                profile,
+                password,
+                remember,
+            } => {
+                let cfg = self
+                    .view
+                    .config
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile)
+                    .cloned()
+                    .ok_or(Fault::InvalidProfile)?;
+                if self
+                    .engine
+                    .status(profile)
+                    .is_some_and(|s| s.phase.active())
+                {
+                    return Err(Fault::Busy);
+                }
+                let explicitly_entered = password.is_some();
+                let mut resume = None;
+                let mut once = None;
+                let password = match password {
+                    Some(input) if input.version == self.view.version => {
+                        let LoginInput {
+                            version,
+                            username,
+                            password: value,
+                            auto_connect: auto,
+                            realm,
+                            approval,
+                        } = *input;
+                        if cfg.protocol.is_demo()
+                            || (cfg.protocol.uses_key() && cfg.username != username)
+                            || (cfg.protocol == Protocol::Tailscale && remember)
+                            || (auto
+                                && (self.view.temporary
+                                    || (!cfg.protocol.plugin().capabilities.resume && !remember)))
+                            || Profile::username_error(&username).is_some()
+                            || value.expose().is_empty()
+                            || value.expose().len() > 4096
+                        {
+                            return Err(Fault::Authentication);
+                        }
+                        let mut next = cfg.clone();
+                        if let Some(domain) = realm {
+                            next.realm = domain;
+                            next.realm_selected = true;
+                        }
+                        next.username = username;
+                        next.auto_connect = auto;
+                        if let Some((cert, remember_cert)) = approval {
+                            if cert.not_after <= now() {
+                                return Err(Fault::CertificateTime);
+                            }
+                            let confirmed = cert.confirmed_profile(&next)?;
+                            if remember_cert {
+                                next = confirmed;
+                            } else {
+                                once = Some(cert);
+                            }
+                        }
+                        next.validate_login()?;
+                        if auto
+                            && next.protocol == Protocol::ATrust
+                            && next.same_login(&cfg)
+                            && once.is_none()
+                            && !self.view.temporary
+                        {
+                            resume = self.store.terminal_login(profile)?;
+                        }
+                        if next != cfg {
+                            let mut config = self.view.config.clone();
+                            let p = config
+                                .profiles
+                                .iter_mut()
+                                .find(|p| p.id == profile)
+                                .ok_or(Fault::Stale)?;
+                            *p = next;
+                            self.save_settings(version, config).await?;
+                        }
+                        value
+                    }
+                    Some(_) => return Err(Fault::Stale),
+                    None if cfg.protocol.is_demo() => Secret::new(""),
+                    None => {
+                        if self.view.temporary {
+                            return Err(Fault::Reauthenticate);
+                        }
+                        let (stored, session) = self.engine.stored_login(&cfg)?;
+                        resume = session;
+                        stored
+                    }
+                };
+                let keep = (explicitly_entered
+                    && remember
+                    && !cfg.protocol.is_demo()
+                    && !self.view.temporary)
+                    .then(|| Secret::new(password.expose()));
+                if explicitly_entered {
+                    // Retire the previous session immediately. A failed login
+                    // never replaces an opted-in password for the same account.
+                    if resume.is_some() {
+                        if keep.is_none() {
+                            self.store.forget_password(profile)?;
+                        }
+                    } else if keep.is_some() && cfg.protocol != Protocol::PagaGateway {
+                        self.store.forget_session(profile)?;
+                    } else {
+                        // An explicit relay-token rotation revokes the old
+                        // token, even if the new token is rejected.
+                        self.store.forget(profile)?;
+                    }
+                    self.credentials_dirty = true;
+                    self.warn_vault_cleanup();
+                }
+                let id = self
+                    .engine
+                    .connect_approved(profile, password, resume, once.as_ref())?;
+                if let Some(s) = keep {
+                    self.remember.insert(profile, (id, s));
+                }
+            }
+            Action::Answer(session, id, value) => self.engine.answer(session, id, value)?,
+            Action::NodeCertificate {
+                session,
+                question,
+                sha256,
+                version,
+                decision,
+            } => {
+                if version != self.view.version && decision != CertificateDecision::Cancel {
+                    return Err(Fault::Stale);
+                }
+                let confirmed = self.engine.decide_node_certificate(
+                    session,
+                    question,
+                    sha256,
+                    decision != CertificateDecision::Cancel,
+                )?;
+                if let (CertificateDecision::Remember, Some(cert)) = (decision, confirmed) {
+                    let mut config = self.view.config.clone();
+                    let profile = config
+                        .profiles
+                        .iter_mut()
+                        .find(|p| cert.applies_to(p))
+                        .ok_or(Fault::Stale)?;
+                    cert.remember(&mut profile.node_certificates);
+                    if self.store.save(&config).is_err() {
+                        self.notice("接入节点证书未能保存，仅本次 VPN 连接信任。");
+                    } else {
+                        self.engine.configure(&config)?;
+                        self.view.config = config;
+                        self.view.version += 1;
+                        self.warn_vault_cleanup();
+                    }
+                }
+            }
+            Action::Certificate {
+                session,
+                question,
+                sha256,
+                version,
+                decision,
+            } => {
+                if version != self.view.version && decision != CertificateDecision::Cancel {
+                    return Err(Fault::Stale);
+                }
+                let confirmed = self.engine.decide_certificate(
+                    session,
+                    question,
+                    sha256,
+                    decision != CertificateDecision::Cancel,
+                )?;
+                match (decision, confirmed) {
+                    (CertificateDecision::Cancel, None) => {
+                        self.remember.remove(&session.profile);
+                    }
+                    (CertificateDecision::Once, Some(_)) => {}
+                    (CertificateDecision::Remember, Some(profile)) => {
+                        // Saving a normal profile edit disconnects the session and
+                        // discards its pending password. Only commit the exact
+                        // identity already approved by this active session here.
+                        let mut config = self.view.config.clone();
+                        let current = config
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.id == session.profile)
+                            .ok_or(Fault::Stale)?;
+                        *current = profile;
+                        if self
+                            .store
+                            .save_confirmed_certificate(&config, session.profile)
+                            .is_err()
+                        {
+                            self.notice("证书未能保存，仅本次连接信任。下次连接将重新提示。");
+                        } else {
+                            self.engine.configure(&config)?;
+                            self.view.config = config;
+                            self.view.version += 1;
+                            self.warn_vault_cleanup();
+                        }
+                    }
+                    _ => return Err(Fault::Protocol),
+                }
+            }
+            Action::Stop(profile) => {
+                self.remember.remove(&profile);
+                self.engine.request_disconnect(profile);
+            }
+            Action::StopAll => {
+                self.remember.clear();
+                self.login_checks.shutdown().await;
+                for p in &self.view.config.profiles {
+                    self.engine.request_disconnect(p.id);
+                }
+            }
+            Action::CheckGateway {
+                profile,
+                version,
+                approved,
+                reply,
+            } => {
+                if version != self.view.version {
+                    let _ = reply.try_send(Err(Fault::Stale));
+                } else if self.login_checks.len() >= 2 {
+                    let _ = reply.try_send(Err(Fault::Busy));
+                } else {
+                    let engine = self.engine.clone();
+                    self.login_checks.spawn(async move {
+                        // Closing either the preview or the realm picker cancels the query.
+                        tokio::select! {
+                            biased;
+                            _ = reply.closed() => None,
+                            result = engine.check_gateway_with_certificate(profile,approved.as_ref()) => {
+                                let probe = logs::Probe::Gateway(result.as_ref().err().copied());
+                                let _ = reply.try_send(result);
+                                Some((profile, probe))
+                            }
+                        }
+                    });
+                }
+            }
+            Action::CheckPath {
+                bound,
+                session,
+                revision,
+                target,
+                reply,
+            } => {
+                if self.login_checks.len() >= 2 {
+                    let _ = reply.try_send(Err(Fault::Busy));
+                } else {
+                    let engine = self.engine.clone();
+                    self.login_checks.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = reply.closed() => None,
+                            result = engine.probe_path(bound, session, revision, target) => {
+                                let _ = reply.try_send(result);
+                                Some((session.profile, logs::Probe::Route { unified: bound.is_none(), result }))
+                            }
+                        }
+                    });
+                }
+            }
+            Action::CheckMapping {
+                entry,
+                session,
+                revision,
+            } => {
+                if self.checks.len() >= 16
+                    || self
+                        .view
+                        .checks
+                        .get(&entry)
+                        .is_some_and(|c| c.outcome.is_none())
+                {
+                    return Err(Fault::Busy);
+                }
+                let Some(EntryKind::Forward { profile, target }) = self
+                    .view
+                    .config
+                    .entries
+                    .iter()
+                    .find(|e| e.id == entry)
+                    .map(|e| &e.kind)
+                else {
+                    return Err(Fault::InvalidTarget);
+                };
+                if *profile != session.profile {
+                    return Err(Fault::Stale);
+                }
+                let target = target.clone();
+                let engine = self.engine.clone();
+                let id = Uuid::new_v4();
+                self.view.checks.insert(
+                    entry,
+                    Check {
+                        id,
+                        session,
+                        revision,
+                        outcome: None,
+                        when: Instant::now(),
+                    },
+                );
+                self.checks.spawn(async move {
+                    Checked {
+                        entry,
+                        id,
+                        result: engine.probe(session, revision, target).await,
+                    }
+                });
+            }
+            Action::Refresh(session) => self.engine.refresh(session)?,
+            Action::Forget(profile) => {
+                self.remember.remove(&profile);
+                self.store.forget(profile)?;
+                self.credentials_dirty = true;
+                self.engine.stop_saving_session(profile);
+                if self.store.cleanup_pending() {
+                    self.warn_vault_cleanup();
+                } else {
+                    self.notice("已移除此项目保存的登录凭据和会话");
+                }
+            }
+            Action::RetryPorts => self.bind().await,
+            Action::ReadPluginVersions => {
+                // At most one local handshake and Stop per registered type.
+                // These probes never open a profile, change routes or replace a session.
+                if self.plugin_jobs.is_empty() {
+                    self.view.plugins = Arc::new(PluginInventory {
+                        reading: true,
+                        ..Default::default()
+                    });
+                    for &protocol in Protocol::SUPPORTED {
+                        let engine = self.engine.clone();
+                        self.plugin_jobs.spawn(async move {
+                            let result =
+                                engine
+                                    .check_plugin_with_ipc(protocol)
+                                    .await
+                                    .map(|(info, ipc)| PluginBuild {
+                                        version: info.version,
+                                        ipc,
+                                    });
+                            (protocol.plugin().id, result)
+                        });
+                    }
+                }
+            }
+            Action::TunnelService(action) => {
+                use pagalink_tun::{ServiceAction, ServiceState, Status};
+                if !cfg!(target_os = "macos") || self.view.temporary {
+                    return Err(Fault::Unsupported);
+                }
+                if !self.service_jobs.is_empty()
+                    || !matches!(self.tunnel.status(), Status::Off | Status::Failed(_))
+                    || (action == ServiceAction::Remove && self.view.config.tunnel_enabled)
+                {
+                    return Err(Fault::Busy);
+                }
+                self.tunnel.stop().await;
+                self.view.service = match action {
+                    ServiceAction::Check => ServiceState::Checking,
+                    ServiceAction::Install => ServiceState::Installing,
+                    ServiceAction::Remove => ServiceState::Removing,
+                };
+                self.service_jobs
+                    .spawn(pagalink_tun::manage_service(action));
+            }
+            Action::RetryTunnel => match self.tunnel.status() {
+                pagalink_tun::Status::Failed(_) => {
+                    self.tunnel.stop().await;
+                    self.bind().await;
+                }
+                pagalink_tun::Status::Fallback(_) => self.tunnel.retry_full(),
+                _ => {}
+            },
+            Action::VerifyDemo(pair) => {
+                if !self.demo_tests.is_empty() {
+                    return Err(Fault::Busy);
+                }
+                if self.view.demo_pair() != Some(pair) {
+                    return Err(Fault::Stale);
+                }
+                let engine = self.engine.clone();
+                self.view.demo_test = Some(DemoTest {
+                    pair,
+                    outcome: None,
+                });
+                self.demo_tests.spawn(async move {
+                    let start = Instant::now();
+                    let result = tokio::try_join!(
+                        engine.verify_demo(pair[0], Protocol::DemoA),
+                        engine.verify_demo(pair[1], Protocol::DemoB)
+                    );
+                    DemoTest {
+                        pair,
+                        outcome: Some(result.map(|_| start.elapsed())),
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+    fn publish(&mut self) {
+        let sessions = self.engine.statuses();
+        self.view.node_question = self.engine.node_question();
+        let previous = self.data.read().unwrap().clone();
+        self.view.sessions.clone_from(&sessions);
+        self.view.local = self.engine.local_networks();
+        self.view.tun = self.tunnel.status();
+        if self.view.tun != previous.tun
+            && let pagalink_tun::Status::Failed(err) | pagalink_tun::Status::Fallback(err) =
+                self.view.tun
+        {
+            self.notice(err);
+        }
+        if self.view.version != previous.version
+            || self.view.local != previous.local
+            || sessions.len() != previous.sessions.len()
+            || sessions.iter().any(|(id, s)| {
+                previous.sessions.get(id).is_none_or(|old| {
+                    old.id != s.id
+                        || old.phase != s.phase
+                        || old.snapshot.as_ref().map(|v| v.revision)
+                            != s.snapshot.as_ref().map(|v| v.revision)
+                })
+            })
+        {
+            self.view.update_conflicts();
+            self.tunnel
+                .update(&self.view.config, &sessions, &self.view.local);
+        }
+        if self
+            .view
+            .demo_test
+            .is_some_and(|test| Some(test.pair) != self.view.demo_pair())
+        {
+            self.view.demo_test = None;
+        }
+        self.view.last_sms.retain(|session, _| {
+            sessions
+                .get(&session.profile)
+                .is_some_and(|s| s.id == *session)
+        });
+        let mut refresh_credentials = self.credentials_dirty
+            || self.view.version != previous.version
+            || sessions.len() != previous.sessions.len()
+            || sessions.iter().any(|(id, s)| {
+                previous
+                    .sessions
+                    .get(id)
+                    .is_none_or(|old| old.id != s.id || old.phase != s.phase)
+            });
+        for (id, s) in &sessions {
+            let new_challenge = s.challenge.as_ref().is_some_and(|q| {
+                previous
+                    .sessions
+                    .get(id)
+                    .and_then(|old| old.challenge.as_ref())
+                    .is_none_or(|old| old.id != q.id)
+            });
+            if new_challenge && let Some(message) = View::sms_receipt(s) {
+                self.view.last_sms.insert(s.id, message);
+            }
+            if let Some((key, _)) = self.remember.get(id) {
+                if key != &s.id || !s.phase.active() {
+                    self.remember.remove(id);
+                } else if s.phase == Phase::Ready
+                    && let Some((_, pass)) = self.remember.remove(id)
+                {
+                    if !s.login_path.is_some_and(LoginPath::passwordless)
+                        && let Err(e) = self.store.remember(*id, &pass)
+                    {
+                        self.notice(e.to_string());
+                    }
+                    refresh_credentials = true;
+                }
+            }
+            if !self.view.temporary
+                && let Some(update) = self.engine.take_session_update(s.id)
+            {
+                let result = match update {
+                    SessionUpdate::Active(material) => self.store.remember_session(*id, &material),
+                    SessionUpdate::Expired(terminal) => {
+                        self.store.expire_session(*id, terminal.as_ref())
+                    }
+                };
+                if let Err(e) = result {
+                    self.notice(format!("自动连接信息未能更新，{e}"));
+                }
+                refresh_credentials = true;
+            } else if s.phase == Phase::Reauthenticate
+                && matches!(s.error, Some(Fault::Reauthenticate | Fault::TailnetExpired))
+                && ((previous.resumable.contains(id) && self.store.has_session(*id))
+                    || (!s.authenticated
+                        && previous.terminal_only.contains(id)
+                        && self.store.has_terminal_login(*id)))
+            {
+                // A malformed save or a different online account cannot be
+                // reused. Local prompt timeouts do not revoke terminal state.
+                if let Err(e) = self.store.forget_session(*id) {
+                    self.notice(e.to_string());
+                }
+                refresh_credentials = true;
+            }
+        }
+        self.view.checks.retain(|_, check| {
+            sessions.get(&check.session.profile).is_some_and(|s| {
+                s.id == check.session
+                    && s.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.revision == check.revision)
+            })
+        });
+        if refresh_credentials {
+            self.credentials_dirty = false;
+            self.view.saved = self
+                .view
+                .config
+                .profiles
+                .iter()
+                .filter_map(|p| {
+                    (!p.username.is_empty() && self.store.passwords().has(p.id)).then_some(p.id)
+                })
+                .collect();
+            self.view.resumable = self
+                .view
+                .config
+                .profiles
+                .iter()
+                .filter_map(|p| {
+                    (p.auto_connect
+                        && p.protocol.plugin().capabilities.resume
+                        && !p.username.is_empty()
+                        && self.store.has_session(p.id))
+                    .then_some(p.id)
+                })
+                .collect();
+            self.view.terminal_only = self
+                .view
+                .config
+                .profiles
+                .iter()
+                .filter(|p| {
+                    p.auto_connect
+                        && p.protocol == Protocol::ATrust
+                        && self.store.has_terminal_login(p.id)
+                })
+                .map(|p| p.id)
+                .collect();
+        }
+        self.view.log_error = self.logs.update(&previous, &self.view, now());
+        *self.data.write().unwrap() = Arc::new(self.view.clone());
+        let _ = self.wake.try_send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forti_diagnostics_distinguish_login_from_tunnel_setup_without_gateway_details() {
+        let mut view = View::default();
+        let p = Profile {
+            protocol: Protocol::FortiClient,
+            gateway: "vpn.example.test:10443".into(),
+            username: "local-fixture".into(),
+            ..Profile::demo(false)
+        };
+        let mut status = ready_status(p.id, 1, vec![]);
+        status.phase = Phase::Failed;
+        status.snapshot = None;
+        status.synced_at = None;
+        status.authenticated = false;
+        status.error = Some(Fault::GatewayTransfer);
+        let id = p.id;
+        view.config.profiles.push(p);
+        view.sessions.insert(id, status);
+        assert!(view.report().contains("登录响应"));
+        view.sessions.get_mut(&id).unwrap().authenticated = true;
+        assert!(view.report().contains("已通过认证"));
+        view.sessions.get_mut(&id).unwrap().error = Some(Fault::TunnelSetup);
+        let report = view.report();
+        assert!(report.contains("IPv4 隧道未就绪"));
+        assert!(!report.contains("local-fixture") && !report.contains("vpn.example.test"));
+    }
+    #[test]
+    fn gateway_timeout_distinguishes_session_refresh_from_startup() {
+        let mut view = View::default();
+        let [id, _] = crate::desktop::demo(&mut view.config);
+        view.sessions.insert(
+            id,
+            ProfileStatus {
+                id: SessionId {
+                    profile: id,
+                    boot: Uuid::new_v4(),
+                    generation: 1,
+                },
+                phase: Phase::Failed,
+                error: Some(Fault::GatewayTimeout),
+                snapshot: None,
+                synced_at: None,
+                challenge: None,
+                authenticated: true,
+                login_path: None,
+                last_grants: 1936,
+                opened: 0,
+                last_tcp: None,
+                derp_retry: None,
+                idle_check: None,
+                idle_schedule: None,
+                flows: 0,
+                sent: 0,
+                received: 0,
+                peak_queued: 0,
+                pid: None,
+                plugin_version: None,
+                attempts: 0,
+                since: None,
+            },
+        );
+        assert!(view.report().contains("刷新授权时网关请求超时"));
+        view.start_errors.insert(id, Fault::GatewayTimeout);
+        assert_eq!(
+            view.connection_error(id).unwrap(),
+            Fault::GatewayTimeout.to_string()
+        );
+        view.start_errors.clear();
+        view.sessions.get_mut(&id).unwrap().authenticated = false;
+        assert_eq!(
+            view.connection_error(id).unwrap(),
+            Fault::GatewayTimeout.to_string()
+        );
+    }
+    #[test]
+    fn old_local_fixtures_never_bind_or_remove_a_real_project_with_the_same_name() {
+        let mut cfg = Settings::default();
+        let [a, b] = crate::desktop::demo(&mut cfg);
+        cfg.entries.clear();
+        let mut real = Profile::demo(false);
+        real.protocol = Protocol::ATrust;
+        real.username = "tester".into();
+        real.gateway = "VPN.Example:443".into();
+        cfg.profiles.push(real.clone());
+        cfg.entries.push(Entry::forward(
+            a,
+            15432,
+            Target::new("db.test", 5432).unwrap(),
+        ));
+        let own = Entry::socks(Some(real.id), 12080);
+        let shared = Entry::socks(None, 13080);
+        cfg.entries.extend([own, shared.clone()]);
+        for (profile, host) in [(b, "b.test"), (real.id, "real.test")] {
+            cfg.rules.push(Rule {
+                id: Uuid::new_v4(),
+                profile,
+                kind: RuleKind::Explicit,
+                pattern: Pattern::parse(host).unwrap(),
+                port: None,
+            });
+        }
+        let retained = cfg.rules[1].clone();
+        let next = live_settings(cfg).unwrap();
+        assert_eq!(next.profiles.len(), 1);
+        assert_eq!(next.profiles[0].gateway, "https://vpn.example");
+        assert!(real.same_identity(&next.profiles[0]));
+        if cfg!(target_os = "macos") {
+            assert!(next.entries.is_empty() && !next.tunnel_enabled);
+        } else {
+            assert_eq!(next.entries, [shared]);
+        }
+        assert_eq!(next.rules, [retained]);
+        Router::compile(&next).unwrap();
+    }
+
+    #[test]
+    fn desktop_keeps_forwards_and_only_socket_platforms_prepare_a_unified_port() {
+        let mut profile = Profile::demo(false);
+        profile.protocol = Protocol::EasyConnect;
+        profile.gateway = "https://vpn.example".into();
+        let map = Entry::forward(profile.id, 28080, Target::new("db.test", 5432).unwrap());
+        let before = Settings {
+            profiles: vec![profile.clone()],
+            entries: vec![Entry::socks(Some(profile.id), 11080), map.clone()],
+            ..Default::default()
+        };
+        let mut cfg = live_settings(before).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(cfg.entries.as_slice(), std::slice::from_ref(&map));
+            cfg.tunnel_enabled = true;
+            cfg.entries.push(Entry::socks(None, 31118));
+            prepare_entries(&mut cfg);
+            assert_eq!(cfg.entries, [map]);
+            let mut view = View {
+                config: cfg,
+                ..Default::default()
+            };
+            view.tun = pagalink_tun::Status::Full;
+            assert!(view.unified_status().contains("全部流量"));
+            assert!(!view.unified_status().contains("127.0.0.1"));
+            return;
+        }
+        assert_eq!(cfg.entries.len(), 2);
+        assert_eq!(cfg.entries[0], map);
+        assert!(cfg.entries[1].kind.profile().is_none());
+        assert!(!cfg.entries[1].enabled && cfg.entries[1].port > 28080);
+        cfg.entries[1].port = 31117;
+        let old = cfg.clone();
+        cfg.entries.push(Entry::socks(None, 31118));
+        prepare_entries(&mut cfg);
+        assert_eq!(old, cfg);
+        assert!(cfg.profiles.contains(&profile));
+        let view = View {
+            config: cfg,
+            ..Default::default()
+        };
+        assert!(view.unified_status().contains("未启用  ·  127.0.0.1:31117"));
+    }
+
+    #[test]
+    fn first_login_with_a_realm_and_approved_upgrade_keeps_offline_routes() {
+        let mut p = Profile::demo(false);
+        p.protocol = Protocol::ATrust;
+        p.gateway = "http://vpn.example".into();
+        let id = p.id;
+        let mut entry = Entry::forward(id, 15432, Target::new("db.test", 5432).unwrap());
+        entry.enabled = true;
+        let cfg = Settings {
+            profiles: vec![p],
+            entries: vec![Entry::socks(None, 28080), entry],
+            idle_targets: HashMap::from([(id, Target::new("portal.example", 443).unwrap().into())]),
+            ..Default::default()
+        };
+        let mut next = cfg.clone();
+        let p = &mut next.profiles[0];
+        p.username = "tester".into();
+        p.realm_selected = true;
+        p.realm = "staff".into();
+        let certificate = GatewayCertificate {
+            profile: id,
+            protocol: Protocol::ATrust,
+            target: Target::new("vpn.example", 8443).unwrap(),
+            sha256: [1; 32],
+            not_after: now() + 3600,
+            name_matches: true,
+        };
+        *p = certificate.confirmed_profile(p).unwrap();
+        invalidate_entries(&cfg, &mut next);
+        assert_eq!(next.entries, cfg.entries);
+        assert_eq!(next.idle_targets, cfg.idle_targets);
+        let mut other = next.clone();
+        other.profiles[0].realm = "partner".into();
+        invalidate_entries(&next, &mut other);
+        assert!(other.idle_targets.is_empty());
+        assert!(!other.entries[1].enabled);
+        assert_eq!(other.entries[0], next.entries[0]);
+        for change in ["account", "gateway", "delete"] {
+            let mut updated = next.clone();
+            match change {
+                "account" => updated.profiles[0].username = "another".into(),
+                "gateway" => updated.profiles[0].gateway = "https://other.example".into(),
+                _ => updated.profiles.clear(),
+            }
+            invalidate_entries(&next, &mut updated);
+            assert!(updated.idle_targets.is_empty(), "{change}");
+        }
+    }
+
+    #[test]
+    fn switching_identity_invalidates_only_that_projects_local_access() {
+        let mut cfg = Settings::default();
+        let [a, b] = crate::desktop::demo(&mut cfg);
+        for id in [a, b] {
+            let mut entry = Entry::forward(
+                id,
+                if id == a { 15432 } else { 25432 },
+                Target::new("db.corp.test", 5432).unwrap(),
+            );
+            entry.enabled = true;
+            cfg.entries.push(entry);
+        }
+        let mut updated = cfg.clone();
+        updated.profiles[0].alias = "edited".into();
+        invalidate_entries(&cfg, &mut updated);
+        assert_eq!(updated.entries, cfg.entries);
+        updated.profiles[0].protocol = Protocol::ATrust;
+        updated.profiles[0].username = "tester".into();
+        updated.profiles[0].gateway = "vpn.example".into();
+        invalidate_entries(&cfg, &mut updated);
+        assert_eq!(updated.entries.len(), cfg.entries.len());
+        for (entry, previous) in updated.entries.iter().zip(&cfg.entries) {
+            if previous.kind.profile() == Some(a) {
+                assert!(!entry.enabled);
+            } else {
+                assert_eq!(entry, previous);
+            }
+        }
+        Router::compile(&updated).unwrap();
+    }
+
+    #[test]
+    fn reports_only_ordinal_protocol_and_counters() {
+        let mut v = View::default();
+        let mut p = Profile::demo(false);
+        p.alias = "CustomerZ".into();
+        p.gateway = "corp.internal".into();
+        p.username = "Alice".into();
+        v.config.profiles.push(p);
+        for word in ["Alice", "CustomerZ", "corp.internal"] {
+            assert!(!v.report().contains(word));
+        }
+    }
+}

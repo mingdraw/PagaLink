@@ -1,0 +1,228 @@
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use pagalink_contracts::{
+    wire::{MAX_RESOURCES, SessionId},
+    *,
+};
+use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel};
+use pagalink_vpn_net::{Connection, Gateway};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{Instant, timeout},
+};
+use zeroize::Zeroizing;
+
+pub struct PagaGateway;
+
+#[derive(Serialize)]
+struct Open<'a> {
+    version: u8,
+    kind: &'static str,
+    client_id: &'a str,
+    token: &'a str,
+    host: &'a str,
+    port: u16,
+    timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    version: u8,
+    kind: String,
+    #[serde(default)]
+    error: String,
+}
+
+impl Reply {
+    fn verify(self) -> Result<()> {
+        match (self.version, self.kind.as_str(), self.error.as_str()) {
+            (1, "ready", "") => Ok(()),
+            (1, "error", code) => Err(match code {
+                "unauthorized" => Fault::RelayAuth,
+                "clientOffline" | "workUnavailable" => Fault::RelayOffline,
+                "clientBusy" | "gatewayBusy" => Fault::Busy,
+                "targetDenied" => Fault::AccessDenied,
+                "targetTimeout" => Fault::Timeout,
+                "targetUnavailable" => Fault::RelayTarget,
+                "invalidTarget" => Fault::InvalidTarget,
+                _ => Fault::Protocol,
+            }),
+            _ => Err(Fault::Protocol),
+        }
+    }
+}
+
+struct Relay {
+    gateway: Gateway,
+    client: String,
+    token: Secret,
+    check: Target,
+    routes: Mutex<Vec<Resource>>,
+    verified: Mutex<Instant>,
+}
+
+impl Relay {
+    // Page v1 sends the hostname to the remote Client unchanged. Never look
+    // it up here: that would leak private DNS and change its ACL semantics.
+    async fn open(&self, target: &Target) -> Result<Connection> {
+        timeout(Duration::from_secs(12), async {
+            let mut socket = self.gateway.relay().await?;
+            let message = Open {
+                version: 1,
+                kind: "open",
+                client_id: &self.client,
+                token: self.token.expose(),
+                host: &target.host,
+                port: target.port,
+                timeout_ms: 9500,
+            };
+            let body = Zeroizing::new(serde_json::to_vec(&message).map_err(|_| Fault::Protocol)?);
+            if body.len() > 8192 {
+                return Err(Fault::InvalidProfile);
+            }
+            socket.write_u32(body.len() as u32).await?;
+            socket.write_all(&body).await?;
+            socket.flush().await?;
+            drop(body);
+            let len = socket.read_u32().await? as usize;
+            if !(1..=8192).contains(&len) {
+                return Err(Fault::Protocol);
+            }
+            let mut data = Zeroizing::new(vec![0; len]);
+            socket.read_exact(&mut data).await?;
+            serde_json::from_slice::<Reply>(&data)
+                .map_err(|_| Fault::Protocol)?
+                .verify()?;
+            *self.verified.lock().unwrap() = Instant::now();
+            Ok(socket)
+        })
+        .await
+        .map_err(|_| Fault::Timeout)?
+    }
+
+    fn permits(&self, target: &Target) -> bool {
+        target.valid()
+            && (target == &self.check
+                || self.routes.lock().unwrap().iter().any(|r| r.allows(target)))
+    }
+}
+
+#[async_trait]
+impl Adapter for PagaGateway {
+    fn plugin(&self) -> PluginInfo {
+        Protocol::PagaGateway
+            .plugin()
+            .info(env!("CARGO_PKG_VERSION"))
+    }
+
+    async fn authenticate(
+        &self,
+        _: SessionId,
+        config: Profile,
+        token: Secret,
+        _: Prompts,
+    ) -> Result<Arc<dyn Tunnel>> {
+        config.validate_login()?;
+        if config.protocol != Protocol::PagaGateway
+            || token.expose().trim().is_empty()
+            || token.expose().chars().any(char::is_control)
+        {
+            return Err(Fault::RelayAuth);
+        }
+        let endpoint = config.https_endpoint()?;
+        let ConnectionOptions::Relay { fingerprint, check } = config.options else {
+            return Err(Fault::InvalidProfile);
+        };
+        let relay = Relay {
+            gateway: Gateway::new(endpoint, Some(fingerprint)),
+            client: config.username,
+            token,
+            check,
+            routes: Mutex::new(vec![]),
+            verified: Mutex::new(Instant::now()),
+        };
+        // No authentication-only method exists. Verify one user-selected service
+        // and close without an application payload. No wildcard is inferred.
+        let mut probe = relay.open(&relay.check).await?;
+        let _ = probe.shutdown().await;
+        Ok(Arc::new(relay))
+    }
+}
+
+#[async_trait]
+impl Tunnel for Relay {
+    fn set_manual_routes(&self, routes: Vec<Resource>) -> Result<()> {
+        if routes.len() >= MAX_RESOURCES || !routes.iter().all(Resource::manual) {
+            return Err(Fault::InvalidTarget);
+        }
+        *self.routes.lock().unwrap() = routes;
+        Ok(())
+    }
+    async fn resources(&self) -> Result<Vec<Resource>> {
+        // A relay has no route discovery. The validation target and locally
+        // configured selectors can request a dial, never supersede a Client ACL.
+        let mut list = self.routes.lock().unwrap().clone();
+        // A manual selector covering the same host can be withdrawn without
+        // revoking the separately verified, exact service.
+        list.push(Resource {
+            pattern: Pattern::Exact(self.check.host.clone()),
+            first: self.check.port,
+            last: self.check.port,
+            channel: Channel::NativeTcp,
+        });
+        Ok(list)
+    }
+    async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
+        if !self.permits(&target) {
+            return Err(Fault::AccessDenied);
+        }
+        let socket = self.open(&target).await?;
+        if !self.permits(&target) {
+            return Err(Fault::Stale);
+        }
+        Ok(Tcp::new(socket, vec![]))
+    }
+    async fn health(&self) -> Result<()> {
+        if self.verified.lock().unwrap().elapsed() >= Duration::from_secs(20) {
+            // The upstream has no "ping" for open clients. Check only TLS on
+            // refresh, never repeatedly dial the user's service in the background.
+            self.gateway.relay().await?;
+            *self.verified.lock().unwrap() = Instant::now();
+        }
+        Ok(())
+    }
+    async fn shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_page_v1_tcp_ready_can_turn_into_a_stream() {
+        for (version, kind, code, expected) in [
+            (1, "ready", "", Ok(())),
+            (2, "ready", "", Err(Fault::Protocol)),
+            (1, "readyUdp", "", Err(Fault::Protocol)),
+            (1, "ready", "error", Err(Fault::Protocol)),
+            (1, "error", "unauthorized", Err(Fault::RelayAuth)),
+            (1, "error", "targetDenied", Err(Fault::AccessDenied)),
+            (1, "error", "clientOffline", Err(Fault::RelayOffline)),
+        ] {
+            assert_eq!(
+                Reply {
+                    version,
+                    kind: kind.to_owned(),
+                    error: code.to_owned()
+                }
+                .verify(),
+                expected
+            );
+        }
+    }
+}

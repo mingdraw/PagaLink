@@ -1,0 +1,27 @@
+[package]
+name = "pagalink-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagalink-contracts.workspace = true
+pagalink-underlay.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+serde.workspace = true
+if-addrs = "0.16"
+ipnet.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64 = "0.22"
+ring = "0.17"
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

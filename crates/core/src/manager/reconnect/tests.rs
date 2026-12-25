@@ -1,0 +1,175 @@
+use super::*;
+
+const REFRESH: Fault = Fault::EasyRefreshTimeout(EasyStage::Status);
+
+fn fixture() -> (Engine, Profile, SessionId, CancellationToken) {
+    let profile = Profile {
+        protocol: Protocol::EasyConnect,
+        username: "local-user".into(),
+        gateway: "https://vpn.example".into(),
+        ..Profile::demo(false)
+    };
+    let engine = Engine::new(&Settings {
+        profiles: vec![profile.clone()],
+        ..Settings::default()
+    })
+    .unwrap();
+    let id = engine.id(profile.id);
+    let cancel = CancellationToken::new();
+    let slot = Slot::new(id, cancel.clone(), watch::channel(false).1);
+    engine
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert(id.profile, slot);
+    (engine, profile, id, cancel)
+}
+
+#[test]
+fn only_established_easyconnect_sessions_start_recovery_on_gateway_timeouts() {
+    for error in [
+        REFRESH,
+        Fault::EasyRefreshTimeout(EasyStage::Session),
+        Fault::EasyRefreshTimeout(EasyStage::Resources),
+        Fault::GatewayTimeout,
+        Fault::GatewayConnect,
+        Fault::GatewayTransfer,
+    ] {
+        assert!(retryable(Protocol::EasyConnect, true, 0, error));
+        assert!(!retryable(Protocol::ATrust, true, 0, error));
+        for attempt in [0, 1] {
+            assert!(!retryable(Protocol::EasyConnect, false, attempt, error));
+        }
+    }
+    for error in [Fault::EasySetupTimeout, Fault::EasySetupInterrupted] {
+        assert!(!retryable(Protocol::EasyConnect, false, 0, error));
+        assert!(!retryable(Protocol::ATrust, false, 1, error));
+        assert!(!retryable(
+            Protocol::EasyConnect,
+            false,
+            MAX_RECONNECTS,
+            error
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_reads_fresh_credentials_changes_generation_and_limits_backoff() {
+    let (engine, mut profile, mut id, cancel) = fixture();
+    let reads = Arc::new(AtomicU64::new(0));
+    let count = reads.clone();
+    let owner = id.profile;
+    let engine = engine.with_password_source(Arc::new(move |requested| {
+        assert_eq!(requested, owner);
+        Ok(Secret::new(
+            count.fetch_add(1, Ordering::Relaxed).to_string(),
+        ))
+    }));
+    for (attempt, error) in [
+        REFRESH,
+        Fault::EasySetupTimeout,
+        Fault::EasySetupInterrupted,
+        Fault::EasySetupTimeout,
+        Fault::EasySetupTimeout,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = Instant::now();
+        let (next, password) = engine
+            .reconnect(id, &mut profile, attempt == 0, error, &cancel)
+            .await
+            .unwrap();
+        let delay = Duration::from_secs(1 << attempt);
+        assert!((delay..delay + Duration::from_millis(300)).contains(&start.elapsed()));
+        assert!(password.matches(attempt.to_string().as_bytes()));
+        assert_eq!(next.profile, owner);
+        assert_ne!(next.boot, id.boot);
+        assert!(next.generation > id.generation);
+        assert_eq!(
+            engine.event(id, Message::Phase(Phase::Preparing)),
+            Err(Fault::Stale)
+        );
+        let status = engine.status(owner).unwrap();
+        assert_eq!(status.attempts as usize, attempt + 1);
+        assert_eq!(status.phase, Phase::Starting);
+        assert!(status.snapshot.is_none() && status.challenge.is_none());
+        id = next;
+    }
+    assert_eq!(
+        engine
+            .reconnect(id, &mut profile, true, REFRESH, &cancel)
+            .await
+            .err(),
+        Some(REFRESH)
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_ends_and_rejections_never_touch_saved_passwords() {
+    let (engine, mut profile, id, cancel) = fixture();
+    let engine = engine.with_password_source(Arc::new(|_| panic!("unexpected vault read")));
+    let ends = [
+        EasySessionEnd::Administrator,
+        EasySessionEnd::OtherLogin,
+        EasySessionEnd::Timeout,
+        EasySessionEnd::OutsideHours,
+        EasySessionEnd::Replaced,
+        EasySessionEnd::Ended,
+    ]
+    .map(Fault::EasySessionEnded);
+    for error in ends.into_iter().chain([
+        Fault::EasyRejected,
+        Fault::EasySessionUnconfirmed,
+        Fault::EasyPolicy,
+        Fault::EasyCredentials,
+        Fault::EasyLocked,
+        Fault::EasyHttp(EasyStage::Status, 403),
+        Fault::EasyRefreshTimeout(EasyStage::Password),
+        Fault::CertificateChanged,
+        Fault::Authentication,
+        Fault::Reauthenticate,
+        Fault::Cancelled,
+        Fault::Expired,
+    ]) {
+        assert_eq!(
+            engine
+                .reconnect(id, &mut profile, true, error, &cancel)
+                .await
+                .err(),
+            Some(error)
+        );
+    }
+    assert_eq!(engine.status(id.profile).unwrap().attempts, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_or_missing_credentials_stop_recovery_before_spawn() {
+    let (engine, mut profile, id, cancel) = fixture();
+    let engine = engine.with_password_source(Arc::new(|_| Err(Fault::Reauthenticate)));
+    assert_eq!(
+        engine
+            .reconnect(id, &mut profile, true, REFRESH, &cancel)
+            .await
+            .err(),
+        Some(Fault::Reauthenticate)
+    );
+    assert_eq!(engine.status(id.profile).unwrap().id, id);
+
+    let (engine, mut profile, id, cancel) = fixture();
+    let engine = engine.with_password_source(Arc::new(|_| panic!("cancelled recovery")));
+    let (result, ()) = tokio::join!(
+        biased;
+        engine.reconnect(id, &mut profile, true, REFRESH, &cancel),
+        async {
+            let status = engine.status(id.profile).unwrap();
+            assert_eq!(status.phase, Phase::Reconnecting);
+            assert_eq!(status.error, Some(REFRESH));
+            engine.request_disconnect(id.profile);
+        }
+    );
+    assert_eq!(result.err(), Some(Fault::Cancelled));
+    assert_eq!(engine.status(id.profile).unwrap().id, id);
+}

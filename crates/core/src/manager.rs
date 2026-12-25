@@ -1,0 +1,1923 @@
+use crate::route::{Decision, LocalNetworks, Router, Source};
+use pagalink_contracts::{wire::*, *};
+use pagalink_transport::mux::{self, Flow, Mux, Outbox};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{BuildHasher, RandomState},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval, timeout},
+};
+use tokio_util::sync::CancellationToken;
+mod idle;
+mod nodes;
+mod plugin;
+mod reconnect;
+pub use nodes::NodeQuestion;
+
+const CLEANUP: Duration = Duration::from_secs(4);
+const MAX_SESSIONS: usize = 16;
+/// Only a fresh read from an opted-in credential store can authorize silent re-login.
+pub type PasswordSource = Arc<dyn Fn(Uuid) -> Result<Secret> + Send + Sync>;
+
+/// Actual VPN dials only, never inferred from login or the local TUN handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpAttempt {
+    pub when: Instant,
+    pub elapsed: Duration,
+    pub result: Result<()>,
+    pub unified: bool,
+}
+
+/// Keep no destination strings or response bodies. A per-session key makes
+/// these tags useful only for looking up an explicitly entered destination.
+#[derive(Default)]
+struct TcpHistory {
+    key: RandomState,
+    recent: VecDeque<(u64, TcpAttempt)>,
+}
+impl TcpHistory {
+    fn record(&mut self, tag: u64, attempt: TcpAttempt) {
+        self.recent.retain(|(old, _)| *old != tag);
+        self.recent.push_front((tag, attempt));
+        self.recent.truncate(64);
+    }
+    fn get(&self, target: &Target, unified: bool) -> Option<TcpAttempt> {
+        let tag = self.key.hash_one((target, unified));
+        self.recent
+            .iter()
+            .find(|(key, _)| *key == tag)
+            .map(|(_, a)| *a)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleSchedule {
+    Countdown(Instant),
+    Checking,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProfileStatus {
+    pub id: SessionId,
+    pub phase: Phase,
+    pub error: Option<Fault>,
+    pub snapshot: Option<Arc<Snapshot>>,
+    /// Unix seconds when this session's latest valid publication was accepted.
+    pub synced_at: Option<u64>,
+    pub challenge: Option<Arc<Challenge>>,
+    /// Last-attempt evidence only. Never authorize against these counters.
+    pub authenticated: bool,
+    pub login_path: Option<LoginPath>,
+    pub last_grants: usize,
+    pub opened: u64,
+    pub last_tcp: Option<TcpAttempt>,
+    pub derp_retry: Option<DerpRetry>,
+    /// Last idle check (Unix seconds, outcome), separate from business traffic.
+    pub idle_check: Option<(u64, Result<()>)>,
+    /// Local monotonic deadline. No per-second snapshots or IPC are required.
+    pub idle_schedule: Option<IdleSchedule>,
+    pub flows: usize,
+    pub sent: u64,
+    pub received: u64,
+    pub peak_queued: u64,
+    pub pid: Option<u32>,
+    /// Bound to this generation, even if the plugin on disk is later replaced.
+    pub plugin_version: Option<PluginBuild>,
+    pub attempts: u8,
+    pub since: Option<Instant>,
+}
+impl ProfileStatus {
+    fn new(id: SessionId, attempts: u8) -> Self {
+        Self {
+            id,
+            phase: Phase::Starting,
+            error: None,
+            snapshot: None,
+            synced_at: None,
+            challenge: None,
+            authenticated: false,
+            login_path: None,
+            last_grants: 0,
+            opened: 0,
+            last_tcp: None,
+            derp_retry: None,
+            idle_check: None,
+            idle_schedule: None,
+            flows: 0,
+            sent: 0,
+            received: 0,
+            peak_queued: 0,
+            pid: None,
+            plugin_version: None,
+            attempts,
+            since: None,
+        }
+    }
+}
+/// Only a validated snapshot can replace an active session. A gateway
+/// rejection instead discards it, even if reauthentication is cancelled.
+pub enum SessionUpdate {
+    Active(Secret),
+    Expired(Option<Secret>),
+}
+struct Slot {
+    lifecycle: Uuid,
+    /// Valid for this connection only, unless the controller separately saves it.
+    confirmed_profile: Option<Profile>,
+    nodes: nodes::Reviews,
+    manual_routes: Vec<Resource>,
+    routes_dirty: bool,
+    pending_resume: Option<Secret>,
+    saved_session: Option<SessionUpdate>,
+    allow_save: bool,
+    status: ProfileStatus,
+    mux: Option<Mux>,
+    cancel: CancellationToken,
+    finished: watch::Receiver<bool>,
+    next_flow: u64,
+    tcp_history: TcpHistory,
+    idle: idle::Timer,
+    refresh_epoch: u64,
+    refresh_after_login: bool,
+}
+impl Slot {
+    fn new(id: SessionId, cancel: CancellationToken, finished: watch::Receiver<bool>) -> Self {
+        Self {
+            lifecycle: id.boot,
+            confirmed_profile: None,
+            nodes: nodes::Reviews::default(),
+            manual_routes: vec![],
+            routes_dirty: false,
+            pending_resume: None,
+            saved_session: None,
+            allow_save: false,
+            status: ProfileStatus::new(id, 0),
+            mux: None,
+            cancel,
+            finished,
+            next_flow: 0,
+            tcp_history: TcpHistory::default(),
+            idle: idle::Timer::default(),
+            refresh_epoch: 0,
+            refresh_after_login: false,
+        }
+    }
+
+    fn read(&self, idle: Option<&IdleTarget>) -> ProfileStatus {
+        let mut status = self.status.clone();
+        status.idle_schedule = None;
+        if let Some(m) = &self.mux {
+            (status.flows, status.idle_schedule) = self.idle.schedule(m, idle);
+            status.idle_check = self.idle.last;
+            status.opened = m.stats.opened.load(Ordering::Relaxed);
+            status.sent = m.stats.sent.load(Ordering::Relaxed);
+            status.received = m.stats.received.load(Ordering::Relaxed);
+            status.peak_queued = m.stats.peak_queued.load(Ordering::Relaxed);
+        }
+        status
+    }
+    fn revoke(&mut self) {
+        self.idle = idle::Timer::default();
+        self.status = self.read(None);
+        self.tcp_history = TcpHistory::default();
+        self.status.last_tcp = None;
+        self.status.derp_retry = None;
+        self.refresh_epoch = 0;
+        self.refresh_after_login = false;
+        self.status.challenge = None;
+        self.nodes = nodes::Reviews::default();
+        self.status.snapshot = None;
+        self.status.synced_at = None;
+        self.status.since = None;
+        self.status.flows = 0;
+        self.pending_resume = None;
+        // Keep the last accepted rotation for the vault handoff, even if
+        // the network disappears between Publish and the desktop tick.
+        // SessionExpired replaces it. Explicit credential removal clears it.
+        if let Some(m) = self.mux.take() {
+            m.close();
+        }
+    }
+    fn request_refresh(&mut self) -> Result<()> {
+        self.status.phase = Phase::Preparing;
+        self.idle.pause();
+        self.nodes.cancel_pending();
+        self.refresh_epoch = self.refresh_epoch.checked_add(1).ok_or(Fault::Protocol)?;
+        self.mux.as_ref().ok_or(Fault::ProfileOffline)?.out.send(
+            if std::mem::take(&mut self.routes_dirty) {
+                Message::UpdateRoutes {
+                    epoch: self.refresh_epoch,
+                    routes: self.manual_routes.clone(),
+                }
+            } else {
+                Message::Refresh(self.refresh_epoch)
+            },
+        )
+    }
+    fn authorize(&self, t: &Target) -> Result<u64> {
+        if self.status.phase != Phase::Ready {
+            return Err(Fault::ProfileOffline);
+        }
+        let snapshot = self.status.snapshot.as_ref().ok_or(Fault::ProfileOffline)?;
+        if !snapshot.allows(t) {
+            return Err(Fault::AccessDenied);
+        }
+        Ok(snapshot.revision)
+    }
+    fn sync_idle(&mut self, idle: Option<&IdleTarget>) {
+        if idle.is_some_and(|i| self.authorize(&i.target).is_ok()) {
+            self.idle.arm(Instant::now());
+        } else {
+            self.idle = idle::Timer::default();
+        }
+    }
+    fn register_flow(
+        &mut self,
+        profile: &Profile,
+        target: &Target,
+        revision: u64,
+        prompts: bool,
+        purpose: TcpPurpose,
+    ) -> Result<Flow> {
+        let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
+        self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
+        let mut flow = mux.register(self.next_flow, target.clone())?;
+        let nodes = (prompts && profile.protocol.plugin().capabilities.node_review)
+            .then(|| self.nodes.trust(profile));
+        flow.request(revision, target.clone(), nodes, purpose)?;
+        Ok(flow)
+    }
+}
+#[derive(Default)]
+struct State {
+    sessions: HashMap<Uuid, Slot>,
+    router: Router,
+    local: LocalNetworks,
+    profiles: HashMap<Uuid, Profile>,
+    idle_targets: HashMap<Uuid, IdleTarget>,
+    shutting_down: bool,
+    controller_tick: Option<SystemTime>,
+}
+impl State {
+    /// Only an automatically accepted tailnet subnet yields to the physical
+    /// LAN. Never suppress a node IP, an explicit assignment or a different VPN.
+    fn local_subnet(&self, id: Uuid, snap: &Snapshot, target: &Target) -> bool {
+        self.profiles
+            .get(&id)
+            .is_some_and(|p| p.protocol == Protocol::Tailscale)
+            && target.host.parse().is_ok_and(|ip| self.local.contains(ip))
+            && !self.router.claims(id, target)
+            && !snap.resources.iter().any(|r| {
+                !matches!(r.pattern, Pattern::Network(_))
+                    && (r.first..=r.last).contains(&target.port)
+                    && r.pattern.matches(&target.host)
+            })
+    }
+    fn selection(&self, bound: Option<Uuid>, target: &Target) -> (Decision, Vec<Uuid>) {
+        let mut owners = vec![];
+        let mut skipped = false;
+        for (&id, slot) in &self.sessions {
+            let Some(snap) = slot
+                .status
+                .snapshot
+                .as_ref()
+                .filter(|s| slot.status.phase == Phase::Ready && s.allows(target))
+            else {
+                continue;
+            };
+            if bound.is_none() && self.local_subnet(id, snap, target) {
+                skipped = true;
+            } else {
+                owners.push(id);
+            }
+        }
+        owners.sort_unstable();
+        let mut decision = self.router.decide_live(bound, target, owners.clone());
+        if skipped && decision.owners.is_empty() && !self.claimed(target) {
+            decision.source = Some(Source::LocalNetwork);
+        }
+        (decision, owners)
+    }
+    // A session being revalidated can still own the target. Its traffic
+    // must not leak through a LAN exception belonging to another session.
+    fn claimed(&self, target: &Target) -> bool {
+        self.sessions.iter().any(|(&id, slot)| {
+            slot.status
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.allows(target) && !self.local_subnet(id, s, target))
+        })
+    }
+
+    fn network_changed(&mut self) {
+        for slot in self.sessions.values_mut() {
+            // During login the child cannot consume Refresh yet. Discard its
+            // first publication and start a new read once it enters work().
+            match slot.status.phase {
+                Phase::Ready | Phase::Preparing if slot.status.snapshot.is_some() => {
+                    let _ = slot.request_refresh();
+                }
+                Phase::Starting | Phase::Authenticating | Phase::Waiting | Phase::Preparing => {
+                    slot.refresh_after_login = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn controller_late(&self, now: SystemTime) -> bool {
+        self.controller_tick.is_some_and(|previous| {
+            now.duration_since(previous)
+                .map_or(true, |gap| gap > Duration::from_secs(10))
+        })
+    }
+}
+#[derive(Clone)]
+pub struct Engine {
+    state: Arc<Mutex<State>>,
+    changes: watch::Sender<u64>,
+    generation: Arc<AtomicU64>,
+    credentials: Option<PasswordSource>,
+    sessions_source: Option<PasswordSource>,
+    certificate_prompts: bool,
+    plugin_dir: PathBuf,
+}
+#[derive(Debug)]
+pub struct Diagnosis {
+    pub decision: Decision,
+    pub authorization: Result<u64>,
+    pub advertised_by: Vec<Uuid>,
+    pub recent_tcp: Option<TcpAttempt>,
+}
+impl Engine {
+    pub fn new(config: &Settings) -> Result<Self> {
+        let (changes, _) = watch::channel(0);
+        let engine = Self {
+            state: Arc::default(),
+            changes,
+            generation: Arc::default(),
+            credentials: None,
+            sessions_source: None,
+            certificate_prompts: false,
+            plugin_dir: std::env::current_exe()
+                .map_err(|_| Fault::MissingProcess)?
+                .parent()
+                .ok_or(Fault::MissingProcess)?
+                .to_owned(),
+        };
+        engine.configure(config)?;
+        Ok(engine)
+    }
+    pub(crate) fn notify_change(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    /// Integration tests live in Cargo's hashed build directory. The actual
+    /// desktop always uses its sibling and never reads a path from a profile.
+    #[cfg(feature = "integration-tests")]
+    pub fn with_test_plugins(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.plugin_dir = directory.into();
+        self
+    }
+    pub fn with_password_source(mut self, source: PasswordSource) -> Self {
+        self.credentials = Some(source);
+        self
+    }
+    pub fn with_session_source(mut self, source: PasswordSource) -> Self {
+        self.sessions_source = Some(source);
+        self
+    }
+    /// Read fresh vault references on both a user click and a network retry.
+    /// A stale password reference must not block a valid session-only login.
+    pub fn stored_login(&self, cfg: &Profile) -> Result<(Secret, Option<Secret>)> {
+        let read =
+            |source: &Option<PasswordSource>| source.as_ref().ok_or(Fault::Reauthenticate)?(cfg.id);
+        let session = if cfg.auto_connect && cfg.protocol.plugin().capabilities.resume {
+            match read(&self.sessions_source) {
+                Ok(value) => Some(value),
+                Err(Fault::Reauthenticate) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        if cfg.protocol == Protocol::Tailscale {
+            return session
+                .map(|state| (Secret::new(""), Some(state)))
+                .ok_or(Fault::Reauthenticate);
+        }
+        let password = match read(&self.credentials) {
+            Ok(value) => value,
+            Err(Fault::Vault | Fault::Reauthenticate) if session.is_some() => Secret::new(""),
+            Err(e) => return Err(e),
+        };
+        Ok((password, session))
+    }
+    pub fn with_certificate_prompts(mut self) -> Self {
+        self.certificate_prompts = true;
+        self
+    }
+    pub fn configure(&self, config: &Settings) -> Result<()> {
+        let router = Router::compile(config)?;
+        let profiles: HashMap<_, _> = config.profiles.iter().map(|p| (p.id, p.clone())).collect();
+        let mut state = self.state.lock().unwrap();
+        if state.sessions.iter().any(|(id, s)| {
+            s.status.phase.active()
+                && profiles.get(id) != state.profiles.get(id)
+                && !state
+                    .profiles
+                    .get(id)
+                    .zip(profiles.get(id))
+                    .is_some_and(|(old, next)| s.nodes.permits_save(old, next))
+                && !profiles
+                    .get(id)
+                    .is_some_and(|p| s.confirmed_profile.as_ref() == Some(p))
+        }) {
+            return Err(Fault::Busy);
+        }
+        let previous = std::mem::take(&mut state.profiles);
+        state.sessions.retain(|id, slot| {
+            previous
+                .get(id)
+                .zip(profiles.get(id))
+                .is_some_and(|(old, next)| {
+                    old.same_login(next) || slot.confirmed_profile.as_ref() == Some(next)
+                })
+        });
+        let old_targets = std::mem::replace(&mut state.idle_targets, config.idle_targets.clone());
+        for (id, slot) in state.sessions.iter_mut() {
+            if old_targets.get(id) != config.idle_targets.get(id) {
+                slot.idle = idle::Timer::default();
+                slot.sync_idle(config.idle_targets.get(id));
+            }
+            let routes = router.manual_routes(*id);
+            if routes != slot.manual_routes {
+                slot.manual_routes = routes;
+                if slot.status.phase.active() {
+                    slot.routes_dirty = true;
+                    if let Some(snapshot) = &slot.status.snapshot {
+                        if let Some(m) = &slot.mux {
+                            m.retain(|t| {
+                                snapshot.resources.iter().any(|r| {
+                                    r.allows(t) && (!r.manual() || slot.manual_routes.contains(r))
+                                })
+                            });
+                        }
+                        if slot.request_refresh().is_err() {
+                            slot.cancel.cancel();
+                        }
+                    } else {
+                        slot.refresh_after_login = true;
+                    }
+                }
+            }
+        }
+        state.profiles = profiles;
+        state.router = router;
+        drop(state);
+        self.notify_change();
+        Ok(())
+    }
+    pub fn status(&self, id: Uuid) -> Option<ProfileStatus> {
+        let state = self.state.lock().unwrap();
+        state
+            .sessions
+            .get(&id)
+            .map(|s| s.read(state.idle_targets.get(&id)))
+    }
+    /// Forgetting credentials must survive later cookie rotations on this
+    /// connection, including any transparent reconnects.
+    pub fn stop_saving_session(&self, profile: Uuid) {
+        if let Some(slot) = self.state.lock().unwrap().sessions.get_mut(&profile) {
+            slot.allow_save = false;
+            slot.saved_session = None;
+        }
+    }
+
+    /// Keep credentials out of cloneable UI status and diagnostic snapshots.
+    pub fn take_session_update(&self, id: SessionId) -> Option<SessionUpdate> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            profiles, sessions, ..
+        } = &mut *state;
+        let p = profiles.get(&id.profile)?;
+        let slot = sessions.get_mut(&id.profile)?;
+        if slot.status.id != id || !slot.allow_save {
+            return None;
+        }
+        let secret = slot.saved_session.take()?;
+        (p.auto_connect
+            && p.protocol.plugin().capabilities.resume
+            && slot
+                .confirmed_profile
+                .as_ref()
+                .is_none_or(|trusted| trusted == p))
+        .then_some(secret)
+    }
+    pub fn statuses(&self) -> HashMap<Uuid, ProfileStatus> {
+        let state = self.state.lock().unwrap();
+        state
+            .sessions
+            .iter()
+            .map(|(k, s)| (*k, s.read(state.idle_targets.get(k))))
+            .collect()
+    }
+    pub fn diagnose(&self, bound: Option<Uuid>, target: &Target) -> Diagnosis {
+        let state = self.state.lock().unwrap();
+        let (decision, advertised_by) = state.selection(bound, target);
+        if state.controller_late(SystemTime::now()) {
+            return Diagnosis {
+                decision,
+                authorization: Err(Fault::ProfileOffline),
+                advertised_by: vec![],
+                recent_tcp: None,
+            };
+        }
+        let authorization = decision.owner().and_then(|id| {
+            state
+                .sessions
+                .get(&id)
+                .ok_or(Fault::ProfileOffline)?
+                .authorize(target)
+        });
+        let recent_tcp = decision
+            .owner()
+            .ok()
+            .and_then(|id| state.sessions.get(&id))
+            .and_then(|s| s.tcp_history.get(target, bound.is_none()));
+        Diagnosis {
+            decision,
+            authorization,
+            advertised_by,
+            recent_tcp,
+        }
+    }
+    fn scoped<T>(&self, id: SessionId, action: impl FnOnce(&mut Slot) -> Result<T>) -> Result<T> {
+        self.scoped_with_idle(id, |slot, _| action(slot))
+    }
+    fn scoped_with_idle<T>(
+        &self,
+        id: SessionId,
+        action: impl FnOnce(&mut Slot, Option<&IdleTarget>) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            sessions,
+            idle_targets,
+            ..
+        } = &mut *state;
+        let slot = sessions
+            .get_mut(&id.profile)
+            .filter(|s| s.status.id == id && !s.cancel.is_cancelled())
+            .ok_or(Fault::Stale)?;
+        action(slot, idle_targets.get(&id.profile))
+    }
+    pub fn answer(&self, id: SessionId, challenge: Uuid, value: Secret) -> Result<()> {
+        self.scoped(id, |s| {
+            if value.expose().is_empty() || value.expose().len() > 512 {
+                return Err(Fault::Authentication);
+            }
+            let q = s
+                .status
+                .challenge
+                .as_ref()
+                .filter(|c| c.id == challenge && !matches!(c.kind, ChallengeKind::Certificate(_)))
+                .ok_or(Fault::Stale)?;
+            if now() >= q.expires_at {
+                return Err(Fault::Expired);
+            }
+            if q.kind == ChallengeKind::ATrustSmsDispatch
+                && !value.matches(SEND_ATRUST_SMS.as_bytes())
+            {
+                return Err(Fault::Authentication);
+            }
+            s.status.challenge = None;
+            s.status.phase = Phase::Authenticating;
+            s.mux
+                .as_ref()
+                .ok_or(Fault::ProfileOffline)?
+                .out
+                .send(Message::Answer {
+                    id: challenge,
+                    value,
+                })
+        })?;
+        self.notify_change();
+        Ok(())
+    }
+    /// Decide exactly the displayed request. No password input, stale click or
+    /// other project's response may be interpreted as permission to proceed.
+    pub fn decide_certificate(
+        &self,
+        id: SessionId,
+        question: Uuid,
+        sha256: [u8; 32],
+        accept: bool,
+    ) -> Result<Option<Profile>> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            profiles, sessions, ..
+        } = &mut *state;
+        let profile = profiles.get(&id.profile).ok_or(Fault::Stale)?;
+        let s = sessions
+            .get_mut(&id.profile)
+            .filter(|s| {
+                s.status.id == id
+                    && s.status.phase == Phase::Waiting
+                    && !s.cancel.is_cancelled()
+                    && s.confirmed_profile.is_none()
+            })
+            .ok_or(Fault::Stale)?;
+        let q = s
+            .status
+            .challenge
+            .as_ref()
+            .filter(|q| q.id == question)
+            .ok_or(Fault::Stale)?;
+        let ChallengeKind::Certificate(cert) = &q.kind else {
+            return Err(Fault::Stale);
+        };
+        if !self.certificate_prompts || cert.sha256 != sha256 {
+            return Err(Fault::Stale);
+        }
+        if !accept {
+            s.cancel.cancel();
+            s.revoke();
+            s.status.phase = Phase::Stopping;
+            drop(state);
+            self.notify_change();
+            return Ok(None);
+        }
+        if now() >= q.expires_at || now() >= cert.not_after {
+            return Err(Fault::Expired);
+        }
+        let confirmed = cert.confirmed_profile(profile)?;
+        s.mux
+            .as_ref()
+            .ok_or(Fault::ProfileOffline)?
+            .out
+            .send(Message::ConfirmCertificate {
+                id: question,
+                sha256,
+            })?;
+        s.confirmed_profile = Some(confirmed.clone());
+        s.status.challenge = None;
+        s.status.phase = Phase::Authenticating;
+        drop(state);
+        self.notify_change();
+        Ok(Some(confirmed))
+    }
+    pub fn demo_action(&self, id: SessionId, action: DemoAction) -> Result<()> {
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .profiles
+            .get(&id.profile)
+            .is_some_and(|p| p.protocol.is_demo())
+        {
+            return Err(Fault::Unsupported);
+        }
+        self.scoped(id, |s| {
+            s.mux
+                .as_ref()
+                .ok_or(Fault::ProfileOffline)?
+                .out
+                .send(Message::Demo(action))
+        })
+    }
+    /// Exercise both directions of an existing synthetic session. Always pin
+    /// the expected identity and policy, even if a configuration is edited.
+    pub async fn verify_demo(&self, id: SessionId, expected: Protocol) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let greeting = match expected {
+            Protocol::DemoA => b"A 10.0.0.8:5432\n",
+            Protocol::DemoB => b"B 10.0.0.8:5432\n",
+            _ => return Err(Fault::Unsupported),
+        };
+        let target = Target::new("db.corp.test", 5432)?;
+        let revision = {
+            let state = self.state.lock().unwrap();
+            if !state
+                .profiles
+                .get(&id.profile)
+                .is_some_and(|p| p.protocol == expected)
+            {
+                return Err(Fault::InvalidProfile);
+            }
+            let slot = state
+                .sessions
+                .get(&id.profile)
+                .filter(|s| s.status.id == id)
+                .ok_or(Fault::Stale)?;
+            slot.authorize(&target)?
+        };
+        let test = async {
+            let flow = self
+                .open_at(Some(id.profile), target, Some((id, revision)))
+                .await?;
+            let (proxy, mut user) = tokio::io::duplex(256);
+            let exchange = async {
+                let mut header = [0; 16];
+                user.read_exact(&mut header).await?;
+                if &header != greeting {
+                    return Err(Fault::Protocol);
+                }
+                let marker = Uuid::new_v4();
+                user.write_all(marker.as_bytes()).await?;
+                user.shutdown().await?;
+                let mut reply = [0; 16];
+                user.read_exact(&mut reply).await?;
+                if &reply != marker.as_bytes() {
+                    return Err(Fault::Protocol);
+                }
+                Ok(())
+            };
+            tokio::try_join!(flow.ok_or(Fault::NoRoute)?.relay(proxy), exchange)?;
+            Ok(())
+        };
+        timeout(Duration::from_secs(5), test)
+            .await
+            .map_err(|_| Fault::Timeout)?
+    }
+    pub fn refresh(&self, id: SessionId) -> Result<()> {
+        self.scoped(id, |s| {
+            if s.status.phase != Phase::Ready {
+                return Err(Fault::ProfileOffline);
+            }
+            s.request_refresh()
+        })?;
+        self.notify_change();
+        Ok(())
+    }
+    pub fn network_changed(&self) {
+        self.state.lock().unwrap().network_changed();
+        self.notify_change();
+    }
+    pub fn local_networks(&self) -> LocalNetworks {
+        self.state.lock().unwrap().local.clone()
+    }
+    /// Update the LAN exception and suspend stale grants under the same
+    /// lock as selection. A first sample need not invalidate a fresh login.
+    pub fn set_local_networks(&self, networks: LocalNetworks, revalidate: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.local == networks && !revalidate {
+            return;
+        }
+        state.local = networks;
+        if revalidate {
+            state.network_changed();
+        }
+        drop(state);
+        self.notify_change();
+    }
+    /// Wall clock gaps also cover sleep on systems whose Instant pauses during suspend.
+    /// Pause every ready slot under the same lock used by new opens.
+    pub fn controller_tick(&self) {
+        let late = {
+            let mut state = self.state.lock().unwrap();
+            let now = SystemTime::now();
+            let late = state.controller_late(now);
+            if late {
+                state.network_changed();
+            }
+            state.controller_tick = Some(now);
+            late
+        };
+        if late {
+            self.notify_change();
+        }
+    }
+
+    /// Start a one-shot child with only the configured gateway. This never
+    /// creates a session slot, asks the credential store or changes a route.
+    pub async fn check_gateway(&self, profile: Uuid) -> Result<GatewayInfo> {
+        self.check_gateway_with_certificate(profile, None).await
+    }
+    pub async fn check_gateway_with_certificate(
+        &self,
+        profile: Uuid,
+        approved: Option<&GatewayCertificate>,
+    ) -> Result<GatewayInfo> {
+        let (cfg, request) = {
+            let state = self.state.lock().unwrap();
+            if state.shutting_down {
+                return Err(Fault::Cancelled);
+            }
+            let cfg = state.profiles.get(&profile).ok_or(Fault::InvalidProfile)?;
+            if state
+                .sessions
+                .get(&profile)
+                .is_some_and(|s| s.status.phase.active())
+            {
+                return Err(Fault::Busy);
+            }
+            if cfg.gateway_probe() == GatewayProbe::None {
+                return Err(Fault::Unsupported);
+            }
+            let cfg = match approved {
+                Some(pin) if pin.not_after > now() => pin.confirmed_profile(cfg)?,
+                Some(_) => return Err(Fault::CertificateTime),
+                None => cfg.clone(),
+            };
+            cfg.validate()?;
+            let request = Message::CheckGateway {
+                protocol: cfg.protocol,
+                gateway: cfg.address()?.to_string(),
+                pin: cfg.certificate.as_ref().map(|cert| cert.sha256),
+            };
+            (cfg, request)
+        };
+        let id = self.id(profile);
+        let (mut child, _, ipc) = self.launch(id, cfg.protocol).await?;
+        let exchange = async {
+            let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
+            let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
+            ipc.frame(request)?.write(&mut stdin).await?;
+            let reply = ipc.read(&mut stdout).await?;
+            if !child
+                .wait()
+                .await
+                .map_err(|_| Fault::ProcessLost)?
+                .success()
+            {
+                return Err(Fault::ProcessLost);
+            }
+            match (cfg.gateway_probe(), reply) {
+                (GatewayProbe::Tls, Message::GatewayInfo(GatewayInfo::Tls)) => Ok(GatewayInfo::Tls),
+                (
+                    GatewayProbe::LoginMethods,
+                    Message::GatewayInfo(GatewayInfo::LoginMethods(methods)),
+                ) if methods.valid() => Ok(GatewayInfo::LoginMethods(methods)),
+                (
+                    GatewayProbe::PasswordSetup,
+                    Message::GatewayInfo(GatewayInfo::PasswordSetup { captcha }),
+                ) => Ok(GatewayInfo::PasswordSetup { captcha }),
+                (_, Message::GatewayInfo(GatewayInfo::Untrusted(cert)))
+                    if cfg.certificate.is_none() && cert.confirmed_profile(&cfg).is_ok() =>
+                {
+                    Ok(GatewayInfo::Untrusted(cert))
+                }
+                (_, Message::Failure(e)) => Err(e),
+                _ => Err(Fault::Protocol),
+            }
+        };
+        match timeout(Duration::from_secs(38), exchange).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(Fault::GatewayTimeout)
+            }
+        }
+    }
+
+    /// A user-selected mapping may be checked without writing application data.
+    /// A refresh or login between the click and the dial invalidates that click.
+    pub async fn probe(
+        &self,
+        session: SessionId,
+        revision: u64,
+        target: Target,
+    ) -> Result<Duration> {
+        self.probe_path(Some(session.profile), session, revision, target)
+            .await
+    }
+    /// A unified check must still select the same VPN at the moment of
+    /// registration. Never bind it to yesterday's owner or fall back to direct.
+    pub async fn probe_path(
+        &self,
+        bound: Option<Uuid>,
+        session: SessionId,
+        revision: u64,
+        target: Target,
+    ) -> Result<Duration> {
+        let start = Instant::now();
+        let connection = self
+            .open_at(bound, target, Some((session, revision)))
+            .await?
+            .ok_or(Fault::NoRoute)?;
+        drop(connection);
+        Ok(start.elapsed())
+    }
+    pub async fn open(&self, bound: Option<Uuid>, target: Target) -> Result<Flow> {
+        self.open_at(bound, target, None)
+            .await?
+            .ok_or(Fault::NoRoute)
+    }
+    /// None means there was no match at selection time. A failed VPN open
+    /// (even an upstream NoRoute) is an error, never a direct-connect retry.
+    pub async fn transparent(&self, target: Target) -> Result<Option<Flow>> {
+        self.open_at(None, target, None).await
+    }
+    /// UDP is unsupported by the VPN adapters. Never send a VPN destination
+    /// outside the tunnel on the same port (including during a policy reload).
+    pub fn unclaimed(&self, target: &Target) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.shutting_down
+            && !state.controller_late(SystemTime::now())
+            && state.router.decide(None, target).owners.is_empty()
+            && !state.claimed(target)
+    }
+    async fn open_at(
+        &self,
+        bound: Option<Uuid>,
+        target: Target,
+        expected: Option<(SessionId, u64)>,
+    ) -> Result<Option<Flow>> {
+        if !target.valid() {
+            return Err(Fault::InvalidTarget);
+        }
+        let start = Instant::now();
+        let unified = bound.is_none();
+        struct Pending {
+            flow: Flow,
+            session: SessionId,
+            epoch: u64,
+            revision: u64,
+            tag: u64,
+        }
+        let register = |resume: Option<(SessionId, u64)>| -> Result<Option<Pending>> {
+            // Selection, version check, registration and wire ordering are one operation.
+            let mut state = self.state.lock().unwrap();
+            if state.shutting_down || state.controller_late(SystemTime::now()) {
+                return Err(Fault::ProfileOffline);
+            }
+            let decision = if bound.is_some() {
+                state.router.decide(bound, &target)
+            } else {
+                state.selection(None, &target).0
+            };
+            if decision.owners.is_empty() {
+                if resume.is_some() {
+                    return Err(Fault::Stale);
+                }
+                if state.claimed(&target) {
+                    return Err(Fault::ProfileOffline);
+                }
+                return Ok(None);
+            }
+            let id = decision.owner()?;
+            let State {
+                profiles, sessions, ..
+            } = &mut *state;
+            let profile = profiles.get(&id).ok_or(Fault::ProfileOffline)?;
+            let s = sessions.get_mut(&id).ok_or(Fault::ProfileOffline)?;
+            let rev = s.authorize(&target)?;
+            // After a review, use the latest publication of the very same
+            // session, with a fresh route and authorization decision.
+            if resume.is_some_and(|key| key != (s.status.id, s.refresh_epoch))
+                || (resume.is_none() && expected.is_some_and(|key| key != (s.status.id, rev)))
+            {
+                return Err(Fault::Stale);
+            }
+            // Even a short foreground attempt between ticks restarts idle time.
+            s.idle.cancel_check();
+            let flow = s.register_flow(
+                profile,
+                &target,
+                rev,
+                self.certificate_prompts,
+                TcpPurpose::Relay,
+            )?;
+            let tag = s.tcp_history.key.hash_one((&target, unified));
+            Ok(Some(Pending {
+                flow,
+                session: s.status.id,
+                epoch: s.refresh_epoch,
+                revision: rev,
+                tag,
+            }))
+        };
+        let Some(mut pending) = register(None)? else {
+            return Ok(None);
+        };
+        let (session, epoch, tag) = (pending.session, pending.epoch, pending.tag);
+        let result = async {
+            // A DNS tunnel and the application tunnel can have distinct peers.
+            // Do not keep cycling if a certificate changes while being reviewed.
+            let mut reviewed = Vec::new();
+            let mut retried = false;
+            let mut deadline = start + mux::OPEN_TIMEOUT;
+            loop {
+                match tokio::time::timeout_at(deadline, pending.flow.opened())
+                    .await
+                    .map_err(|_| Fault::Timeout)?
+                {
+                    Ok(None) => return Ok(pending.flow),
+                    Ok(Some(cert)) => {
+                        drop(pending.flow);
+                        if reviewed.len() >= 2 || reviewed.contains(&cert.endpoint) {
+                            return Err(Fault::NodeChanged);
+                        }
+                        reviewed.push(cert.endpoint.clone());
+                        self.review_node(session, *cert).await?;
+                        deadline = Instant::now() + mux::OPEN_TIMEOUT;
+                    }
+                    // A periodic read fences dials before any application bytes
+                    // have been relayed. Keep the slot bounded while waiting for
+                    // publication, then reselect and authorize just once. Never
+                    // retry a diagnostic, an accepted stream or another session.
+                    Err(Fault::Stale) if expected.is_none() && !retried => {
+                        retried = true;
+                        let mut changes = self.subscribe();
+                        while self.scoped(session, |s| {
+                            if s.refresh_epoch != epoch {
+                                return Err(Fault::Stale);
+                            }
+                            Ok(s.authorize(&target)? <= pending.revision)
+                        })? {
+                            tokio::time::timeout_at(deadline, changes.changed())
+                                .await
+                                .map_err(|_| Fault::Timeout)?
+                                .map_err(|_| Fault::ProcessLost)?;
+                        }
+                        drop(pending.flow);
+                    }
+                    Err(e) => return Err(e),
+                }
+                if Instant::now() >= deadline {
+                    return Err(Fault::Timeout);
+                }
+                pending = register(Some((session, epoch)))?.ok_or(Fault::Stale)?;
+            }
+        }
+        .await;
+        // Manual verification has its own result. Do not let it hide the
+        // outcome of the browser connection the user is investigating.
+        if expected.is_none() {
+            let attempt = TcpAttempt {
+                when: Instant::now(),
+                elapsed: start.elapsed(),
+                result: result.as_ref().map(|_| ()).map_err(|e| *e),
+                unified,
+            };
+            let _ = self.scoped(session, |s| {
+                if s.mux.is_some() {
+                    s.tcp_history.record(tag, attempt);
+                    s.status.last_tcp = Some(attempt);
+                }
+                Ok(())
+            });
+            self.notify_change();
+        }
+        result.map(Some)
+    }
+    pub fn connect(&self, profile: Uuid, password: Secret) -> Result<SessionId> {
+        self.connect_with_session(profile, password, None)
+    }
+
+    pub fn connect_with_session(
+        &self,
+        profile: Uuid,
+        password: Secret,
+        resume: Option<Secret>,
+    ) -> Result<SessionId> {
+        self.connect_approved(profile, password, resume, None)
+    }
+    pub fn connect_approved(
+        &self,
+        profile: Uuid,
+        password: Secret,
+        resume: Option<Secret>,
+        approved: Option<&GatewayCertificate>,
+    ) -> Result<SessionId> {
+        let (tx, rx) = watch::channel(false);
+        let cancel = CancellationToken::new();
+        let id = self.id(profile);
+        let cfg = {
+            let mut st = self.state.lock().unwrap();
+            if st.shutting_down {
+                return Err(Fault::Cancelled);
+            }
+            if st
+                .sessions
+                .get(&profile)
+                .is_some_and(|s| s.status.phase.active() || !*s.finished.borrow())
+                || st
+                    .sessions
+                    .values()
+                    .filter(|s| s.status.phase.active())
+                    .count()
+                    >= MAX_SESSIONS
+            {
+                return Err(Fault::Busy);
+            }
+            let cfg = st
+                .profiles
+                .get(&profile)
+                .ok_or(Fault::InvalidProfile)?
+                .clone();
+            let cfg = match approved {
+                Some(pin) if pin.not_after > now() && resume.is_none() => {
+                    pin.confirmed_profile(&cfg)?
+                }
+                Some(_) => return Err(Fault::Stale),
+                None => cfg,
+            };
+            cfg.validate_login()?;
+            if (cfg.protocol.is_demo() != password.expose().is_empty() && resume.is_none())
+                || resume.as_ref().is_some_and(|s| {
+                    !cfg.auto_connect
+                        || !cfg.protocol.plugin().capabilities.resume
+                        || s.expose().len() > 65536
+                })
+                || password.expose().len() > 4096
+            {
+                return Err(Fault::Authentication);
+            }
+            let manual_routes = st.router.manual_routes(profile);
+            st.sessions.insert(
+                profile,
+                Slot {
+                    confirmed_profile: approved.map(|_| cfg.clone()),
+                    manual_routes,
+                    pending_resume: resume,
+                    allow_save: cfg.auto_connect && cfg.protocol.plugin().capabilities.resume,
+                    ..Slot::new(id, cancel.clone(), rx)
+                },
+            );
+            cfg
+        };
+        self.notify_change();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let result = engine.run(id, cfg, password, cancel.clone()).await;
+            let mut st = engine.state.lock().unwrap();
+            if let Some(s) = st.sessions.get_mut(&profile)
+                && s.lifecycle == id.boot
+            {
+                s.revoke();
+                s.status.pid = None;
+                if cancel.is_cancelled() {
+                    s.status.phase = Phase::Offline;
+                    s.status.error = None;
+                } else {
+                    let err = result.err().unwrap_or(Fault::ProcessLost);
+                    s.status.error = Some(err);
+                    s.status.phase = match err {
+                        Fault::Reauthenticate
+                        | Fault::TailnetExpired
+                        | Fault::TailnetRegistration
+                        | Fault::RelayAuth
+                        | Fault::PasswordRequired
+                        | Fault::Expired
+                        | Fault::Authentication
+                        | Fault::EasySessionEnded(_) => Phase::Reauthenticate,
+                        Fault::Unsupported => Phase::Unsupported,
+                        _ => Phase::Failed,
+                    };
+                }
+            }
+            drop(st);
+            engine.notify_change();
+            let _ = tx.send(true);
+        });
+        Ok(id)
+    }
+    fn id(&self, profile: Uuid) -> SessionId {
+        SessionId {
+            profile,
+            generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
+            boot: Uuid::new_v4(),
+        }
+    }
+    async fn run(
+        &self,
+        mut id: SessionId,
+        mut cfg: Profile,
+        mut password: Secret,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            let mut ready = false;
+            let err = self
+                .once(id, &cfg, password, &cancel, &mut ready)
+                .await
+                .err()
+                .unwrap_or(Fault::ProcessLost);
+            (id, password) = self.reconnect(id, &mut cfg, ready, err, &cancel).await?;
+        }
+    }
+    async fn once(
+        &self,
+        id: SessionId,
+        cfg: &Profile,
+        password: Secret,
+        cancel: &CancellationToken,
+        ready: &mut bool,
+    ) -> Result<()> {
+        let (mut child, plugin, ipc) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Fault::Cancelled),
+            result = self.launch(id, cfg.protocol) => result?,
+        };
+        let pid = child.id();
+        let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
+        let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
+        let init = self.scoped(id, |s| {
+            Ok(if s.manual_routes.is_empty() {
+                Message::Init(cfg.clone())
+            } else {
+                Message::InitWithRoutes(cfg.clone(), s.manual_routes.clone())
+            })
+        })?;
+        let initialized = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Fault::Cancelled),
+            res = plugin::initialize(ipc, init, &mut stdin, &mut stdout) => res,
+        };
+        if let Err(error) = initialized {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        let out = Outbox::start(ipc, stdin);
+        let mut input = mux::inbox(ipc, stdout);
+        let mux = Mux::new(out.clone());
+        let setup = self.scoped(id, |s| {
+            if cancel.is_cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            let interactive = self.certificate_prompts
+                && !cfg.protocol.is_demo()
+                && cfg.certificate.is_none()
+                && s.status.attempts == 0;
+            s.mux = Some(mux.clone());
+            s.status.pid = pid;
+            s.status.plugin_version = Some(PluginBuild {
+                version: plugin.version,
+                ipc: ipc.version(),
+            });
+            out.send(if let Some(material) = s.pending_resume.take() {
+                Message::ResumeLogin {
+                    material,
+                    password,
+                    review: interactive,
+                }
+            } else if interactive {
+                Message::AuthenticateWithReview(password)
+            } else {
+                Message::Authenticate(password)
+            })
+        });
+        if let Err(error) = setup {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(error);
+        }
+        self.notify_change();
+        let mut last = Instant::now();
+        let mut timer = interval(Duration::from_secs(2));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        timer.tick().await;
+        let result = loop {
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>break Err(Fault::Cancelled),
+                _=timer.tick()=>{
+                    if last.elapsed()>Duration::from_secs(12) {break Err(Fault::ProcessLost);}
+                    if out.send(Message::Ping).is_err() {break Err(Fault::ProcessLost);}
+                    if *ready { self.tick_idle(id, Instant::now()); }
+                },
+                msg=input.recv()=>{
+                    let msg=match msg {
+                        Some(Ok(msg))=>msg,
+                        Some(Err(Fault::Protocol|Fault::Stale))=>break Err(Fault::Protocol),
+                        _=>break Err(Fault::ProcessLost),
+                    };
+                    let msg = match msg {
+                        Message::Notice(notice) => match notice.decode() {
+                            Ok(Some(Diagnostic::DerpRetry(retry))) => Message::DerpRetry(retry),
+                            // Unknown diagnostics cannot count as a heartbeat.
+                            Ok(None) => continue,
+                            Err(error) => break Err(error),
+                        },
+                        other => other,
+                    };
+                    last=Instant::now();
+                    match msg {
+                        Message::Failure(reason)=>break Err(reason),
+                        Message::Stopped=>break Err(Fault::ProcessLost),
+                        Message::Pong=>{},
+                        Message::Stream{flow,signal}=>if let Err(e)=mux.dispatch(flow,signal){break Err(e)},
+                        msg=>{
+                            let published=matches!(msg,Message::Publish(..));
+                            if let Err(e)=self.event(id,msg){break Err(e)}
+                            if published && !*ready {
+                                *ready=self.status(id.profile).is_some_and(|s|s.id == id && s.phase == Phase::Ready);
+                            }
+                        },
+                    }
+                }
+                _=out.failed()=>break Err(Fault::ProcessLost),
+            }
+        };
+        let _ = self.scoped(id, |s| {
+            s.revoke();
+            s.status.phase = Phase::Degraded;
+            Ok(())
+        });
+        self.notify_change();
+        mux.close();
+        let _ = out.send(Message::Stop);
+        if timeout(CLEANUP, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        result
+    }
+    fn event(&self, id: SessionId, msg: Message) -> Result<()> {
+        if let Message::DerpRetry(retry) = &msg {
+            let state = self.state.lock().unwrap();
+            let profile = state.profiles.get(&id.profile).ok_or(Fault::Stale)?;
+            if profile.protocol != Protocol::Tailscale || retry.is_some_and(|r| !r.valid()) {
+                return Err(Fault::Protocol);
+            }
+        }
+        if let Message::Challenge(Challenge {
+            kind: ChallengeKind::Certificate(cert),
+            image,
+            ..
+        }) = &msg
+        {
+            let state = self.state.lock().unwrap();
+            let profile = state.profiles.get(&id.profile).ok_or(Fault::Stale)?;
+            if !self.certificate_prompts
+                || !image.is_empty()
+                || cert.not_after <= now()
+                || cert.confirmed_profile(profile).is_err()
+            {
+                return Err(Fault::Protocol);
+            }
+        }
+        self.scoped_with_idle(id, |s, idle| {
+            match msg {
+                Message::DerpRetry(retry)
+                    if matches!(s.status.phase, Phase::Ready | Phase::Preparing) =>
+                {
+                    s.status.derp_retry = retry;
+                }
+                Message::Phase(phase @ (Phase::Authenticating | Phase::Preparing)) => {
+                    if s.status.snapshot.is_some() {
+                        return Err(Fault::Protocol);
+                    }
+                    s.status.authenticated = phase == Phase::Preparing;
+                    s.status.phase = phase;
+                }
+                Message::Challenge(q) if s.status.phase == Phase::Authenticating => {
+                    if matches!(q.kind, ChallengeKind::Certificate(_))
+                        && (s.confirmed_profile.is_some()
+                            || s.status.attempts != 0
+                            || s.status.authenticated)
+                    {
+                        return Err(Fault::Protocol);
+                    }
+                    if q.id.is_nil() || q.expires_at <= now() || q.expires_at > now() + CODE_TTL + 2
+                    {
+                        return Err(Fault::Expired);
+                    }
+                    if let ChallengeKind::LoginRealm(realms) = &q.kind
+                        && (!q.image.is_empty()
+                            || !(2..=LoginRealm::MAX_CHOICES).contains(&realms.len())
+                            || !realms.iter().all(LoginRealm::valid))
+                    {
+                        return Err(Fault::Protocol);
+                    }
+                    s.status.phase = Phase::Waiting;
+                    s.status.challenge = Some(Arc::new(q));
+                }
+                Message::SessionExpired(terminal) => {
+                    if !matches!(
+                        s.status.phase,
+                        Phase::Authenticating | Phase::Preparing | Phase::Ready
+                    ) || terminal
+                        .as_ref()
+                        .is_some_and(|v| !(1..=65536).contains(&v.expose().len()))
+                    {
+                        return Err(Fault::Protocol);
+                    }
+                    if s.status.snapshot.is_some() {
+                        s.revoke();
+                        s.status.phase = Phase::Degraded;
+                    }
+                    if s.allow_save {
+                        s.saved_session = Some(SessionUpdate::Expired(terminal));
+                    }
+                }
+                Message::Publish(snapshot, material, path) => {
+                    snapshot.validate()?;
+                    if snapshot.refresh_epoch < s.refresh_epoch {
+                        // An older heartbeat can already have a higher resource
+                        // revision when a sleep or network change is detected.
+                        return Ok(());
+                    }
+                    if snapshot.refresh_epoch > s.refresh_epoch {
+                        return Err(Fault::Protocol);
+                    }
+                    if s.status
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|old| old.revision >= snapshot.revision)
+                    {
+                        return Ok(());
+                    }
+                    if !matches!(s.status.phase, Phase::Preparing | Phase::Ready) {
+                        return Err(Fault::Protocol);
+                    }
+                    if s.refresh_after_login {
+                        s.refresh_after_login = false;
+                        return s.request_refresh();
+                    }
+                    if snapshot.resources.iter().any(|r| {
+                        matches!(r.channel, Channel::Manual | Channel::ManualDns)
+                            && !s.manual_routes.contains(r)
+                    }) {
+                        return Err(Fault::Protocol);
+                    }
+                    if let Some(m) = &s.mux {
+                        m.retain(|t| snapshot.allows(t));
+                    }
+                    if let Some(value) = material {
+                        if !(1..=65536).contains(&value.expose().len()) {
+                            return Err(Fault::Protocol);
+                        }
+                        if s.allow_save {
+                            s.saved_session = Some(SessionUpdate::Active(value));
+                        }
+                    }
+                    s.status.login_path = path;
+                    s.status.last_grants =
+                        snapshot.resources.iter().filter(|r| !r.dns_only()).count();
+                    s.status.snapshot = Some(Arc::new(snapshot));
+                    s.status.synced_at = Some(now());
+                    s.status.phase = Phase::Ready;
+                    s.status.since.get_or_insert_with(Instant::now);
+                    s.sync_idle(idle);
+                    s.status.error = None;
+                }
+                _ => return Err(Fault::Protocol),
+            }
+            Ok(())
+        })?;
+        self.notify_change();
+        Ok(())
+    }
+    fn begin_disconnect(&self, profile: Uuid) -> Option<watch::Receiver<bool>> {
+        let done = {
+            let mut st = self.state.lock().unwrap();
+            let s = st.sessions.get_mut(&profile)?;
+            s.cancel.cancel();
+            s.revoke();
+            s.status.phase = if *s.finished.borrow() {
+                Phase::Offline
+            } else {
+                Phase::Stopping
+            };
+            s.status.error = None;
+            s.finished.clone()
+        };
+        self.notify_change();
+        Some(done)
+    }
+    pub fn request_disconnect(&self, profile: Uuid) {
+        let _ = self.begin_disconnect(profile);
+    }
+    pub async fn disconnect(&self, profile: Uuid) {
+        if let Some(mut done) = self.begin_disconnect(profile) {
+            let _ = done.wait_for(|v| *v).await;
+        }
+    }
+    pub async fn shutdown(&self) {
+        let ids = {
+            let mut st = self.state.lock().unwrap();
+            st.shutting_down = true;
+            st.sessions.keys().copied().collect::<Vec<_>>()
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in ids {
+            let engine = self.clone();
+            tasks.spawn(async move {
+                engine.disconnect(id).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_tailnet_overlap_only_affects_automatic_subnets_and_tracks_roaming() {
+        let node = Profile {
+            gateway: TAILSCALE_CONTROL.into(),
+            username: "lab-node".into(),
+            protocol: Protocol::Tailscale,
+            options: ConnectionOptions::Tailnet {
+                headscale: false,
+                accept_routes: true,
+            },
+            ..Profile::demo(false)
+        };
+        let other = Profile::demo(true);
+        let engine = Engine::new(&Settings {
+            profiles: vec![node.clone(), other.clone()],
+            rules: vec![
+                Rule {
+                    id: Uuid::new_v4(),
+                    profile: node.id,
+                    pattern: Pattern::parse("192.168.7.8").unwrap(),
+                    port: Some(22),
+                    kind: RuleKind::Explicit,
+                },
+                Rule {
+                    id: Uuid::new_v4(),
+                    profile: node.id,
+                    pattern: Pattern::parse("192.168.0.0/16").unwrap(),
+                    port: Some(443),
+                    kind: RuleKind::Preferred { last: 443 },
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let install = |p: &Profile, resources: &[&str]| {
+            let id = engine.id(p.id);
+            let slot = Slot {
+                mux: Some(Mux::new(Outbox::start(
+                    IpcSession::legacy(id),
+                    tokio::io::sink(),
+                ))),
+                ..Slot::new(id, CancellationToken::new(), watch::channel(false).1)
+            };
+            engine.state.lock().unwrap().sessions.insert(p.id, slot);
+            engine.event(id, Message::Phase(Phase::Preparing)).unwrap();
+            engine
+                .event(
+                    id,
+                    Message::Publish(
+                        Snapshot {
+                            revision: 1,
+                            refresh_epoch: 0,
+                            resources: resources
+                                .iter()
+                                .map(|s| Resource {
+                                    pattern: Pattern::parse(s).unwrap(),
+                                    first: 1,
+                                    last: 65535,
+                                    channel: Channel::Userspace,
+                                })
+                                .collect(),
+                        },
+                        None,
+                        None,
+                    ),
+                )
+                .unwrap();
+            id
+        };
+        install(
+            &node,
+            &[
+                "192.168.0.0/16",
+                "192.168.7.8/32",
+                "192.168.7.11",
+                "nas.lab.test",
+            ],
+        );
+        let home = Target::new("192.168.7.8", 443).unwrap();
+        let owner = |t: &Target| engine.diagnose(None, t).decision.owner();
+        assert_eq!(owner(&home), Ok(node.id));
+        engine.set_local_networks(
+            LocalNetworks::new(["192.168.7.0/24".parse().unwrap()]),
+            false,
+        );
+        assert_eq!(
+            engine.diagnose(None, &home).decision.source,
+            Some(Source::LocalNetwork)
+        );
+        assert!(engine.transparent(home.clone()).await.unwrap().is_none());
+        assert!(engine.unclaimed(&home));
+        assert_eq!(engine.diagnose(Some(node.id), &home).authorization, Ok(1));
+        assert_eq!(owner(&Target::new(&home.host, 22).unwrap()), Ok(node.id));
+        for host in ["192.168.7.11", "nas.lab.test", "192.168.8.8"] {
+            let t = Target::new(host, 443).unwrap();
+            assert_eq!(owner(&t), Ok(node.id));
+            assert!(!engine.unclaimed(&t));
+        }
+        let second = install(&other, &["192.168.7.0/24"]);
+        assert_eq!(owner(&home), Ok(other.id));
+        assert!(!engine.unclaimed(&home));
+        engine.refresh(second).unwrap();
+        assert!(!engine.unclaimed(&home));
+        assert!(matches!(
+            engine.transparent(home.clone()).await,
+            Err(Fault::ProfileOffline)
+        ));
+        engine.set_local_networks(LocalNetworks::default(), false);
+        assert_eq!(owner(&home), Ok(node.id));
+    }
+
+    #[tokio::test]
+    async fn periodic_refresh_can_resume_only_an_unopened_authorized_stream_once() {
+        let profile = Profile::demo(false);
+        let engine = Engine::new(&Settings {
+            profiles: vec![profile.clone()],
+            ..Settings::default()
+        })
+        .unwrap();
+        let id = engine.id(profile.id);
+        let target = Target::new("db.corp.test", 22).unwrap();
+        let (writer, mut reader) = tokio::io::duplex(4096);
+        let mux = Mux::new(Outbox::start(IpcSession::legacy(id), writer));
+        let slot = Slot {
+            mux: Some(mux.clone()),
+            ..Slot::new(id, CancellationToken::new(), watch::channel(false).1)
+        };
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(id.profile, slot);
+        engine.event(id, Message::Phase(Phase::Preparing)).unwrap();
+        let publish = |revision, allowed: bool| {
+            let resources = allowed
+                .then(|| Resource {
+                    pattern: Pattern::parse(&target.host).unwrap(),
+                    first: 22,
+                    last: 22,
+                    channel: Channel::Simulated,
+                })
+                .into_iter()
+                .collect();
+            engine
+                .event(
+                    id,
+                    Message::Publish(
+                        Snapshot {
+                            revision,
+                            refresh_epoch: 0,
+                            resources,
+                        },
+                        None,
+                        None,
+                    ),
+                )
+                .unwrap();
+        };
+        async fn next(reader: &mut tokio::io::DuplexStream, expected: u64) -> u64 {
+            let frame = timeout(Duration::from_secs(1), Frame::read(reader))
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::OpenTcp { revision, flow, .. } = frame.msg else {
+                panic!("expected OpenTcp")
+            };
+            assert_eq!(revision, expected);
+            flow
+        }
+        publish(1, true);
+        let (opened, ()) = tokio::join!(engine.transparent(target.clone()), async {
+            let flow = next(&mut reader, 1).await;
+            mux.dispatch(flow, Signal::Reset(Fault::Stale)).unwrap();
+            tokio::task::yield_now().await;
+            publish(2, true);
+            let retry = next(&mut reader, 2).await;
+            assert_ne!(flow, retry);
+            mux.dispatch(retry, Signal::Opened).unwrap();
+        });
+        let live = opened.unwrap().unwrap();
+        assert_eq!(mux.count(), 1);
+        let (probe, ()) = tokio::join!(engine.probe(id, 2, target.clone()), async {
+            let flow = next(&mut reader, 2).await;
+            mux.dispatch(flow, Signal::Reset(Fault::Stale)).unwrap();
+        });
+        assert_eq!(probe, Err(Fault::Stale));
+        let (twice, ()) = tokio::join!(engine.transparent(target.clone()), async {
+            let flow = next(&mut reader, 2).await;
+            mux.dispatch(flow, Signal::Reset(Fault::Stale)).unwrap();
+            publish(3, true);
+            let retry = next(&mut reader, 3).await;
+            mux.dispatch(retry, Signal::Reset(Fault::Stale)).unwrap();
+        });
+        assert!(matches!(twice, Err(Fault::Stale)));
+        assert_eq!(mux.count(), 1);
+        let (denied, ()) = tokio::join!(engine.transparent(target.clone()), async {
+            let flow = next(&mut reader, 3).await;
+            mux.dispatch(flow, Signal::Reset(Fault::Stale)).unwrap();
+            tokio::task::yield_now().await;
+            publish(4, false);
+        });
+        assert!(matches!(denied, Err(Fault::AccessDenied)));
+        assert!(live.cancellation().is_cancelled());
+        assert_eq!(engine.status(id.profile).unwrap().opened, 1);
+    }
+
+    #[test]
+    fn vault_resume_requires_opt_in_and_does_not_depend_on_the_password() {
+        let mut cfg = Profile::demo(false);
+        cfg.protocol = Protocol::ATrust;
+        cfg.username = "sample".into();
+        cfg.gateway = "vpn.example".into();
+        let engine = Engine::new(&Settings::default())
+            .unwrap()
+            .with_password_source(Arc::new(|_| Err(Fault::Vault)))
+            .with_session_source(Arc::new(|_| Ok(Secret::new("session-only"))));
+        assert!(matches!(engine.stored_login(&cfg), Err(Fault::Vault)));
+        cfg.auto_connect = true;
+        let (pass, session) = engine.stored_login(&cfg).unwrap();
+        assert!(pass.expose().is_empty());
+        assert!(session.unwrap().matches(b"session-only"));
+        cfg.protocol = Protocol::EasyConnect;
+        assert!(matches!(engine.stored_login(&cfg), Err(Fault::Vault)));
+        cfg.protocol = Protocol::ATrust;
+        let engine = engine
+            .with_password_source(Arc::new(|_| Ok(Secret::new("saved"))))
+            .with_session_source(Arc::new(|_| Err(Fault::Reauthenticate)));
+        let (pass, session) = engine.stored_login(&cfg).unwrap();
+        assert!(pass.matches(b"saved") && session.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_session_revokes_access_and_only_its_generation_can_retire_credentials() {
+        let profile = Profile {
+            protocol: Protocol::ATrust,
+            username: "fixture".into(),
+            gateway: "vpn.example".into(),
+            auto_connect: true,
+            ..Profile::demo(false)
+        };
+        let engine = Engine::new(&Settings {
+            profiles: vec![profile.clone()],
+            ..Settings::default()
+        })
+        .unwrap();
+        let id = engine.id(profile.id);
+        let mut status = ProfileStatus::new(id, 0);
+        status.phase = Phase::Ready;
+        status.snapshot = Some(Arc::new(Snapshot {
+            revision: 1,
+            refresh_epoch: 0,
+            resources: vec![],
+        }));
+        let slot = Slot {
+            saved_session: Some(SessionUpdate::Active(Secret::new("old"))),
+            allow_save: true,
+            status,
+            ..Slot::new(id, CancellationToken::new(), watch::channel(false).1)
+        };
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(id.profile, slot);
+        let other = engine.id(profile.id);
+        assert_eq!(
+            engine.event(other, Message::SessionExpired(None)),
+            Err(Fault::Stale)
+        );
+        assert!(engine.status(id.profile).unwrap().snapshot.is_some());
+        engine
+            .event(id, Message::SessionExpired(Some(Secret::new("device"))))
+            .unwrap();
+        assert!(engine.status(id.profile).unwrap().snapshot.is_none());
+        engine
+            .scoped(id, |s| {
+                s.revoke();
+                s.status.phase = Phase::Reauthenticate;
+                Ok(())
+            })
+            .unwrap();
+        assert!(engine.take_session_update(other).is_none());
+        assert!(matches!(engine.take_session_update(id),
+            Some(SessionUpdate::Expired(Some(t))) if t.matches(b"device")));
+        assert!(engine.take_session_update(id).is_none());
+        engine.stop_saving_session(profile.id);
+        engine
+            .event(id, Message::Phase(Phase::Authenticating))
+            .unwrap();
+        engine
+            .event(id, Message::SessionExpired(Some(Secret::new("late"))))
+            .unwrap();
+        assert!(engine.take_session_update(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_publications_cannot_reopen_after_wake_or_network_changes() {
+        let profile = Profile::demo(false);
+        let engine = Engine::new(&Settings {
+            profiles: vec![profile.clone()],
+            ..Settings::default()
+        })
+        .unwrap();
+        let id = engine.id(profile.id);
+        let target = Target::new("db.corp.test", 5432).unwrap();
+        let mut status = ProfileStatus::new(id, 0);
+        status.phase = Phase::Authenticating;
+        let slot = Slot {
+            allow_save: true,
+            status,
+            mux: Some(Mux::new(Outbox::start(
+                IpcSession::legacy(id),
+                tokio::io::sink(),
+            ))),
+            ..Slot::new(id, CancellationToken::new(), watch::channel(false).1)
+        };
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(id.profile, slot);
+        let publish = |revision, refresh_epoch| {
+            engine.event(
+                id,
+                Message::Publish(
+                    Snapshot {
+                        revision,
+                        refresh_epoch,
+                        resources: vec![Resource {
+                            pattern: Pattern::parse(&target.host).unwrap(),
+                            first: 5432,
+                            last: 5432,
+                            channel: Channel::Simulated,
+                        }],
+                    },
+                    Some(Secret::new("test rotation")),
+                    Some(LoginPath::Restored),
+                ),
+            )
+        };
+        let authorization = || engine.diagnose(Some(id.profile), &target).authorization;
+        let synced_at = || engine.status(id.profile).unwrap().synced_at;
+        engine.network_changed();
+        engine.event(id, Message::Phase(Phase::Preparing)).unwrap();
+        publish(1, 0).unwrap();
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        assert_eq!(synced_at(), None);
+        publish(2, 1).unwrap();
+        assert_eq!(authorization(), Ok(2));
+        assert!(synced_at().is_some());
+        // Distinguish a real update from an ignored one without a wall-clock sleep.
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&id.profile)
+            .unwrap()
+            .status
+            .synced_at = Some(1);
+        engine.state.lock().unwrap().controller_tick =
+            Some(SystemTime::now() - Duration::from_secs(20));
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        engine.controller_tick();
+        publish(3, 1).unwrap();
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        engine.network_changed();
+        publish(4, 2).unwrap();
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        assert_eq!(publish(5, 4), Err(Fault::Protocol));
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        assert_eq!(synced_at(), Some(1));
+        publish(5, 3).unwrap();
+        assert_eq!(authorization(), Ok(5));
+        assert!(synced_at().is_some_and(|value| value > 1));
+        publish(6, 2).unwrap();
+        assert_eq!(authorization(), Ok(5));
+        assert_eq!(
+            engine.status(profile.id).unwrap().login_path,
+            Some(LoginPath::Restored)
+        );
+        assert!(
+            engine.state.lock().unwrap().sessions[&profile.id]
+                .saved_session
+                .is_some()
+        );
+        engine.stop_saving_session(profile.id);
+        publish(7, 3).unwrap();
+        assert_eq!(authorization(), Ok(7));
+        assert!(
+            engine.state.lock().unwrap().sessions[&profile.id]
+                .saved_session
+                .is_none()
+        );
+        engine.request_disconnect(id.profile);
+        assert_eq!(synced_at(), None);
+    }
+}
