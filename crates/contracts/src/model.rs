@@ -25,8 +25,8 @@ impl Protocol {
             Self::AnyConnect => "AnyConnect",
             Self::Tailscale => "Tailscale",
             Self::PagaGateway => "PagaGateway",
-            Self::DemoA => "模拟项目 A",
-            Self::DemoB => "模拟项目 B",
+            Self::DemoA => "模拟 VPN A",
+            Self::DemoB => "模拟 VPN B",
         }
     }
     pub fn is_demo(self) -> bool {
@@ -318,7 +318,12 @@ impl Profile {
     pub fn demo(second: bool) -> Self {
         Self {
             id: Uuid::new_v4(),
-            alias: if second { "项目 B" } else { "项目 A" }.into(),
+            alias: if second {
+                "测试环境"
+            } else {
+                "研发环境"
+            }
+            .into(),
             protocol: if second {
                 Protocol::DemoB
             } else {
@@ -363,13 +368,13 @@ impl Profile {
     pub fn field_error(&self) -> Option<(ProfileField, &'static str)> {
         use ProfileField::*;
         if self.alias.trim().is_empty() {
-            return Some((Alias, "请输入项目名称"));
+            return Some((Alias, "请输入 VPN 名称"));
         }
         if self.alias.chars().count() > 64 {
-            return Some((Alias, "项目名称最多 64 个字符"));
+            return Some((Alias, "VPN 名称最多 64 个字符"));
         }
         if self.alias.chars().any(char::is_control) {
-            return Some((Alias, "项目名称不能包含换行或控制字符"));
+            return Some((Alias, "VPN 名称不能包含换行或控制字符"));
         }
         if !self.protocol.is_demo() {
             if self.gateway.trim().is_empty() {
@@ -548,33 +553,34 @@ pub struct Target {
     pub host: String,
     pub port: u16,
 }
-fn is_normalized_host(name: &str) -> bool {
-    if name.is_empty() || name.ends_with('.') || name.contains(':') {
-        return false;
+/// Validate canonical wire input and return its address without a second parse.
+/// An abbreviated, hex or octal IP must never be treated as a DNS name.
+fn normalized_ip(name: &str) -> Result<Option<Ipv4Addr>> {
+    if name.len() > 253 {
+        return Err(Fault::InvalidTarget);
     }
-    if name.parse::<Ipv4Addr>().is_ok() {
-        return true;
+    if let Ok(ip) = name.parse() {
+        return Ok(Some(ip));
     }
-    // Reject uppercase, abbreviated/octal IP spellings, and invalid DNS labels without allocating.
-    if name.len() > 253
-        || name.split('.').all(|s| {
-            s.bytes().all(|b| b.is_ascii_digit())
-                || s.strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-    {
-        return false;
-    }
-    name.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
+    let mut numeric = true;
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
+        {
+            return Err(Fault::InvalidTarget);
+        }
+        numeric = numeric
+            && (label.bytes().all(|b| b.is_ascii_digit())
+                || label
+                    .strip_prefix("0x")
+                    .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
+    (!numeric).then_some(None).ok_or(Fault::InvalidTarget)
 }
 
 impl Target {
@@ -595,16 +601,24 @@ impl Target {
         Self::new(host, port)
     }
     pub fn valid(&self) -> bool {
-        self.port > 0 && is_normalized_host(&self.host)
+        self.checked_ip().is_ok()
+    }
+    pub(crate) fn checked_ip(&self) -> Result<Option<Ipv4Addr>> {
+        if self.port == 0 {
+            return Err(Fault::InvalidTarget);
+        }
+        normalized_ip(&self.host)
     }
     /// Background checks require one explicit TCP service, never a local
     /// listener, a broadcast address or the login endpoint itself.
     pub fn valid_idle_target(&self, profile: &Profile) -> bool {
-        self.valid()
-            && !profile.protocol.is_demo()
+        let Ok(ip) = self.checked_ip() else {
+            return false;
+        };
+        !profile.protocol.is_demo()
             && self.host != "localhost"
             && !self.host.ends_with(".localhost")
-            && self.host.parse::<Ipv4Addr>().ok().is_none_or(|ip| {
+            && ip.is_none_or(|ip| {
                 !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
@@ -635,30 +649,12 @@ pub fn normalize(name: &str) -> Result<String> {
     if name.contains(':') {
         return Err(Fault::UnsupportedAddress);
     }
-    if let Ok(ip) = name.parse::<Ipv4Addr>() {
-        return Ok(ip.to_string());
-    }
-    // Reject abbreviated/octal IP spellings. Never reinterpret malformed IPs as names.
-    if name.len() > 253
-        || name.split('.').all(|s| {
-            s.bytes().all(|b| b.is_ascii_digit())
-                || s.strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-        || name.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
+    if name.len() > 253 {
         return Err(Fault::InvalidTarget);
     }
-    Ok(name.to_ascii_lowercase())
+    let canonical = name.to_ascii_lowercase();
+    normalized_ip(&canonical)?;
+    Ok(canonical)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -785,8 +781,8 @@ impl Pattern {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::Exact(s) => is_normalized_host(s),
-            Self::Subdomains(s) => is_normalized_host(s) && s.parse::<Ipv4Addr>().is_err(),
+            Self::Exact(s) => normalized_ip(s).is_ok(),
+            Self::Subdomains(s) => matches!(normalized_ip(s), Ok(None)),
             Self::Network(net) => net.addr() == net.network(),
             Self::Range(a, b) => a <= b,
         }
@@ -874,6 +870,21 @@ pub struct Rule {
     pub kind: RuleKind,
     pub pattern: Pattern,
     pub port: Option<u16>,
+}
+impl Rule {
+    pub fn manual_resource(&self) -> Option<Resource> {
+        let channel = match self.kind {
+            RuleKind::Manual => Channel::Manual,
+            RuleKind::Explicit if self.pattern.interval().is_none() => Channel::ManualDns,
+            _ => return None,
+        };
+        Some(Resource {
+            pattern: self.pattern.clone(),
+            first: self.port.unwrap_or(1),
+            last: self.port.unwrap_or(u16::MAX),
+            channel,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
@@ -1018,21 +1029,8 @@ impl Settings {
         let rules = self
             .rules
             .iter()
-            .filter(|r| {
-                r.profile == id
-                    && (r.kind == RuleKind::Manual
-                        || (r.kind == RuleKind::Explicit && r.pattern.interval().is_none()))
-            })
-            .map(|r| Resource {
-                pattern: r.pattern.clone(),
-                first: r.port.unwrap_or(1),
-                last: r.port.unwrap_or(u16::MAX),
-                channel: if r.kind == RuleKind::Explicit {
-                    Channel::ManualDns
-                } else {
-                    Channel::Manual
-                },
-            });
+            .filter(|r| r.profile == id)
+            .filter_map(Rule::manual_resource);
         let mappings = self.entries.iter().filter_map(|e| match &e.kind {
             EntryKind::Forward { profile, target } if e.enabled && *profile == id => {
                 Some(Resource {
@@ -1232,7 +1230,7 @@ mod tests {
             "::1",
         ] {
             let expected = normalize(host).as_deref() == Ok(host);
-            assert_eq!(is_normalized_host(host), expected, "host={host:?}");
+            assert_eq!(normalized_ip(host).is_ok(), expected, "host={host:?}");
             let target = Target {
                 host: host.into(),
                 port: 443,

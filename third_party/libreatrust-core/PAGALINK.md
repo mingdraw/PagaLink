@@ -1,6 +1,6 @@
 # PagaLink 对 libreatrust-core 的修改
 
-上游为 [jsjtsty/libreatrust](https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1/crates/libreatrust-core) 的 `crates/libreatrust-core`，提交 `9719ec7622b8eefb39a89795cc93a79ebde525e1`，版本 0.3.6。保留上游仓库的 [AGPLv3 许可](LICENSE.txt) 和原作者权利。此版本由 PagaLink contributors 于 2026-12-25 修改，版本标记为 0.3.6-pagalink.1，不代表上游或网关厂商。
+上游为 [jsjtsty/libreatrust](https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1/crates/libreatrust-core) 的 `crates/libreatrust-core`，提交 `9719ec7622b8eefb39a89795cc93a79ebde525e1`，版本 0.3.6。保留上游仓库的 [AGPLv3 许可](LICENSE.txt) 和原作者权利。此版本由 PagaLink contributors 于 2026-12-26 修改，版本标记为 0.3.6-pagalink.1，不代表上游或网关厂商。
 
 - 将密码登录拆为读取配置和提交密码，沿用同一份会话、Cookie 和认证参数。适配器可以在提交前按网关返回的密码登录选项确定认证域。未选定域时保留原账号，选定后只追加一次相同的域后缀。登录选项的展示名称和跳转链接允许缺省。
 - 增加独立的登录方式查询，仅解析登录选项列表，不依赖密码登录参数。认证配置限制为 1 MiB。允许其他登录方式省略认证域，密码入口仍需明确提供域字段，空字符串表示不加后缀。
@@ -25,3 +25,9 @@
 - 2026-12-25，PagaLink contributors 修正 `src/proxy_service.rs` 的不支持协议测试，收到异步错误通知后再核对统计，未改动代理运行逻辑。
 - 2026-12-25，PagaLink contributors 在构建 28 的 `src/auth.rs` 和 `src/types.rs` 中取消密码、图形验证及短信流程的自动授信申请。短信提交明确使用 `skipSecondaryAuth=0`。将自动连接的 Cookie 保留条件与授信申请解耦，继续遵守网关的作用域、更新、删除与有效期限制。
 - 2026-12-25，PagaLink contributors 在 `src/resource.rs` 中直接比较已解析域名的后缀和标签边界，减少逐条构造临时字符串。保留协议、端口、大小写、尾点及同域多应用的优先顺序。
+- 2026-12-26，PagaLink contributors 在 `src/framed.rs` 复用接收缓冲区，按有效区间处理分段和粘包。在 `src/transport.rs` 从完整 TCP 帧提取应用数据，保留数据长度、授权回执、状态尾部、关闭标记和半帧超时校验，去除重复的流式读取及未知控制帧内容日志。
+- 2026-12-26，PagaLink contributors 在 `src/transport.rs` 和 `src/lib.rs` 为托管 TCP 增加指定运行时和独立的异步收发接口。该接口只允许一个读取端，避免同步关闭等待自己的运行时。原同步接口和接收队列上限保持不变。macOS 只对极低延迟且接收缓冲较小的连接尝试扩大缓冲。在 `src/transport/io.rs` 对已就绪的 TLS 套接字直接读写，支持向量写入，阻塞时等待就绪。在 `src/framed.rs` 和读取端区分正常关闭、帧中断和底层连接异常。
+- 2026-12-26，PagaLink contributors 在 `Cargo.toml`、`src/transport.rs` 和 `src/transport/io.rs` 中用 `tokio-util` 的独立取消信号终止撤销连接时排队或阻塞中的发送。上传受阻时继续在原窗口和超时限制内接收 TCP 帧。发送端释放后允许继续下载，读端释放后停止该通道。
+- 2026-12-26，PagaLink contributors 在 `src/resource.rs` 复用解析出的主机名，应用资源按域名一次查表写入。DNS 保留原始名称，同域多应用仍按原顺序保留独立端口与节点组。`src/auth.rs` 简化认证方式的单项回退及资源返回码判断，沿用原有选择和拒绝条件。
+- 2026-12-26，PagaLink contributors 在 `src/transport.rs` 撤回依据握手耗时设置 macOS `SO_RCVBUF` 的改动。并发传输时保留系统的自动窗口调节，插件内部队列的字节上限和背压规则保持不变。下载期间复用等待上传命令的异步任务，收到命令后才重新注册。
+- 2026-12-26，PagaLink contributors 在 `src/types.rs` 和 `src/auth.rs` 恢复登录时申请终端授信的参数。库默认关闭，由 aTrust 插件在提交密码、图形或短信答案时启用。申请与本地 Cookie 留存独立，不改变取码、验证和终端审批流程。

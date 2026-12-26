@@ -109,7 +109,7 @@ async fn open(engine: &Engine, id: Uuid, target: &Target) -> DuplexStream {
     app
 }
 
-async fn echo(app: &mut DuplexStream, expected: &[u8]) {
+async fn echo(app: &mut impl pagalink_transport::Stream, expected: &[u8]) {
     timeout(WAIT, async {
         app.write_all(expected).await.unwrap();
         let mut result = vec![0; expected.len()];
@@ -118,6 +118,39 @@ async fn echo(app: &mut DuplexStream, expected: &[u8]) {
     })
     .await
     .unwrap();
+}
+
+const BULK: usize = 4 * 1024 * 1024;
+
+// Allocate before join! polls any direction, so one stream's throughput does
+// not include preparing the other streams' test data.
+fn bulk_echo(
+    app: &mut impl pagalink_transport::Stream,
+    service: impl std::fmt::Debug,
+) -> impl Future<Output = ()> {
+    let label = format!("{service:?}");
+    let mut data: Vec<u8> = (0..BULK).map(|i| (i % 251) as u8).collect();
+    // Concurrent services can have identical addresses. Mark every block so
+    // that swapping even a portion of their payloads fails the check.
+    for block in data.as_chunks_mut::<CHUNK>().0 {
+        block[..label.len()].copy_from_slice(label.as_bytes());
+    }
+    let mut reply = vec![0; BULK];
+    async move {
+        let (mut rx, mut tx) = tokio::io::split(app);
+        let start = std::time::Instant::now();
+        timeout(WAIT, async {
+            tokio::try_join!(tx.write_all(&data), rx.read_exact(&mut reply)).unwrap();
+        })
+        .await
+        .expect("bulk echo stalled");
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(reply == data, "corrupt {label} echo");
+        println!(
+            "bulk {label} MiB/s={:.3}",
+            BULK as f64 / 1048576.0 / elapsed
+        );
+    }
 }
 
 #[tokio::test]

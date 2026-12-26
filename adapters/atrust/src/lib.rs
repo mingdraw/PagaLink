@@ -9,16 +9,8 @@ use libreatrust_core::{
 };
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::{Adapter, Dial, Prompts, Tcp, Tunnel, blocking};
-use std::{
-    io,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
-    task::JoinHandle,
-};
+use std::sync::{Arc, Mutex};
+use tokio::io::AsyncReadExt;
 
 pub struct ATrust;
 struct Session {
@@ -30,7 +22,7 @@ struct Session {
 }
 struct Authorized {
     client: AtrClient,
-    grants: Arc<Vec<Resource>>,
+    grants: Grants,
     selectors: Vec<Resource>,
     cache: dns::ScopedCache,
     revision: u64,
@@ -379,12 +371,14 @@ impl Adapter for ATrust {
                         let config = AuthConfig {
                             login_domain: cfg.realm.clone(),
                             gateway_sha256: pin,
-                            // Auto-connect can reuse gateway-issued state, never request approval.
                             retain_login_cookies: cfg.auto_connect,
                             ..auth_config(&gateway)
                         };
                         let mut auth = AuthSession::new(AuthConfig {
                             certificate_review: review,
+                            // Only login answers carry the request. The gateway still
+                            // decides which challenges and approvals are required.
+                            request_terminal_trust: true,
                             ..config.clone()
                         })
                         .map_err(classify)?;
@@ -478,7 +472,7 @@ impl Adapter for ATrust {
                             auth: config,
                             state: Arc::new(Mutex::new(Authorized {
                                 client,
-                                grants: Arc::new(first),
+                                grants: first.into(),
                                 selectors: vec![],
                                 cache: dns::ScopedCache::new(id),
                                 revision: 0,
@@ -561,16 +555,20 @@ impl Tunnel for Session {
     fn take_terminal_login(&self) -> Option<Secret> {
         self.state.lock().unwrap().terminal.take()
     }
-    async fn resources(&self) -> Result<Vec<Resource>> {
+    async fn resources(&self) -> Result<Grants> {
         {
             let mut state = self.state.lock().unwrap();
             if state.revision == 0 {
-                let mut grants = state.grants.as_ref().clone();
-                dns::selectors(&state.client, &state.selectors, &mut grants)?;
-                state.grants = Arc::new(grants.clone());
+                let Authorized {
+                    client,
+                    selectors,
+                    grants,
+                    ..
+                } = &mut *state;
+                dns::selectors(client, selectors, grants.edit())?;
                 state.revision = 1;
                 state.cache.replace(1);
-                return Ok(grants);
+                return Ok(state.grants.clone());
             }
         }
         let state = self.state.clone();
@@ -602,10 +600,10 @@ impl Tunnel for Session {
             }
             dns::selectors(&next, &guard.selectors, &mut grants)?;
             guard.client = next;
-            guard.grants = Arc::new(grants.clone());
+            guard.grants = grants.into();
             guard.revision += 1;
             guard.cache.replace(guard.revision);
-            Ok(grants)
+            Ok(guard.grants.clone())
         })
         .await
     }
@@ -685,93 +683,45 @@ impl Session {
         client.node_reviews = reviews;
         let (target, required) =
             dns::destination(&client, &grants, &cache, revision, target).await?;
-        if !Arc::ptr_eq(&self.state.lock().unwrap().grants, &grants) {
+        if !self.state.lock().unwrap().grants.same_instance(&grants) {
             return Err(Fault::Stale);
         }
         // destination() requires a native TCP grant for the final target.
         // The SDK itself selects the app and verifies its published node group
         // before connecting. Keep that lookup on the blocking worker, once.
+        let runtime = tokio::runtime::Handle::current();
         let tunnel = blocking(move || {
-            client
-                .open_tcp_tunnel(&target.host, target.port)
+            atr::TcpTunnel::connect_on(&client, &target.host, target.port, &runtime)
                 .map_err(classify)
         })
         .await?;
-        if !Arc::ptr_eq(&self.state.lock().unwrap().grants, &grants) {
+        if !self.state.lock().unwrap().grants.same_instance(&grants) {
             return Err(Fault::Stale);
         }
-        Ok(Tcp::new(Managed::new(tunnel), required))
+        Ok(managed(tunnel, required))
     }
 }
 
-// The upstream API is chunk-based. Dropping the flow aborts both pumps, including
-// when neither peer sends anything after access has been revoked.
-struct Managed {
-    stream: DuplexStream,
-    task: JoinHandle<()>,
-}
-impl Managed {
-    fn new(tunnel: atr::TcpTunnel) -> Self {
-        let (stream, bridge) = tokio::io::duplex(4 * CHUNK);
-        let (mut rd, mut wr) = tokio::io::split(bridge);
-        let task = tokio::spawn(async move {
-            let upload = async {
-                let mut buf = [0u8; CHUNK];
-                loop {
-                    let n = rd.read(&mut buf).await?;
-                    if n == 0 {
-                        return Ok::<_, Fault>(());
-                    }
-                    if tunnel
-                        .send_chunk(buf[..n].to_vec())
-                        .await
-                        .map_err(classify)?
-                        != n
-                    {
-                        return Err(Fault::Network);
-                    }
+fn managed((reader, tunnel): (atr::TcpReader, atr::TcpSender), required: Vec<Target>) -> Tcp {
+    let (wr, mut rd) = tokio_util::io::simplex::new(4 * CHUNK);
+    let stream = tokio::io::join(reader, wr);
+    Tcp::new(stream, required)
+        .drain_on_read_error()
+        .with_driver(async move {
+            loop {
+                // Leave room for the native length header in four TLS records.
+                const PAYLOAD: usize = 64 * 1024 - 4;
+                let mut buf = Vec::with_capacity(PAYLOAD);
+                let Ok(n) = (&mut rd).take(PAYLOAD as u64).read_buf(&mut buf).await else {
+                    break;
+                };
+                // The worker also reports a failed send to the reader after
+                // any complete frames. Close this writer without replaying.
+                if n == 0 || !matches!(tunnel.send_chunk(buf).await, Ok(sent) if sent == n) {
+                    break;
                 }
-            };
-            let download = async {
-                while let Some(chunk) = tunnel.recv_chunk().await.map_err(classify)? {
-                    wr.write_all(&chunk).await?;
-                }
-                wr.shutdown().await?;
-                Ok::<_, Fault>(())
-            };
-            let _ = tokio::try_join!(upload, download);
-        });
-        Self { stream, task }
-    }
-}
-impl Drop for Managed {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-impl AsyncRead for Managed {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-impl AsyncWrite for Managed {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
+            }
+        })
 }
 
 #[cfg(test)]
@@ -962,7 +912,7 @@ mod tests {
             dns::selectors(client, &[], &mut grants).unwrap();
             grants
         };
-        let grants = load(&mut client, &payload);
+        let grants: Grants = load(&mut client, &payload).into();
         let allowed = |rules: &[Resource], name: &str| {
             rules.iter().any(|g| {
                 g.channel == Channel::GatewayDns && g.allows(&Target::new(name, 443).unwrap())
@@ -1055,6 +1005,7 @@ mod tests {
         client.set_resource(snapshot);
         dns::selectors(&client, &selectors, &mut grants).unwrap();
         assert!(grants.iter().any(Resource::dns_only));
+        let grants: Grants = grants.into();
         let (dst, required) = dns::destination(
             &client,
             &grants,

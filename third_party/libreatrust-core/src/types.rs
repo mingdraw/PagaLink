@@ -69,6 +69,10 @@ pub struct AuthConfig {
     pub platform: String,
     pub login_domain: String,
     pub preferred_auth_type: Option<String>,
+    /// Ask the gateway to recognize this terminal on subsequent logins.
+    /// This preference neither authorizes a session nor changes local storage.
+    #[serde(skip)]
+    pub request_terminal_trust: bool,
     /// Local auto-connect preference, never part of an authentication request.
     #[serde(skip)]
     pub retain_login_cookies: bool,
@@ -89,6 +93,7 @@ impl Default for AuthConfig {
             platform: default_platform_name().into(),
             login_domain: String::new(),
             preferred_auth_type: None,
+            request_terminal_trust: false,
             retain_login_cookies: false,
             io_timeout_ms: 20_000,
             gateway_sha256: None,

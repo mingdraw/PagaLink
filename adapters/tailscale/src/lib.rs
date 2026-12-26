@@ -479,7 +479,7 @@ impl Tunnel for Tailnet {
             }
         }
     }
-    async fn resources(&self) -> Result<Vec<Resource>> {
+    async fn resources(&self) -> Result<Grants> {
         let lock = self.device.read().await;
         current(
             lock.as_ref().ok_or(Fault::ProfileOffline)?,
@@ -487,6 +487,7 @@ impl Tunnel for Tailnet {
         )
         .await?
         .resources()
+        .map(Into::into)
     }
     async fn health(&self) -> Result<()> {
         let lock = self.device.read().await;

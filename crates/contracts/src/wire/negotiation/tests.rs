@@ -9,6 +9,162 @@ fn session() -> SessionId {
 }
 
 #[tokio::test]
+async fn cancelled_reader_resumes_partial_header_and_body_for_both_versions() {
+    for offer in [IpcOffer::LEGACY, IpcOffer::CURRENT] {
+        let ipc = IpcOffer::CURRENT
+            .negotiate(offer)
+            .unwrap()
+            .session(session());
+        let mut bytes = vec![];
+        for msg in [
+            Message::Ping,
+            Message::Authenticate(Secret::new("synthetic-only")),
+            Message::Stop,
+        ] {
+            ipc.frame(msg).unwrap().write(&mut bytes).await.unwrap();
+        }
+        let (mut tx, rx) = tokio::io::duplex(512);
+        let mut reader = FrameReader::new(ipc, rx);
+        tx.write_all(&bytes[..2]).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = reader.recv() => panic!("accepted a partial header"),
+            _ = std::future::ready(()) => {}
+        }
+        let split = bytes.len() - 45;
+        tx.write_all(&bytes[2..split]).await.unwrap();
+        assert!(matches!(reader.recv().await, Ok(Message::Ping)));
+        tokio::select! {
+            biased;
+            _ = reader.recv() => panic!("accepted a partial body"),
+            _ = std::future::ready(()) => {}
+        }
+        tx.write_all(&bytes[split..]).await.unwrap();
+        assert!(
+            matches!(reader.recv().await, Ok(Message::Authenticate(s)) if s.matches(b"synthetic-only"))
+        );
+        assert!(reader.buf[4..reader.offset].iter().all(|b| *b == 0));
+        assert!(matches!(reader.recv().await, Ok(Message::Stop)));
+        drop(tx);
+        assert!(matches!(reader.recv().await, Err(Fault::ProcessLost)));
+    }
+}
+
+#[tokio::test]
+async fn batches_preserve_order_stop_at_secrets_and_bound_large_frames() {
+    let ipc = IpcSession::legacy(session());
+    let mut bytes = vec![];
+    let mut scratch = FrameBuf::default();
+    let mut messages = [
+        Message::Pong,
+        Message::Authenticate(Secret::new("x".repeat(80 * 1024))),
+        Message::Stop,
+    ]
+    .into_iter();
+    ipc.frame(Message::Ping)
+        .unwrap()
+        .write_batch(&mut bytes, &mut scratch, || {
+            messages.next().map(|m| ipc.frame(m)).transpose()
+        })
+        .await
+        .unwrap();
+    assert!(scratch.0.is_empty() && scratch.0.capacity() <= FRAME_BUF_SHRINK_AT);
+    assert_eq!(messages.len(), 1);
+    ipc.frame(messages.next().unwrap())
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    let mut reader = FrameReader::new(ipc, bytes.as_slice());
+    assert!(matches!(reader.recv().await, Ok(Message::Ping)));
+    assert!(matches!(reader.recv().await, Ok(Message::Pong)));
+    assert!(
+        matches!(reader.recv().await, Ok(Message::Authenticate(s)) if s.expose().len()==80*1024)
+    );
+    assert!(matches!(reader.recv().await, Ok(Message::Stop)));
+    assert!(reader.buf.capacity() <= FRAME_BUF_SHRINK_AT);
+
+    let (mut writer, _blocked) = tokio::io::duplex(1);
+    let auth = ipc
+        .frame(Message::Authenticate(Secret::new("test-only")))
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = auth.write_buffered(&mut writer, &mut scratch) => panic!("write did not block"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(scratch.0.is_empty());
+}
+
+#[tokio::test]
+async fn bulk_writes_reuse_the_buffer_after_an_oversized_message() {
+    let ipc = IpcSession::legacy(session());
+    let mut scratch = FrameBuf::default();
+    let mut sink = tokio::io::sink();
+    ipc.frame(Message::Authenticate(Secret::new("x".repeat(80 * 1024))))
+        .unwrap()
+        .write_buffered(&mut sink, &mut scratch)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let data = || {
+            ipc.frame(Message::Stream {
+                flow: u64::MAX,
+                signal: Signal::Data(vec![1; CHUNK]),
+            })
+        };
+        data()
+            .unwrap()
+            .write_batch(&mut sink, &mut scratch, || data().map(Some))
+            .await
+            .unwrap();
+        assert!((3 * CHUNK..=FRAME_BUF_SHRINK_AT).contains(&scratch.0.capacity()));
+    }
+}
+
+#[tokio::test]
+async fn coalesced_frames_enforce_identity_version_and_fail_on_invalid_lengths() {
+    let ipc = IpcSession::legacy(session());
+    let first = ipc.frame(Message::Ping).unwrap();
+    for different_version in [false, true] {
+        let mut second = ipc.frame(Message::Stop).unwrap();
+        if different_version {
+            second.version += 1;
+        } else {
+            second.session.generation += 1;
+        }
+        let mut bytes = vec![];
+        first.write(&mut bytes).await.unwrap();
+        second.write(&mut bytes).await.unwrap();
+        let mut reader = FrameReader::new(ipc, bytes.as_slice());
+        assert!(matches!(reader.recv().await, Ok(Message::Ping)));
+        let expected = if different_version {
+            Fault::Protocol
+        } else {
+            Fault::Stale
+        };
+        assert_eq!(reader.recv().await.err(), Some(expected));
+        bytes.clear();
+        let mut next = Some(second);
+        let result = first
+            .write_batch(&mut bytes, &mut FrameBuf::default(), || Ok(next.take()))
+            .await;
+        assert_eq!(result, Err(Fault::Protocol));
+        assert!(bytes.is_empty());
+    }
+    for (data, error) in [
+        (vec![0; 4], Fault::Protocol),
+        (vec![255; 4], Fault::Protocol),
+        (vec![0, 0, 0, 50, 1], Fault::ProcessLost),
+        (vec![0, 0, 0, 1, 0], Fault::Protocol),
+    ] {
+        let mut reader = FrameReader::new(ipc, data.as_slice());
+        assert_eq!(reader.recv().await.err(), Some(error));
+        assert!(reader.buf.iter().skip(4).all(|b| *b == 0));
+    }
+}
+
+#[tokio::test]
 async fn build_38_bootstrap_and_runtime_bytes_are_frozen() {
     // These are build-38 postcard tags and field bytes, independent of
     // the current encoder. The leading four bytes count the payload only.
@@ -21,6 +177,13 @@ async fn build_38_bootstrap_and_runtime_bytes_are_frozen() {
         ),
         (Message::Authenticate(Secret::new("x")), b"\x03\x01x"),
         (Message::Ping, b"\x0c"),
+        (
+            Message::Stream {
+                flow: 11,
+                signal: Signal::Data(b"abc".to_vec()),
+            },
+            b"\x09\x0b\x02\x03abc",
+        ),
         (Message::Stop, b"\x0f"),
         (Message::DerpRetry(None), b"\x19\x00"),
     ] {

@@ -132,7 +132,7 @@ impl Dashboard {
         let pass = field(
             w,
             cx,
-            &format!("输入此项目的{}", p.protocol.secret_label()),
+            &format!("输入此 VPN 的{}", p.protocol.secret_label()),
             "",
             true,
         );

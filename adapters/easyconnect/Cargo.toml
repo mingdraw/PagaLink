@@ -1,6 +1,6 @@
 [package]
 name = "pagalink-easyconnect"
-version = "0.1.0"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -10,15 +10,16 @@ pagalink-contracts.workspace = true
 pagalink-gateway-tls.workspace = true
 hex = "0.4"
 pagalink-transport.workspace = true
+pagalink-vpn-net = { workspace = true, features = ["ip"] }
 async-trait.workspace = true
 tokio.workspace = true
 ec-compat = { path = "../../third_party/ec-compat" }
 serde_json.workspace = true
 zeroize.workspace = true
-simple-dns = "0.13"
-ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "=0.43.0", features = ["std", "tokio"] }
 
 [dev-dependencies]
+simple-dns = "0.13"
+ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "=0.43.0", features = ["std", "tokio"] }
 rcgen = "0.14"
 rsa = "0.9"
 sha2 = "0.10"

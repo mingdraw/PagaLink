@@ -46,25 +46,31 @@ pub fn stack_mtu(configured: Option<u64>) -> usize {
     }
 }
 
-pub fn validate_ipv4_packet(packet: &[u8], expected_source: Option<Ipv4Addr>) -> Result<()> {
+/// Validate the header as soon as it is available. Incomplete packets may
+/// wait for another record, but an invalid length must never grow the buffer.
+pub(super) fn packet_len(packet: &[u8]) -> Result<Option<usize>> {
     if packet.len() < IPV4_MIN_HEADER_LEN {
-        return Err(Error(
-            "IPv4 packet is shorter than the minimum header".into(),
-        ));
+        return Ok(None);
     }
     if packet[0] >> 4 != 4 {
         return Err(Error("packet is not IPv4".into()));
     }
     let header_length = usize::from(packet[0] & 0x0f) * 4;
-    if header_length < IPV4_MIN_HEADER_LEN || header_length > packet.len() {
+    if header_length < IPV4_MIN_HEADER_LEN {
         return Err(Error("IPv4 header length is invalid".into()));
     }
     let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    if total_length != packet.len() || total_length < header_length {
-        return Err(Error("IPv4 total length does not match packet size".into()));
+    if !(header_length..=MAX_TUNNEL_PACKET_BYTES).contains(&total_length) {
+        return Err(Error(
+            "tunnel stream declares an invalid IPv4 length".into(),
+        ));
     }
-    if packet.len() > MAX_TUNNEL_PACKET_BYTES {
-        return Err(Error("IPv4 packet exceeds the tunnel framing limit".into()));
+    Ok((packet.len() >= total_length).then_some(total_length))
+}
+
+pub fn validate_ipv4_packet(packet: &[u8], expected_source: Option<Ipv4Addr>) -> Result<()> {
+    if packet_len(packet)? != Some(packet.len()) {
+        return Err(Error("IPv4 total length does not match packet size".into()));
     }
     if let Some(expected_source) = expected_source
         && packet[12..16] != expected_source.octets()
@@ -86,29 +92,7 @@ pub fn push_and_extract_ipv4(
         ));
     }
     buffered.extend_from_slice(chunk);
-    if buffered.len() < IPV4_MIN_HEADER_LEN {
-        return Ok(None);
-    }
-    if buffered[0] >> 4 != 4 {
-        return Err(Error("tunnel stream does not begin with IPv4".into()));
-    }
-    let header_length = usize::from(buffered[0] & 0x0f) * 4;
-    if header_length < IPV4_MIN_HEADER_LEN {
-        return Err(Error("tunnel stream has an invalid IPv4 header".into()));
-    }
-    let total_length = usize::from(u16::from_be_bytes([buffered[2], buffered[3]]));
-    if total_length < header_length || total_length > MAX_TUNNEL_PACKET_BYTES {
-        return Err(Error(
-            "tunnel stream declares an invalid IPv4 length".into(),
-        ));
-    }
-    if buffered.len() < total_length {
-        return Ok(None);
-    }
-    let packet_bytes: Vec<u8> = buffered.drain(..total_length).collect();
-    let packet = Zeroizing::new(packet_bytes);
-    validate_ipv4_packet(&packet, None)?;
-    Ok(Some(packet))
+    Ok(packet_len(buffered)?.map(|n| Zeroizing::new(buffered.drain(..n).collect())))
 }
 
 #[cfg(test)]

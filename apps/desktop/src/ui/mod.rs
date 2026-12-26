@@ -22,6 +22,7 @@ mod connection;
 #[cfg(all(feature = "visual-check", debug_assertions))]
 pub(crate) use captcha::test_image;
 mod methods;
+mod order;
 mod overview;
 mod plugins;
 mod profiles;
@@ -408,6 +409,7 @@ pub struct Dashboard {
     catalog: catalog::Catalog,
     field_error: Option<validation::FieldError>,
     scroll: ScrollHandle,
+    nav_scroll: ScrollHandle,
     remember: bool,
     auto_connect: bool,
     node_check: profiles::NodeCheck,
@@ -461,6 +463,7 @@ impl Dashboard {
             catalog: catalog::Catalog::default(),
             field_error: None,
             scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
             remember: false,
             auto_connect: false,
             node_check: profiles::NodeCheck::Verify,
@@ -569,6 +572,43 @@ impl Dashboard {
         );
         self.field_subs.push(sub);
     }
+    pub(super) fn open_from_tray(
+        &mut self,
+        destination: crate::tray::Destination,
+        w: &mut Window,
+        cx: &mut Ui,
+    ) {
+        use crate::tray::Destination;
+        let view = self.client.view();
+        let exists = |id| view.config.profiles.iter().any(|p| p.id == id);
+        match destination {
+            Destination::Main => return,
+            Destination::Page(Page::Details(id)) if !exists(id) => return,
+            Destination::Page(page) => {
+                if self.page != page {
+                    self.go(page, w, cx);
+                }
+            }
+            Destination::Connect(id, version) => {
+                if view.version != version
+                    || !exists(id)
+                    || self.page == Page::Login(id)
+                    || view.phase(id).active()
+                {
+                    return;
+                }
+                // A saved login can start without replacing an in-progress form.
+                if !view.can_connect(id) {
+                    self.queue.clear();
+                } else if matches!(self.page, Page::Home | Page::Details(_)) {
+                    self.go(Page::Details(id), w, cx);
+                }
+                self.connect(id, w, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
         self.awaiting_resume = None;
         self.error = None;
@@ -784,10 +824,11 @@ impl Dashboard {
         let mut list = col()
             .gap(px(4.))
             .id("profiles")
+            .track_scroll(&self.nav_scroll)
             .min_h_0()
             .flex_1()
             .overflow_y_scroll();
-        for p in &view.config.profiles {
+        for (index, p) in view.config.profiles.iter().enumerate() {
             let id = p.id;
             let selected = matches!(self.page,Page::Details(k)|Page::Login(k)|Page::Edit(Some(k))|Page::Rule(k)|Page::Mapping(Some(k),_)|Page::Delete(k) if k==id);
             let phase = view.phase(id);
@@ -800,45 +841,42 @@ impl Dashboard {
                 Phase::Failed | Phase::Unsupported => c.bad,
                 _ => c.sub,
             };
-            list = list.child(
-                row()
-                    .id(SharedString::from(format!("vpn-{id}")))
-                    .h(px(51.))
-                    .flex_none()
-                    .px(px(12.))
-                    .w_full()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .bg(rgb(if selected { c.tint } else { c.rail }))
-                    .hover(move |d| d.bg(rgb(if selected { c.tint } else { c.base })))
-                    .child(dot(color))
-                    .child(
-                        col()
-                            .gap_0()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                title(p.alias.clone(), 13., if selected { c.blue } else { c.ink })
-                                    .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .min_w_0()
-                                    .child(
-                                        text(format!("{} ·", p.protocol.label()), 11., c.sub)
-                                            .flex_none(),
-                                    )
-                                    .child(
-                                        text(view.phase_label(id), 11., status_color).truncate(),
-                                    ),
-                            ),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.go(Page::Details(id), w, cx);
-                        cx.notify();
-                    })),
-            );
+            let item = row()
+                .id(SharedString::from(format!("vpn-{id}")))
+                .h(px(51.))
+                .flex_none()
+                .pl(px(12.))
+                .pr(px(6.))
+                .gap(px(7.))
+                .w_full()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .bg(rgb(if selected { c.tint } else { c.rail }))
+                .hover(move |d| d.bg(rgb(if selected { c.tint } else { c.base })))
+                .child(dot(color))
+                .child(
+                    col()
+                        .gap_0()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            title(p.alias.clone(), 13., if selected { c.blue } else { c.ink })
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .child(
+                                    text(format!("{} ·", p.protocol.label()), 11., c.sub)
+                                        .flex_none(),
+                                )
+                                .child(text(view.phase_label(id), 11., status_color).truncate()),
+                        ),
+                )
+                .when(view.config.profiles.len() > 1, |r| r.child(order::grip(c)));
+            let item = order::source(item, view, index, c, cx);
+            list = list.child(order::target(item, id, index, c, cx));
         }
         let mut nav = col()
             .flex_none()
@@ -989,7 +1027,7 @@ impl Render for Dashboard {
                 }
             } else {
                 self.go(Page::Home, window, cx);
-                self.error = Some("配置已更新，请重新确认要登录的项目。".into());
+                self.error = Some("配置已更新，请重新确认要登录的 VPN。".into());
             }
         }
         let body = match self.page {

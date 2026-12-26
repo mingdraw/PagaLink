@@ -1,23 +1,11 @@
 use crate::policy::Policy;
 use ec_compat::engine::netstack::VirtualNetstack;
-use pagalink_contracts::{Fault, Result};
-use pagalink_transport::dns::{
-    Answer,
-    packet::{parse, query},
-};
-use std::{net::SocketAddr, time::Duration};
-use tokio::time::timeout;
+use pagalink_contracts::Result;
+use pagalink_transport::dns::Answer;
+use pagalink_vpn_net::ip::lookup_udp;
+use std::time::Duration;
 
 pub async fn lookup(stack: &VirtualNetstack, policy: &Policy, host: &str) -> Result<Answer> {
-    lookup_with(policy, host, || stack.bind_udp()).await
-}
-
-// Both the production tunnel and the isolated test links use the same virtual
-// UDP socket type. A host socket cannot be supplied here.
-async fn lookup_with<F, E>(policy: &Policy, host: &str, bind: impl Fn() -> F) -> Result<Answer>
-where
-    F: Future<Output = std::result::Result<ts_netstack_smoltcp::netsock::UdpSocket, E>>,
-{
     if let Some(&ip) = policy.hosts.get(host) {
         return Ok(Answer {
             addresses: vec![ip],
@@ -25,38 +13,21 @@ where
             ttl: Duration::from_secs(30),
         });
     }
-    for &server in policy.servers_for(host) {
-        let dest = SocketAddr::from((server, 53));
-        let (id, body) = query(host)?;
-        let attempt = async {
-            let socket = bind().await.map_err(|_| Fault::Dns)?;
-            socket.send_to(dest, &body).await.map_err(|_| Fault::Dns)?;
-            // recv_from may silently truncate the datagram. Reject oversize
-            // answers even if the prefix looks like a complete reply.
-            let (source, bytes) = socket.recv_from_bytes().await.map_err(|_| Fault::Dns)?;
-            if source != dest || bytes.len() > 4096 {
-                return Err(Fault::Dns);
-            }
-            parse(&bytes, id, host)
-        };
-        match timeout(Duration::from_secs(3), attempt).await {
-            Err(_) | Ok(Err(Fault::Dns)) => continue,
-            Ok(result) => return result,
-        }
-    }
-    Err(Fault::Dns)
+    lookup_udp(policy.servers_for(host), host, || stack.bind_udp()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pagalink_transport::dns::packet::question;
+    use pagalink_contracts::Fault;
+    use pagalink_transport::dns::packet::{parse, question};
     use simple_dns::{CLASS, Name, Packet, PacketFlag, rdata::RData};
     use simple_dns::{
         ResourceRecord,
         rdata::{A, CNAME},
     };
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::time::timeout;
     use ts_netstack_smoltcp::{CreateSocket, HasChannel, netcore::NetstackControl, piped_pair};
 
     #[derive(Clone, Copy)]
@@ -64,6 +35,7 @@ mod tests {
         Address(u8),
         UnexpectedPort,
         Oversize,
+        Denied,
     }
 
     // A client and resolver communicate via actual IPv4 datagrams on a
@@ -83,7 +55,11 @@ mod tests {
         rx.set_ips([resolver.into()]).await.unwrap();
         let dns = rx.udp_bind((resolver, 53).into()).await.unwrap();
         let policy = Policy {
-            servers: vec![resolver],
+            servers: if matches!(mode, Response::Denied) {
+                vec![resolver, Ipv4Addr::new(10, 0, 0, 54)]
+            } else {
+                vec![resolver]
+            },
             ..Default::default()
         };
         let name = "split.corp.test";
@@ -109,7 +85,11 @@ mod tests {
                 CLASS::IN,
                 25,
                 RData::A(A {
-                    address: 0x0a000000 | u32::from(octet),
+                    address: if matches!(mode, Response::Denied) {
+                        0x7f000001
+                    } else {
+                        0x0a000000 | u32::from(octet)
+                    },
                 }),
             ));
             let mut answer = reply.build_bytes_vec_compressed().unwrap();
@@ -124,7 +104,10 @@ mod tests {
             }
         };
         let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(lookup_with(&policy, name, || tx.udp_bind(local)), respond)
+            tokio::join!(
+                lookup_udp(policy.servers_for(name), name, || tx.udp_bind(local)),
+                respond
+            )
         })
         .await
         .expect("isolated DNS query timeout");
@@ -156,7 +139,7 @@ mod tests {
             ..Default::default()
         };
         let port = std::cell::Cell::new(49000);
-        let lookup = lookup_with(&policy, "db.test", || {
+        let lookup = lookup_udp(policy.servers_for("db.test"), "db.test", || {
             port.set(port.get() + 1);
             tx.udp_bind((local, port.get()).into())
         });
@@ -213,6 +196,10 @@ mod tests {
             let result = exchange(mode).await;
             assert!(matches!(result, Err(Fault::Dns)));
         }
+        assert!(matches!(
+            exchange(Response::Denied).await,
+            Err(Fault::AccessDenied)
+        ));
     }
 
     #[test]

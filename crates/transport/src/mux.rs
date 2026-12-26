@@ -4,17 +4,20 @@ use pagalink_contracts::{Fault, NodeCertificate, Result, Target, wire::*};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Semaphore, mpsc, oneshot},
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;
 
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,14 +30,13 @@ pub struct Outbox {
     failed: CancellationToken,
 }
 impl Outbox {
-    pub fn start(ipc: IpcSession, writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
+    pub fn start(ipc: IpcSession, mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
         let (control, mut high) = mpsc::channel(CONTROL_QUEUE);
         let (data, mut normal) = mpsc::channel(MAX_FLOWS);
         let failed = CancellationToken::new();
         let ended = failed.clone();
         tokio::spawn(async move {
-            let mut writer = BufWriter::with_capacity(64 * 1024, writer);
-            let mut scratch = FrameBuf::with_capacity(CHUNK + 64);
+            let mut scratch = FrameBuf::default();
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -44,24 +46,14 @@ impl Outbox {
                 };
                 let ok = timeout(WRITE_TIMEOUT, async {
                     ipc.frame(msg)?
-                        .write_buffered(&mut writer, &mut scratch)
+                        .write_batch(&mut writer, &mut scratch, || {
+                            high.try_recv()
+                                .or_else(|_| normal.try_recv())
+                                .ok()
+                                .map(|msg| ipc.frame(msg))
+                                .transpose()
+                        })
                         .await?;
-                    // Coalesce already-queued frames with control priority and no added delay.
-                    for _ in 0..16 {
-                        if writer.buffer().len() >= 48 * 1024 {
-                            break;
-                        }
-                        let next = match high.try_recv() {
-                            Ok(msg) => msg,
-                            Err(_) => match normal.try_recv() {
-                                Ok(msg) => msg,
-                                Err(_) => break,
-                            },
-                        };
-                        ipc.frame(next)?
-                            .write_buffered(&mut writer, &mut scratch)
-                            .await?;
-                    }
                     writer.flush().await.map_err(Fault::from)
                 })
                 .await;
@@ -134,6 +126,16 @@ struct Route {
     cancel: CancellationToken,
 }
 
+impl Route {
+    fn abort(&mut self, reason: Fault) {
+        // An opening flow is waiting on the reply, not the relay token.
+        if let Some(reply) = self.ready.take() {
+            let _ = reply.send(Err(reason));
+        }
+        self.cancel.cancel();
+    }
+}
+
 #[derive(Default)]
 struct Routes {
     entries: HashMap<u64, Route>,
@@ -196,6 +198,7 @@ impl Mux {
             credits,
             cancel,
             relay: false,
+            per_block_credit: false,
             finished: false,
         })
     }
@@ -212,7 +215,7 @@ impl Mux {
             return Ok(());
         }
         if route.remote_fin && matches!(signal, Signal::Data(_) | Signal::Fin) {
-            route.cancel.cancel();
+            route.abort(Fault::Protocol);
             return self.reject(id, Fault::Protocol);
         }
         match signal {
@@ -240,10 +243,7 @@ impl Mux {
                     .try_send(Some(Block { bytes, stats }))
                     .is_err()
                 {
-                    if let Some(tx) = route.ready.take() {
-                        let _ = tx.send(Err(Fault::Busy));
-                    }
-                    route.cancel.cancel();
+                    route.abort(Fault::Busy);
                     self.reject(id, Fault::Busy)?;
                 }
             }
@@ -256,19 +256,11 @@ impl Mux {
             Signal::Fin => {
                 route.remote_fin = true;
                 if route.incoming.try_send(None).is_err() {
-                    if let Some(tx) = route.ready.take() {
-                        let _ = tx.send(Err(Fault::Protocol));
-                    }
-                    route.cancel.cancel();
+                    route.abort(Fault::Protocol);
                     self.reject(id, Fault::Protocol)?;
                 }
             }
-            Signal::Reset(err) => {
-                if let Some(tx) = route.ready.take() {
-                    let _ = tx.send(Err(err));
-                }
-                route.cancel.cancel();
-            }
+            Signal::Reset(err) => route.abort(err),
         }
         Ok(())
     }
@@ -304,10 +296,7 @@ impl Mux {
                 } else {
                     Fault::AccessDenied
                 };
-                if let Some(tx) = route.ready.take() {
-                    let _ = tx.send(Err(reason));
-                }
-                route.cancel.cancel();
+                route.abort(reason);
                 let _ = self.reject(id, reason);
             }
         }
@@ -325,9 +314,16 @@ pub struct Flow {
     credits: Arc<Semaphore>,
     cancel: CancellationToken,
     relay: bool,
+    per_block_credit: bool,
     finished: bool,
 }
 impl Flow {
+    /// Let a slow local consumer free each slot as soon as that block has
+    /// been written and flushed. The peer still has the full send window.
+    pub fn acknowledge_each_block(&mut self) {
+        self.per_block_credit = true;
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -376,14 +372,11 @@ impl Flow {
         self.mux.stats.opened.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
-    pub fn finish_check(mut self, required: Vec<Target>) {
-        self.finished = self.accept(required).is_ok();
-    }
     pub fn review(mut self, cert: Box<NodeCertificate>) {
         let _ = self.mux.out.signal(self.id, Signal::ReviewNode(cert));
         self.finished = true;
     }
-    pub fn accept(&self, required: Vec<Target>) -> Result<()> {
+    fn accept(&self, required: Vec<Target>) -> Result<()> {
         let mut routes = self.mux.routes.lock().unwrap();
         let route = routes.entries.get_mut(&self.id).ok_or(Fault::Stale)?;
         if route.cancel.is_cancelled() || route.required.is_some() {
@@ -396,43 +389,108 @@ impl Flow {
         let _ = self.mux.reject(self.id, err);
         self.finished = true;
     }
-    pub async fn relay(mut self, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+    pub async fn attach(mut self, mut socket: crate::Tcp, purpose: TcpPurpose) -> Result<()> {
+        let required = std::mem::take(&mut socket.required);
+        if purpose == TcpPurpose::IdleCheck {
+            drop(socket);
+            self.accept(required)?;
+            self.finished = true;
+            return Ok(());
+        }
+        self.accept(required)?;
+        let drain = socket.drain_on_error;
+        if socket.vectored {
+            return self.forward::<true>(socket.stream(), drain).await;
+        }
+        self.forward::<false>(socket.stream(), drain).await
+    }
+    pub async fn relay(self, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+        self.forward::<false>(stream, false).await
+    }
+    async fn forward<const VECTORED: bool>(
+        mut self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        drain_on_error: bool,
+    ) -> Result<()> {
         let (mut input, mut output) = tokio::io::split(stream);
         let out = &self.mux.out;
         let id = self.id;
         let stats = &self.mux.stats;
         let progress = AtomicU64::new(0);
         let send = async {
-            let mut buf = vec![0; CHUNK];
+            let mut buf = Vec::with_capacity(CHUNK);
             loop {
                 let credit = self.credits.acquire().await.map_err(|_| Fault::Cancelled)?;
-                let n = input.read(&mut buf).await?;
+                let n = match (&mut input).take(CHUNK as u64).read_buf(&mut buf).await {
+                    Ok(n) => n,
+                    Err(error) => {
+                        if drain_on_error {
+                            // A priority reset can otherwise overtake complete records.
+                            // The peer confirms delivery by returning their credits.
+                            drop(credit);
+                            let _ =
+                                timeout(WRITE_TIMEOUT, self.credits.acquire_many(WINDOW as u32))
+                                    .await;
+                        }
+                        return Err(error.into());
+                    }
+                };
                 if n == 0 {
                     return out.ordered(id, Signal::Fin).await;
                 }
                 credit.forget();
-                out.ordered(id, Signal::Data(buf[..n].to_vec())).await?;
+                let data = if n >= CHUNK / 2 {
+                    std::mem::replace(&mut buf, Vec::with_capacity(CHUNK))
+                } else {
+                    let data = buf.clone();
+                    buf.clear();
+                    data
+                };
+                out.ordered(id, Signal::Data(data)).await?;
                 progress.fetch_add(1, Ordering::Relaxed);
                 stats.sent.fetch_add(n as u64, Ordering::Relaxed);
             }
         };
         let receive = async {
-            while let Some(block) = self.rx.recv().await {
-                let Some(block) = block else {
-                    timeout(WRITE_TIMEOUT, output.shutdown())
-                        .await
-                        .map_err(|_| Fault::Timeout)??;
+            let limit = if self.per_block_credit {
+                1
+            } else if VECTORED {
+                WINDOW
+            } else {
+                WINDOW / 2
+            };
+            let mut batch = Vec::with_capacity(limit);
+            while self.rx.recv_many(&mut batch, limit).await > 0 {
+                // Only coalesce data already in the queue. A TLS socket may
+                // buffer its last write even if no more input arrives.
+                let fin = matches!(batch.last(), Some(None));
+                timeout(WRITE_TIMEOUT, async {
+                    if VECTORED && batch.len() > 1 {
+                        write_blocks(&mut output, &batch).await?;
+                    } else {
+                        for block in batch.iter().flatten() {
+                            output.write_all(&block.bytes).await?;
+                        }
+                    }
+                    if fin {
+                        output.shutdown().await
+                    } else {
+                        output.flush().await
+                    }
+                })
+                .await
+                .map_err(|_| Fault::Timeout)??;
+                for block in batch.drain(..).flatten() {
+                    stats
+                        .received
+                        .fetch_add(block.bytes.len() as u64, Ordering::Relaxed);
+                    drop(block);
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    out.signal(id, Signal::Credit)?;
+                }
+                if fin {
                     return Ok(());
-                };
-                timeout(WRITE_TIMEOUT, output.write_all(&block.bytes))
-                    .await
-                    .map_err(|_| Fault::Timeout)??;
-                stats
-                    .received
-                    .fetch_add(block.bytes.len() as u64, Ordering::Relaxed);
-                drop(block);
-                progress.fetch_add(1, Ordering::Relaxed);
-                out.signal(id, Signal::Credit)?;
+                }
             }
             Err(Fault::ProcessLost)
         };
@@ -457,6 +515,30 @@ impl Flow {
         result
     }
 }
+// Keep the original buffers until the entire write and flush have completed.
+// A partial TLS write can end in the middle of any slice.
+async fn write_blocks(
+    out: &mut (impl AsyncWrite + Unpin),
+    batch: &[Option<Block>],
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, IoSlice};
+    let mut slices = [IoSlice::new(&[]); WINDOW];
+    let mut count = 0;
+    for block in batch.iter().flatten() {
+        slices[count] = IoSlice::new(&block.bytes);
+        count += 1;
+    }
+    let mut remaining = &mut slices[..count];
+    while !remaining.is_empty() {
+        let n = out.write_vectored(remaining).await?;
+        if n == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut remaining, n);
+    }
+    Ok(())
+}
+
 /// An idle full-duplex SSH connection can remain open. After either FIN the
 /// surviving direction gets at least a full drain interval after its last block.
 async fn drain(
@@ -489,12 +571,39 @@ impl Drop for Flow {
     }
 }
 
-/// A single long-lived read owns the decoder, even when a supervisor select is cancelled.
-pub fn inbox(
-    ipc: IpcSession,
-    reader: impl AsyncRead + Unpin + Send + 'static,
-) -> mpsc::Receiver<Result<Message>> {
-    inbox_with_failure(ipc, reader, || {})
+#[derive(Default)]
+struct StreamDispatch {
+    pending: AtomicUsize,
+    mux: OnceLock<Weak<Mux>>,
+}
+
+pub struct Inbox {
+    rx: mpsc::Receiver<Result<Message>>,
+    direct: Option<Arc<StreamDispatch>>,
+    handling: bool,
+}
+
+impl Inbox {
+    pub fn activate(&self, mux: &Arc<Mux>) {
+        if let Some(state) = &self.direct {
+            state.mux.get_or_init(|| Arc::downgrade(mux));
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<Result<Message>> {
+        let Some(state) = &self.direct else {
+            return self.rx.recv().await;
+        };
+        // Only the next call proves that the previous command has finished.
+        // An empty queue alone would race with processing a Reset or Stop.
+        if self.handling {
+            self.handling = false;
+            state.pending.fetch_sub(1, Ordering::Release);
+        }
+        let msg = self.rx.recv().await;
+        self.handling = matches!(msg, Some(Ok(_)));
+        msg
+    }
 }
 
 /// The child can still observe the loss of its parent when its main task
@@ -502,17 +611,38 @@ pub fn inbox(
 pub fn inbox_with_failure(
     ipc: IpcSession,
     reader: impl AsyncRead + Unpin + Send + 'static,
+    inline: bool,
     failed: impl FnOnce() + Send + 'static,
-) -> mpsc::Receiver<Result<Message>> {
+) -> Inbox {
     let (tx, rx) = mpsc::channel(32);
+    let direct = inline.then(|| Arc::new(StreamDispatch::default()));
+    let inbox = Inbox {
+        rx,
+        direct: direct.clone(),
+        handling: false,
+    };
     tokio::spawn(async move {
-        let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        let mut scratch = FrameBuf::with_capacity(CHUNK + 64);
+        let mut reader = FrameReader::new(ipc, reader);
         let error = loop {
-            let msg = match ipc.read_with(&mut reader, &mut scratch).await {
+            let msg = match reader.recv().await {
                 Ok(msg) => msg,
                 Err(error) => break error,
             };
+            if let Some(state) = &direct {
+                if state.pending.load(Ordering::Acquire) == 0
+                    && let Some(mux) = state.mux.get().and_then(Weak::upgrade)
+                    && let Message::Stream {
+                        flow,
+                        signal: signal @ (Signal::Credit | Signal::Data(_)),
+                    } = msg
+                {
+                    if let Err(err) = mux.dispatch(flow, signal) {
+                        break err;
+                    }
+                    continue;
+                }
+                state.pending.fetch_add(1, Ordering::Relaxed);
+            }
             match timeout(WRITE_TIMEOUT, tx.send(Ok(msg))).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
@@ -522,5 +652,5 @@ pub fn inbox_with_failure(
         failed();
         let _ = tx.send(Err(error)).await;
     });
-    rx
+    inbox
 }

@@ -528,11 +528,11 @@ impl Dashboard {
             ))
             .child(details(cert, c, cx))
             .child(subtitle(
-                "信任仅对本项目的这个网关生效。证书更换后将停止连接。",
+                "仅为此 VPN 信任当前网关的证书。证书更换后将停止连接。",
                 c,
             ));
         if v.saved.contains(&cert.profile) {
-            panel = panel.child(text("确认后会清除此项目已保存的 VPN 密码。", 13., c.warn));
+            panel = panel.child(text("确认后会清除此 VPN 已保存的密码。", 13., c.warn));
         }
         let offered = cert.clone();
         let mut actions = row().child(btn(
@@ -614,7 +614,7 @@ impl Dashboard {
                             {
                                 return;
                             }
-                            let mut config = view.config.clone();
+                            let mut config = view.copy_config();
                             if let Some(p) = config.profiles.iter_mut().find(|p| p.id == id)
                                 && p.node_certificates.get(index) == Some(&cert)
                             {
@@ -665,11 +665,11 @@ impl Dashboard {
         if expanded {
             block = block.child(details(cert, c, cx));
             if v.phase(id).active() {
-                block = block.child(subtitle("断开连接后可撤销此项目的证书信任。", c));
+                block = block.child(subtitle("断开连接后可撤销此 VPN 的证书信任。", c));
             } else {
                 let cert = cert.clone();
                 let note = if v.saved.contains(&id) {
-                    "撤销会恢复默认证书校验，并清除此项目已保存的 VPN 密码。"
+                    "撤销会恢复默认证书校验，并清除此 VPN 已保存的密码。"
                 } else {
                     "撤销后恢复默认证书校验，可重新检查网关。"
                 };
@@ -690,7 +690,7 @@ impl Dashboard {
     fn set_certificate(&mut self, cert: &GatewayCertificate, version: u64, trust: bool) {
         let v = self.client.view();
         let id = cert.profile;
-        let mut config = v.config.clone();
+        let mut config = v.copy_config();
         let Some(p) = config.profiles.iter_mut().find(|p| p.id == id) else {
             return;
         };

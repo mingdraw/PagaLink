@@ -164,17 +164,11 @@ impl IpcSession {
     }
 
     pub async fn read(self, input: &mut (impl AsyncRead + Unpin)) -> Result<Message> {
-        self.read_with(input, &mut FrameBuf::default()).await
+        self.accept(Frame::read_version(input, &mut FrameBuf::default(), self.version()).await?)
     }
 
-    pub async fn read_with(
-        self,
-        input: &mut (impl AsyncRead + Unpin),
-        scratch: &mut FrameBuf,
-    ) -> Result<Message> {
-        let msg = Frame::read_version(input, scratch, self.version())
-            .await?
-            .accept_version(self.id, self.version())?;
+    fn accept(self, frame: Frame) -> Result<Message> {
+        let msg = frame.accept_version(self.id, self.version())?;
         self.permits(&msg)?;
         Ok(msg)
     }
@@ -190,6 +184,77 @@ impl IpcSession {
             topic: DERP_RETRY_V1,
             payload: postcard::to_allocvec(&retry).map_err(|_| Fault::Protocol)?,
         })))
+    }
+}
+
+/// A single reader owns any partial frame, even across cancelled select arms.
+/// Handshake reads remain exact so that switching to this reader loses no data.
+pub struct FrameReader<R> {
+    input: R,
+    ipc: IpcSession,
+    buf: Zeroizing<Vec<u8>>,
+    offset: usize,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(ipc: IpcSession, input: R) -> Self {
+        Self {
+            input,
+            ipc,
+            buf: Zeroizing::new(Vec::with_capacity(FRAME_BUF_SHRINK_AT)),
+            offset: 0,
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<Message> {
+        loop {
+            let rest = &self.buf[self.offset..];
+            let needed = if let Some(header) = rest.first_chunk() {
+                let len = u32::from_be_bytes(*header) as usize;
+                if !(1..=MAX_FRAME).contains(&len) {
+                    self.buf.zeroize();
+                    self.offset = 0;
+                    return Err(Fault::Protocol);
+                }
+                if rest.len() >= 4 + len {
+                    let start = self.offset + 4;
+                    self.offset = start + len;
+                    let bytes = &mut self.buf[start..self.offset];
+                    let result =
+                        Frame::decode(bytes, self.ipc.version()).and_then(|f| self.ipc.accept(f));
+                    if result.is_err() || result.as_ref().is_ok_and(|msg| msg.is_sensitive()) {
+                        bytes.zeroize();
+                    }
+                    return result;
+                }
+                4 + len
+            } else {
+                4
+            };
+            let left = rest.len();
+            let cap = needed.max(FRAME_BUF_SHRINK_AT);
+            if self.buf.capacity() < needed
+                || (self.buf.capacity() > FRAME_BUF_SHRINK_AT && needed <= FRAME_BUF_SHRINK_AT)
+            {
+                // A partial frame may already contain credentials. Drop the
+                // old allocation through Zeroizing, never through Vec realloc.
+                let mut next = Zeroizing::new(Vec::with_capacity(cap));
+                next.extend_from_slice(rest);
+                self.buf = next;
+            } else if self.offset > 0 {
+                self.buf.copy_within(self.offset.., 0);
+                self.buf[self.offset.max(left)..].zeroize();
+                self.buf.truncate(left);
+            }
+            self.offset = 0;
+            match self.input.read_buf(&mut *self.buf).await {
+                Ok(n) if n > 0 => {}
+                result => {
+                    self.buf.zeroize();
+                    return Err(result.err().map_or(Fault::ProcessLost, Fault::from));
+                }
+            }
+        }
     }
 }
 

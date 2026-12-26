@@ -1,4 +1,4 @@
-use crate::engine::ip_packet::{push_and_extract_ipv4, validate_ipv4_packet};
+use crate::engine::ip_packet::{MAX_TUNNEL_PACKET_BYTES, packet_len, validate_ipv4_packet};
 use crate::modern::{
     ModernCommand, ModernControlRequest, ModernToken, ModernTokenAcquisition, parse_address_reply,
     parse_lan_address_reply, validate_channel_reply,
@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 // svpnservice 7.6.7: command idle >30 seconds then every 5 seconds;
 // data ICMP heartbeat after >30 seconds without a send; receive silence >60 seconds
@@ -496,14 +496,7 @@ impl EasyConnectDataPlane {
             })),
             shared: shared.clone(),
         };
-        let receiver = PacketReceiver {
-            channel: Channel {
-                stream: receive,
-                kind: Kind::Receive,
-                shared: shared.clone(),
-            },
-            buffered: Zeroizing::new(Vec::new()),
-        };
+        let receiver = PacketReceiver::new(shared.clone(), receive);
         // Start only after every transport is ready. Both workers are joined by
         // the lease guard; shutdown interrupts timer waits, reads and handshakes.
         let control = lease.control.take().expect("control channel exists");
@@ -611,23 +604,62 @@ impl PacketSender {
     }
 }
 
+const RECORD: usize = 16 * 1024;
+
 pub struct PacketReceiver {
     channel: Channel,
     buffered: Zeroizing<Vec<u8>>,
+    consumed: usize,
 }
 impl PacketReceiver {
+    fn new(shared: Arc<Shared>, stream: Box<dyn Records>) -> Self {
+        Self {
+            channel: Channel {
+                shared,
+                stream,
+                kind: Kind::Receive,
+            },
+            buffered: Zeroizing::default(),
+            consumed: 0,
+        }
+    }
     pub fn receive_ipv4(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        self.next_ipv4().map(|p| Zeroizing::new(p.to_vec()))
+    }
+    pub(super) fn next_ipv4(&mut self) -> Result<&[u8]> {
         loop {
-            if let Some(packet) = push_and_extract_ipv4(&mut self.buffered, &[])? {
-                self.observe_receive(&packet);
+            if let Some(n) = packet_len(&self.buffered[self.consumed..])? {
+                let start = self.consumed;
+                self.consumed += n;
+                let packet = &self.buffered[start..self.consumed];
+                self.observe_receive(packet);
                 return Ok(packet);
             }
+            // Whole packets can borrow the transport record directly. Only
+            // keep a separate, bounded assembly buffer across split packets.
+            if self.consumed == self.buffered.len() {
+                self.buffered = Zeroizing::default();
+            } else if self.buffered.capacity() < RECORD + MAX_TUNNEL_PACKET_BYTES {
+                let mut tail = Zeroizing::new(Vec::with_capacity(RECORD + MAX_TUNNEL_PACKET_BYTES));
+                tail.extend_from_slice(&self.buffered[self.consumed..]);
+                self.buffered = tail;
+            } else {
+                let left = self.buffered.len() - self.consumed;
+                self.buffered.copy_within(self.consumed.., 0);
+                self.buffered[left..].zeroize();
+                self.buffered.truncate(left);
+            }
+            self.consumed = 0;
             // A new transport must never inherit an incomplete IPv4 frame from
             // its predecessor. Read here rather than across Channel::read retries.
-            let chunk = match self.channel.stream.read(16 * 1024) {
-                Ok(chunk) => chunk,
+            match self.channel.stream.read(RECORD) {
+                Ok(chunk) if !(1..=RECORD).contains(&chunk.len()) => {
+                    return Err(Error("invalid VPN receive record length".into()));
+                }
+                Ok(chunk) if self.buffered.is_empty() => self.buffered = chunk,
+                Ok(chunk) => self.buffered.extend_from_slice(&chunk),
                 Err(error) => {
-                    self.buffered.clear();
+                    self.buffered.zeroize();
                     if self.channel.shared.take_receive_refresh() {
                         self.channel.refresh()?;
                     } else {
@@ -636,12 +668,7 @@ impl PacketReceiver {
                         }
                         self.channel.recover()?;
                     }
-                    continue;
                 }
-            };
-            if let Some(packet) = push_and_extract_ipv4(&mut self.buffered, &chunk)? {
-                self.observe_receive(&packet);
-                return Ok(packet);
             }
         }
     }
@@ -1116,6 +1143,58 @@ mod tests {
         assert!(state.register(Kind::Receive, &replacement).is_err());
     }
 
+    // Feed the same plaintext records a transport would return. The timer
+    // includes framing, liveness, buffer cleanup and packet verification.
+    fn replay_packets(width: usize, count: usize, record: usize) -> Duration {
+        let mut data = vec![0u8; width * count];
+        for (i, packet) in data.chunks_exact_mut(width).enumerate() {
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&(width as u16).to_be_bytes());
+            packet[20..24].copy_from_slice(&(i as u32).to_be_bytes());
+            packet[24..].fill((i % 251) as u8);
+        }
+        let mut input = script(Default::default());
+        input
+            .reads
+            .extend(data.chunks(record).map(|b| Ok(Zeroizing::new(b.to_vec()))));
+        let (state, _) = shared(Arc::new(|_, _| panic!("unexpected reconnect")), vec![]);
+        let mut receiver = PacketReceiver::new(state, Box::new(input));
+        let start = Instant::now();
+        for expected in data.chunks_exact(width) {
+            assert_eq!(receiver.next_ipv4().unwrap(), expected);
+        }
+        start.elapsed()
+    }
+
+    #[test]
+    fn ipv4_record_boundaries_keep_packet_order() {
+        for record in [1, 13, 20, 63, 64, 1300, 1500, 16384] {
+            replay_packets(64, 31, record);
+            replay_packets(1500, 5, record);
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only scripted transport measurement"]
+    fn measure_ipv4_receive() {
+        for (width, count, record) in [
+            (64, 131072, 16384),
+            (1400, 8192, 16384),
+            (1400, 8192, 1400),
+            (64, 131072, 64),
+        ] {
+            let mut timings = [Duration::ZERO; 7];
+            for duration in &mut timings {
+                *duration = replay_packets(width, count, record);
+            }
+            timings.sort_unstable();
+            println!(
+                "packet={width} record={record} median={:.2} MiB/s",
+                (width * count) as f64 / 1048576. / timings[3].as_secs_f64()
+            );
+        }
+    }
+
     #[test]
     fn reconnect_drops_partial_packet_from_previous_transport() {
         let packet = data_heartbeat(
@@ -1135,21 +1214,12 @@ mod tests {
             }),
             vec![Duration::ZERO],
         );
-        let mut receiver = PacketReceiver {
-            channel: Channel {
-                shared: state,
-                kind: Kind::Receive,
-                stream: Box::new(Script {
-                    writes: Default::default(),
-                    fail_write: false,
-                    reads: VecDeque::from([
-                        Ok(Zeroizing::new(packet[..7].to_vec())),
-                        Err(Error("EOF midway through IPv4".into())),
-                    ]),
-                }),
-            },
-            buffered: Zeroizing::new(Vec::new()),
-        };
+        let mut input = script(Default::default());
+        input.reads = VecDeque::from([
+            Ok(Zeroizing::new(packet[..7].to_vec())),
+            Err(Error("EOF midway through IPv4".into())),
+        ]);
+        let mut receiver = PacketReceiver::new(state, Box::new(input));
         assert_eq!(receiver.receive_ipv4().unwrap(), packet);
     }
     struct ControlScript {
@@ -1415,20 +1485,11 @@ mod tests {
 
         // On a state with a 1-hour retry backoff, proactive Receive refresh must still complete immediately.
         state.request_receive_refresh();
-        let mut receiver = PacketReceiver {
-            channel: Channel {
-                kind: Kind::Receive,
-                stream: Box::new(Script {
-                    writes: Default::default(),
-                    fail_write: false,
-                    reads: VecDeque::from([Err(Error(
-                        "EOF from invalidated receive socket".into(),
-                    ))]),
-                }),
-                shared: state.clone(),
-            },
-            buffered: Zeroizing::new(Vec::new()),
-        };
+        let mut input = script(Default::default());
+        input
+            .reads
+            .push_back(Err(Error("EOF from invalidated receive socket".into())));
+        let mut receiver = PacketReceiver::new(state.clone(), Box::new(input));
         let started = Instant::now();
         assert_eq!(receiver.receive_ipv4().unwrap(), reply_packet);
         assert!(started.elapsed() < Duration::from_secs(1));

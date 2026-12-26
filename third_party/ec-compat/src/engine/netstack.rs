@@ -68,8 +68,8 @@ impl VirtualNetstack {
         let receive_health = Arc::clone(&healthy);
         let receive_bridge = std::thread::spawn(move || {
             let _lease = lease;
-            while let Ok(packet) = receiver.receive_ipv4() {
-                tx.send(&packet);
+            while let Ok(packet) = receiver.next_ipv4() {
+                tx.send(packet);
             }
             receive_health.store(false, Ordering::Release);
         });

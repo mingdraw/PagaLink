@@ -255,12 +255,10 @@ async fn serve_echo(url: &str) {
     let server = device.tcp_listen((address, 8443).into()).await.unwrap();
     println!("echo listening {address}");
     let mut tcp = timeout(WAIT, server.accept()).await.unwrap().unwrap();
-    let count = match marker.as_str() {
-        "pong" | "west" => 1,
-        "east" => 2,
-        _ => panic!("invalid test marker"),
-    };
-    for _ in 0..count {
+    async fn reply(
+        tcp: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        marker: &str,
+    ) {
         let mut buf = [0; 4];
         timeout(WAIT, tcp.read_exact(&mut buf))
             .await
@@ -268,6 +266,25 @@ async fn serve_echo(url: &str) {
             .unwrap();
         assert_eq!(&buf, b"ping");
         tcp.write_all(marker.as_bytes()).await.unwrap();
+    }
+    reply(&mut tcp, &marker).await;
+    if marker != "pong" {
+        assert!(matches!(marker.as_str(), "west" | "east"));
+        {
+            let (rx, mut tx) = tokio::io::split(&mut tcp);
+            let mut frame = rx.take(BULK as u64);
+            let bytes = timeout(WAIT, tokio::io::copy(&mut frame, &mut tx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, BULK as u64);
+        }
+        let mut by_ip = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        reply(&mut by_ip, &marker).await;
+        by_ip.shutdown().await.unwrap();
+        if marker == "east" {
+            reply(&mut tcp, &marker).await;
+        }
     }
     tcp.shutdown().await.unwrap();
     let _ = timeout(Duration::from_secs(3), tcp.read_to_end(&mut vec![])).await;
@@ -634,6 +651,15 @@ async fn two_headscale_services_isolate_the_same_magicdns_name_ip_and_port() {
         let (mut west_tcp, mut east_tcp) =
             tokio::join!(open(&app, a.id, &name), open(&app, b.id, &name));
         tokio::join!(ping(&mut west_tcp, b"west"), ping(&mut east_tcp, b"east"));
+        tokio::join!(
+            bulk_echo(&mut west_tcp, "west"),
+            bulk_echo(&mut east_tcp, "east")
+        );
+        // Exercise the overlapping IP on new streams while the original
+        // name-based streams stay open in both plugin processes.
+        let (mut x, mut y) = tokio::join!(open(&app, a.id, &address), open(&app, b.id, &address));
+        tokio::join!(ping(&mut x, b"west"), ping(&mut y, b"east"));
+        tokio::try_join!(x.shutdown(), y.shutdown()).unwrap();
         west_tcp.shutdown().await.unwrap();
         assert!(timeout(WAIT, left.wait()).await.unwrap().unwrap().success());
         app.disconnect(a.id).await;

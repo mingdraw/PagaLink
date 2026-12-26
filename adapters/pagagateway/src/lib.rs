@@ -20,6 +20,9 @@ use zeroize::Zeroizing;
 
 pub struct PagaGateway;
 
+#[cfg(target_os = "macos")]
+mod stream;
+
 #[derive(Serialize)]
 struct Open<'a> {
     version: u8,
@@ -63,14 +66,14 @@ struct Relay {
     client: String,
     token: Secret,
     check: Target,
-    routes: Mutex<Vec<Resource>>,
+    routes: Mutex<Grants>,
     verified: Mutex<Instant>,
 }
 
 impl Relay {
     // Page v1 sends the hostname to the remote Client unchanged. Never look
     // it up here: that would leak private DNS and change its ACL semantics.
-    async fn open(&self, target: &Target) -> Result<Connection> {
+    async fn open(&self, target: &Target) -> Result<(Connection, Duration)> {
         timeout(Duration::from_secs(12), async {
             let mut socket = self.gateway.relay().await?;
             let message = Open {
@@ -86,6 +89,7 @@ impl Relay {
             if body.len() > 8192 {
                 return Err(Fault::InvalidProfile);
             }
+            let start = Instant::now();
             socket.write_u32(body.len() as u32).await?;
             socket.write_all(&body).await?;
             socket.flush().await?;
@@ -99,17 +103,12 @@ impl Relay {
             serde_json::from_slice::<Reply>(&data)
                 .map_err(|_| Fault::Protocol)?
                 .verify()?;
-            *self.verified.lock().unwrap() = Instant::now();
-            Ok(socket)
+            let ready = Instant::now();
+            *self.verified.lock().unwrap() = ready;
+            Ok((socket, ready - start))
         })
         .await
         .map_err(|_| Fault::Timeout)?
-    }
-
-    fn permits(&self, target: &Target) -> bool {
-        target.valid()
-            && (target == &self.check
-                || self.routes.lock().unwrap().iter().any(|r| r.allows(target)))
     }
 }
 
@@ -144,49 +143,51 @@ impl Adapter for PagaGateway {
             client: config.username,
             token,
             check,
-            routes: Mutex::new(vec![]),
+            routes: Mutex::default(),
             verified: Mutex::new(Instant::now()),
         };
         // No authentication-only method exists. Verify one user-selected service
         // and close without an application payload. No wildcard is inferred.
-        let mut probe = relay.open(&relay.check).await?;
+        let (mut probe, _) = relay.open(&relay.check).await?;
         let _ = probe.shutdown().await;
+        relay.set_manual_routes(vec![])?;
         Ok(Arc::new(relay))
     }
 }
 
 #[async_trait]
 impl Tunnel for Relay {
-    fn set_manual_routes(&self, routes: Vec<Resource>) -> Result<()> {
+    fn set_manual_routes(&self, mut routes: Vec<Resource>) -> Result<()> {
         if routes.len() >= MAX_RESOURCES || !routes.iter().all(Resource::manual) {
             return Err(Fault::InvalidTarget);
         }
-        *self.routes.lock().unwrap() = routes;
-        Ok(())
-    }
-    async fn resources(&self) -> Result<Vec<Resource>> {
-        // A relay has no route discovery. The validation target and locally
-        // configured selectors can request a dial, never supersede a Client ACL.
-        let mut list = self.routes.lock().unwrap().clone();
         // A manual selector covering the same host can be withdrawn without
         // revoking the separately verified, exact service.
-        list.push(Resource {
+        routes.push(Resource {
             pattern: Pattern::Exact(self.check.host.clone()),
             first: self.check.port,
             last: self.check.port,
             channel: Channel::NativeTcp,
         });
-        Ok(list)
+        *self.routes.lock().unwrap() = routes.into();
+        Ok(())
+    }
+    async fn resources(&self) -> Result<Grants> {
+        Ok(self.routes.lock().unwrap().clone())
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
-        if !self.permits(&target) {
+        if !self.routes.lock().unwrap().allows(&target) {
             return Err(Fault::AccessDenied);
         }
-        let socket = self.open(&target).await?;
-        if !self.permits(&target) {
+        let (socket, _setup) = self.open(&target).await?;
+        if !self.routes.lock().unwrap().allows(&target) {
             return Err(Fault::Stale);
         }
-        Ok(Tcp::new(socket, vec![]))
+        // Only the authorized byte stream can combine writes. The Page open
+        // request and its reply must remain a separate, flushed exchange.
+        #[cfg(target_os = "macos")]
+        let socket = stream::PageStream::new(socket, _setup);
+        Ok(Tcp::new(socket, vec![]).with_vectored_writes())
     }
     async fn health(&self) -> Result<()> {
         if self.verified.lock().unwrap().elapsed() >= Duration::from_secs(20) {
@@ -203,6 +204,7 @@ impl Tunnel for Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_page_v1_tcp_ready_can_turn_into_a_stream() {
         for (version, kind, code, expected) in [

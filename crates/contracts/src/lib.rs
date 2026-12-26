@@ -1,9 +1,11 @@
 //! Data shared by the desktop and the session process. Nothing here dials a host.
 #![forbid(unsafe_code)]
 
+mod grants;
 mod model;
 mod plugin;
 pub mod wire;
+pub use grants::Grants;
 pub use model::*;
 pub use plugin::*;
 pub use uuid::Uuid;
@@ -123,11 +125,11 @@ pub enum Fault {
     InvalidProfile,
     #[error("没有匹配的路由，请连接对应 VPN 或在「资源与路由」中添加规则")]
     NoRoute,
-    #[error("多个项目声明了相同目标，请明确绑定")]
+    #[error("多个 VPN 匹配同一目标，请指定 VPN")]
     RouteAmbiguous,
-    #[error("项目未就绪，请先连接对应项目")]
+    #[error("VPN 未就绪，请先连接对应的 VPN")]
     ProfileOffline,
-    #[error("目标或端口未获该项目授权")]
+    #[error("目标或端口未获该 VPN 授权")]
     AccessDenied,
     #[error("网关未发布可用的 TCP 资源")]
     NoResources,
@@ -147,7 +149,7 @@ pub enum Fault {
     Gateway,
     #[error("会话已结束，请重新登录")]
     Reauthenticate,
-    #[error("项目内解析失败，未使用系统 DNS")]
+    #[error("VPN 内解析失败，未使用系统 DNS")]
     Dns,
     #[error("连接超时")]
     Timeout,

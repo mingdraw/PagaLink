@@ -6,26 +6,29 @@ mod portal;
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::{
     Adapter, LoginEvent, Prompts, Tunnel,
-    mux::{self, Mux, Outbox},
+    mux::{self, Inbox, Mux, Outbox},
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::mpsc,
-    time::{Instant, MissedTickBehavior, interval_at, timeout},
-};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
-type Inbox = mpsc::Receiver<Result<Message>>;
 /// Each binary supplies exactly one adapter. Never dispatch from a profile to
 /// another implementation in this address space.
 pub fn run(adapter: &dyn Adapter) -> ! {
+    run_with_workers(adapter, 2)
+}
+
+/// Chosen by the plugin entry point, independently of profiles and IPC input.
+pub fn run_with_workers(adapter: &dyn Adapter, workers: usize) -> ! {
     // On platforms with blocking stdin a cancelled read can stay blocked.
     // Exit after bounded cleanup rather than joining it at runtime drop.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("session runtime");
+    // Keep synchronous adapter calls off the pipe reader's scheduler. If the
+    // main loop wedges, it must still observe EOF and arm the orphan deadline.
     let ok = runtime.block_on(serve(adapter)).is_ok();
     std::process::exit(if ok { 0 } else { 1 });
 }
@@ -173,7 +176,8 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     if ipc.confirms_init() {
         ipc.frame(Message::Initialized)?.write(&mut stdout).await?;
     }
-    let mut input = mux::inbox_with_failure(ipc, stdin, || {
+    let inline = matches!(protocol, Protocol::ATrust | Protocol::PagaGateway);
+    let mut input = mux::inbox_with_failure(ipc, stdin, inline, || {
         // Give normal logout and frame draining their 3 s + 500 ms budgets.
         // If a protocol call has wedged the main thread and the parent can
         // no longer reap us, the pipe reader provides the final deadline.
@@ -200,7 +204,8 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
             if !routes.is_empty() {
                 tunnel.set_manual_routes(routes)?;
             }
-            let mux = Mux::new(out.clone());
+            let mux = Arc::new(Mux::new(out.clone()));
+            input.activate(&mux);
             let result = tokio::select! {
                 _=out.failed()=>Err(Fault::ProcessLost),
                 fault=tunnel.closed()=>Err(fault),
@@ -361,6 +366,7 @@ async fn work(
     let mut last_flow = 0;
     let mut last_derp_retry = None;
     let mut dials = tokio::task::JoinSet::new();
+    let mut changes = tunnel.resources_changed();
     loop {
         if refresh_requested && jobs.is_empty() {
             refresh_requested = false;
@@ -405,8 +411,9 @@ async fn work(
                 current=Some(snapshot);
             }
             Some(_)=dials.join_next()=>{},
-            change=tunnel.resources_changed(), if jobs.is_empty()=>{
+            change=&mut changes, if jobs.is_empty()=>{
                 change?;
+                changes=tunnel.resources_changed();
                 refresh_requested=true;
             }
             _=interval.tick()=>refresh_requested=true,
@@ -470,15 +477,7 @@ async fn work(
                             match result {
                                 Ok(Dial::Review(_)) if purpose == TcpPurpose::IdleCheck => peer.fail(Fault::NodeChanged),
                                 Ok(Dial::Review(cert)) => peer.review(cert),
-                                Ok(Dial::Connected(socket)) if purpose == TcpPurpose::IdleCheck => {
-                                    drop(socket.stream);
-                                    peer.finish_check(socket.required);
-                                }
-                                Ok(Dial::Connected(socket))=>{
-                                    if peer.accept(socket.required).is_ok() {
-                                        let _ = peer.relay(socket.stream).await;
-                                    }
-                                }
+                                Ok(Dial::Connected(socket))=>{ let _ = peer.attach(socket, purpose).await; }
                                 Err(e)=>peer.fail(e),
                             }
                         });

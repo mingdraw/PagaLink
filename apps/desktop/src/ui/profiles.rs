@@ -227,7 +227,7 @@ impl Dashboard {
             .when(window.viewport_size().height < px(660.), |form| {
                 form.gap(px(8.)).py(px(12.))
             })
-            .child(self.input("项目名称", &self.fields[0], c).w_full())
+            .child(self.input("VPN 名称", &self.fields[0], c).w_full())
             .child(
                 col()
                     .gap(px(6.))
@@ -263,7 +263,7 @@ impl Dashboard {
                     || p.address() != GatewayAddress::parse(&self.value(1, cx)))
         }) {
             form = form.child(text(
-                "更换协议、网关地址或端口会移除此项目的证书信任。",
+                "更换协议、网关地址或端口会移除此 VPN 的证书信任。",
                 13.,
                 c.warn,
             ));
@@ -307,7 +307,7 @@ impl Dashboard {
                 if id.is_some_and(|id| v.phase(id).active()) {
                     "仅修改空闲保活可保持连接。修改其他资料会先断开当前会话。"
                 } else {
-                    "保存后点击「连接」完成认证。每个项目独立运行，同类型的连接也可以同时在线。"
+                    "保存后点击「连接」完成认证。每个 VPN 独立运行，同类型的连接也可以同时在线。"
                 },
                 c,
             ))
@@ -326,7 +326,7 @@ impl Dashboard {
         w: &mut Window,
         cx: &mut Ui,
     ) -> pagalink_contracts::Result<()> {
-        let mut config = self.client.view().config.clone();
+        let mut config = self.client.view().copy_config();
         let id = existing.unwrap_or_else(Uuid::new_v4);
         let options = match self.edit_options(cx) {
             Ok(options) => options,
@@ -452,7 +452,7 @@ impl Dashboard {
                 if count > 0 {
                     self.review_identity = Some(profile);
                     self.error = Some(format!(
-                        "本项目有 {count} 条路由规则，保存后将指向新的登录身份。请确认归属，若要连接其他项目请另建配置。"
+                        "此 VPN 的 {count} 条路由规则将在保存后指向新的登录身份。请确认归属。如需连接其他 VPN，请另建配置。"
                     ));
                     return Ok(());
                 }
@@ -691,7 +691,7 @@ impl Dashboard {
             .child(
                 card(c)
                     .child(text(
-                        "将断开此项目，移除相关路由、TCP 映射和保存的登录凭据。其他项目保持运行。",
+                        "将断开此 VPN，移除相关路由、TCP 映射和保存的登录凭据。其他 VPN 保持运行。",
                         14.,
                         c.ink,
                     ))
@@ -715,7 +715,7 @@ impl Dashboard {
                                 "确认删除",
                                 Style::Danger,
                                 move |s, _, _| {
-                                    let mut config = s.client.view().config.clone();
+                                    let mut config = s.client.view().copy_config();
                                     config.profiles.retain(|p| p.id != id);
                                     config.idle_targets.remove(&id);
                                     config.entries.retain(|e| e.kind.profile() != Some(id));
@@ -1169,7 +1169,7 @@ impl Dashboard {
             let mut has_manual_dns = false;
             let mut matched_total = 0usize;
             let mut shown = Vec::with_capacity(100);
-            for r in &snapshot.resources {
+            for r in snapshot.resources.iter() {
                 if r.manual() {
                     if r.channel == Channel::Manual {
                         has_manual_ec = true;

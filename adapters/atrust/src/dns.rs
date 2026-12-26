@@ -1,6 +1,7 @@
 //! Imported and manual names are resolved only through this VPN's approved DNS
 //! service. A hostname grant with a native TCP node takes precedence.
-use super::{AtrClient, Managed, RouteDecision};
+use super::{AtrClient, RouteDecision};
+use libreatrust_core::TcpTunnel;
 use pagalink_contracts::{
     wire::{MAX_RESOURCES, SessionId},
     *,
@@ -15,23 +16,18 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, time::timeout};
 
 /// Only coalesce DNS dials that can accept exactly the same node certificates.
 /// Never retain the per-dial rejection slot or reuse an answer after an
 /// exception is removed. Keep one cache rather than one per approval set.
 pub(super) struct ScopedCache {
-    session: SessionId,
     approved: Option<HashMap<String, pagalink_gateway_tls::ExpiredPeer>>,
     entries: Arc<Mutex<Cache>>,
 }
 impl ScopedCache {
     pub fn new(session: SessionId) -> Self {
         Self {
-            session,
             approved: None,
             entries: Arc::new(Mutex::new(Cache::new(session))),
         }
@@ -46,8 +42,7 @@ impl ScopedCache {
     ) -> Arc<Mutex<Cache>> {
         let approved = reviews.map(|r| &r.approved);
         if self.approved.as_ref() != approved {
-            let mut fresh = Cache::new(self.session);
-            fresh.replace(revision);
+            let fresh = self.entries.lock().unwrap().empty_at(revision);
             self.entries = Arc::new(Mutex::new(fresh));
             self.approved = approved.cloned();
         }
@@ -221,25 +216,26 @@ async fn lookup_at(
     }
     let client = client.clone();
     let query = async move {
-        let tunnel = blocking(move || {
-            client
-                .open_tcp_tunnel(&server, 53)
-                .map_err(|e| match super::classify(e) {
+        let runtime = tokio::runtime::Handle::current();
+        let (mut stream, sender) = blocking(move || {
+            TcpTunnel::connect_on(&client, &server, 53, &runtime).map_err(
+                |e| match super::classify(e) {
                     fault @ Fault::NodeValidity { expired: true, .. }
                         if client.node_reviews.is_some() =>
                     {
                         fault
                     }
                     _ => Fault::Dns,
-                })
+                },
+            )
         })
         .await?;
-        let mut stream = Managed::new(tunnel);
-        stream
-            .write_u16(body.len() as u16)
-            .await
-            .map_err(|_| Fault::Dns)?;
-        stream.write_all(&body).await.map_err(|_| Fault::Dns)?;
+        // One DNS request needs no background upload task or TCP bridge.
+        let request = [&(body.len() as u16).to_be_bytes()[..], &body].concat();
+        let expected = request.len();
+        if sender.send_chunk(request).await.map_err(|_| Fault::Dns)? != expected {
+            return Err(Fault::Dns);
+        }
         let length = stream.read_u16().await.map_err(|_| Fault::Dns)? as usize;
         if !(12..=4096).contains(&length) {
             return Err(Fault::Dns);
@@ -258,27 +254,23 @@ async fn lookup_at(
 
 pub async fn destination(
     client: &AtrClient,
-    grants: &[Resource],
+    grants: &Grants,
     cache: &Mutex<Cache>,
     revision: u64,
     target: Target,
 ) -> Result<(Target, Vec<Target>)> {
-    let native = |t: &Target| {
-        grants
-            .iter()
-            .any(|g| g.channel == Channel::NativeTcp && g.allows(t))
-    };
+    let native = |t: &Target| grants.allows_if(t, |g| g.channel == Channel::NativeTcp);
     if native(&target) {
         return Ok((target, vec![]));
     }
-    if !grants.iter().any(|g| g.dns_only() && g.allows(&target)) {
+    if !grants.allows_if(&target, Resource::dns_only) {
         return Err(Fault::AccessDenied);
     }
     let result = Cache::resolve(
         cache,
         revision,
         &target,
-        |t| grants.iter().any(|g| g.allows(t)),
+        |t| grants.allows(t),
         lookup(client, &target.host),
     )
     .await?;

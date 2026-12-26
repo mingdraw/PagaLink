@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    pagalink_session::run(&pagalink_atrust::ATrust)
+    // The TLS frame readers now share this runtime with the IPC pumps.
+    pagalink_session::run_with_workers(&pagalink_atrust::ATrust, 3)
 }

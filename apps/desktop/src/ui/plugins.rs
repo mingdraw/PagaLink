@@ -53,7 +53,10 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
     let notes = different
         .into_iter()
         .map(|running| {
-            let note = format!("在线项目仍在使用 {} · IPC {}", running.version, running.ipc);
+            let note = format!(
+                "在线 VPN 仍在使用 {} · IPC {}",
+                running.version, running.ipc
+            );
             description.push_str(" · ");
             description.push_str(&note);
             text(note, 12., c.warn).ml(px(44.))

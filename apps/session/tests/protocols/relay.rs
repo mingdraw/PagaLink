@@ -139,11 +139,147 @@ async fn parallel_relay_clients_isolate_same_domain_and_keep_peer_stream_alive()
     timeout(WAIT, server).await.unwrap().unwrap();
 }
 
+enum Load {
+    Echo,
+    Backpressure,
+    LocalTcp(usize),
+    DownloadFirst,
+    FullDuplex,
+}
+
 /// Optional interop test with the actual PagaGateway Server and Client.
 /// The binary is only a loopback fixture and never shipped with PagaLink.
 #[tokio::test]
 #[ignore = "requires a separately built target/interop/pagagateway"]
 async fn go_server_and_client_on_loopback() {
+    go_fixture(Load::Echo).await;
+}
+
+#[tokio::test]
+#[ignore = "release throughput with the local target/interop/pagagateway"]
+async fn go_bulk_upload_then_download() {
+    go_fixture(Load::LocalTcp(16)).await;
+}
+
+#[tokio::test]
+#[ignore = "reverse transfer order with the local target/interop/pagagateway"]
+async fn go_bulk_download_then_upload() {
+    go_fixture(Load::DownloadFirst).await;
+}
+
+#[tokio::test]
+#[ignore = "simultaneous TCP transfers with the local target/interop/pagagateway"]
+async fn go_concurrent_tcp_transfer() {
+    go_fixture(Load::FullDuplex).await;
+}
+
+#[tokio::test]
+#[ignore = "sustained transfer with the local target/interop/pagagateway"]
+async fn go_sustained_tcp_transfer() {
+    go_fixture(Load::LocalTcp(64)).await;
+}
+
+#[tokio::test]
+#[ignore = "backpressure with the local target/interop/pagagateway"]
+async fn go_small_buffer_bulk_transfer() {
+    go_fixture(Load::Backpressure).await;
+}
+
+fn transfer(
+    direction: &str,
+    mib: usize,
+    from: &mut (impl tokio::io::AsyncWrite + Unpin),
+    to: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> impl Future<Output = ()> {
+    // Include an incomplete last record. Neither side sends FIN to flush it.
+    let mut data: Vec<u8> = (0..mib * 1024 * 1024 + 1)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    for (n, block) in data.as_chunks_mut::<CHUNK>().0.iter_mut().enumerate() {
+        block[..4].copy_from_slice(&(n as u32).to_be_bytes());
+        block[4] = direction.as_bytes()[0];
+    }
+    let mut reply = vec![0; data.len()];
+    async move {
+        let start = std::time::Instant::now();
+        timeout(WAIT, async {
+            let send = async {
+                from.write_all(&data).await?;
+                from.flush().await
+            };
+            tokio::try_join!(send, to.read_exact(&mut reply)).unwrap();
+        })
+        .await
+        .expect("directional transfer stalled");
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(data == reply, "corrupt {direction}");
+        println!(
+            "PagaGateway {direction} MiB/s={:.3}",
+            data.len() as f64 / 1048576.0 / elapsed
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "concurrent loopback TLS and TCP throughput, use --release"]
+async fn relay_full_duplex_alongside_anyconnect_and_forticlient() {
+    timeout(Duration::from_secs(35), async {
+        let (any, forti) = (Protocol::AnyConnect, Protocol::FortiClient);
+        let (a, f, ep) = tokio::join!(Endpoint::new(), Endpoint::new(), Endpoint::new());
+        let (left, right) = tokio::join!(ssl::tls_profile(&a, any), ssl::tls_profile(&f, forti));
+        let target = Target::new("db.corp.test", 5432).unwrap();
+        let relay = profile(ep.origin(), ep.fingerprint, "mixed", &target);
+        let e = engine(vec![left.clone(), right.clone(), relay.clone()], vec![]);
+        let a = tokio::spawn(ssl::same_type_gateway(a, any, 0));
+        let f = tokio::spawn(ssl::same_type_gateway(f, forti, 0));
+        let accept = async || {
+            let mut socket = ep.accept().await.unwrap();
+            socket.get_ref().0.set_nodelay(true).unwrap();
+            let request = frame(&mut socket).await;
+            assert_eq!(request["client_id"], "mixed");
+            assert_eq!(request["host"], "db.corp.test");
+            reply(&mut socket, json!({"version":1,"kind":"ready"})).await;
+            socket
+        };
+        let id = e.connect(relay.id, Secret::new("test-token")).unwrap();
+        assert_eq!(accept().await.read(&mut [0]).await.unwrap(), 0);
+        let (l, r, active) = tokio::join!(ssl::otp(&e, &left), ssl::otp(&e, &right), ready(&e, id));
+        let (mut x, mut y, mut z, mut peer) = tokio::join!(
+            open(&e, left.id, &target),
+            open(&e, right.id, &target),
+            open(&e, relay.id, &target),
+            accept()
+        );
+        let (mut input, mut output) = tokio::io::split(&mut z);
+        let (mut rx, mut tx) = tokio::io::split(&mut peer);
+        tokio::join!(
+            transfer("upload", 16, &mut output, &mut rx),
+            transfer("download", 16, &mut tx, &mut input),
+            bulk_echo(&mut x, any),
+            bulk_echo(&mut y, forti)
+        );
+        e.disconnect(relay.id).await;
+        for side in [l, r] {
+            let live = e.status(side.id.profile).unwrap();
+            assert_eq!(
+                (live.id, live.pid, live.phase),
+                (side.id, side.pid, Phase::Ready)
+            );
+            assert!(live.pid.is_some() && live.pid != active.pid);
+        }
+        tokio::join!(
+            echo(&mut x, b"still AnyConnect"),
+            echo(&mut y, b"still FortiClient")
+        );
+        e.shutdown().await;
+        a.await.unwrap();
+        f.await.unwrap();
+    })
+    .await
+    .expect("concurrent VPN transfer stalled");
+}
+
+async fn go_fixture(load: Load) {
     use std::{fs, process::Stdio};
     use tokio::process::Command;
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -236,20 +372,61 @@ async fn go_server_and_client_on_loopback() {
         timeout(WAIT, probe.read(&mut [0])).await.unwrap().unwrap(),
         0
     );
-    let mut app = open(&engine, p.id, &target).await;
+    let mut app: Box<dyn pagalink_transport::Stream> = match load {
+        Load::LocalTcp(_) | Load::DownloadFirst | Load::FullDuplex => {
+            let entry = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let flow = timeout(WAIT, engine.open(Some(p.id), target.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            let client = TcpStream::connect(entry.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (peer, _) = entry.accept().await.unwrap();
+            client.set_nodelay(true).unwrap();
+            peer.set_nodelay(true).unwrap();
+            tokio::spawn(flow.relay(peer));
+            Box::new(client)
+        }
+        Load::Echo | Load::Backpressure => Box::new(open(&engine, p.id, &target).await),
+    };
     let (mut far, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    match load {
+        Load::Echo => {}
+        Load::FullDuplex => {
+            let (mut input, mut output) = tokio::io::split(&mut app);
+            let (mut rx, mut tx) = far.split();
+            tokio::join!(
+                transfer("upload", 16, &mut output, &mut rx),
+                transfer("download", 16, &mut tx, &mut input)
+            );
+        }
+        Load::DownloadFirst => {
+            transfer("download", 16, &mut far, &mut app).await;
+            transfer("upload", 16, &mut app, &mut far).await;
+        }
+        Load::LocalTcp(_) | Load::Backpressure => {
+            let mib = if let Load::LocalTcp(n) = load { n } else { 16 };
+            transfer("upload", mib, &mut app, &mut far).await;
+            transfer("download", mib, &mut far, &mut app).await;
+        }
+    }
     let task = tokio::spawn(async move {
         let (mut input, mut output) = far.split();
         tokio::io::copy(&mut input, &mut output).await.unwrap()
     });
     echo(&mut app, b"tcp relay").await;
+    bulk_echo(&mut app, Protocol::PagaGateway).await;
     assert!(matches!(
         engine.open(Some(p.id), denied).await,
         Err(Fault::AccessDenied)
     ));
     echo(&mut app, b"still connected").await;
     app.shutdown().await.unwrap();
-    assert_eq!(timeout(WAIT, task).await.unwrap().unwrap(), 24);
+    assert_eq!(
+        timeout(WAIT, task).await.unwrap().unwrap(),
+        BULK as u64 + 24
+    );
     assert_eq!(engine.status(p.id).unwrap().id, id);
     engine.shutdown().await;
     client.kill().await.unwrap();

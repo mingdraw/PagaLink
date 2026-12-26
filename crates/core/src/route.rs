@@ -1,6 +1,6 @@
 //! Active grants select the candidates. A preference never grants access.
 use pagalink_contracts::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod live;
 pub use live::{Conflict, Conflicts};
@@ -37,7 +37,7 @@ pub struct Router {
     explicit: Vec<Rule>,
     confirmed: Vec<Rule>,
     preferred: Vec<Rule>,
-    manual: std::collections::HashMap<Uuid, Vec<Resource>>,
+    manual: HashMap<Uuid, Vec<Resource>>,
 }
 impl Router {
     /// A host-specific rule remains meaningful inside a broadly preferred
@@ -64,13 +64,13 @@ impl Router {
     }
     pub fn compile(config: &Settings) -> Result<Self> {
         config.validate_idle_targets()?;
-        let mut profiles = HashSet::new();
+        let mut profiles = HashMap::new();
         let mut ids = HashSet::new();
         let mut ports = HashSet::new();
         let mut result = Self::default();
         for p in &config.profiles {
             p.validate()?;
-            if !profiles.insert(p.id) {
+            if profiles.insert(p.id, p.protocol.plugin()).is_some() {
                 return Err(Fault::InvalidProfile);
             }
         }
@@ -80,7 +80,9 @@ impl Router {
             }
             if e.id.is_nil()
                 || !ids.insert(e.id)
-                || e.kind.profile().is_some_and(|id| !profiles.contains(&id))
+                || e.kind
+                    .profile()
+                    .is_some_and(|id| !profiles.contains_key(&id))
             {
                 return Err(Fault::InvalidProfile);
             }
@@ -93,8 +95,11 @@ impl Router {
                 }
             }
         }
+        let mut assignments = HashMap::new();
+        let mut preferred = HashSet::new();
         for rule in &config.rules {
-            if rule.id.is_nil() || !ids.insert(rule.id) || !profiles.contains(&rule.profile) {
+            let plugin = profiles.get(&rule.profile).ok_or(Fault::InvalidProfile)?;
+            if rule.id.is_nil() || !ids.insert(rule.id) {
                 return Err(Fault::InvalidProfile);
             }
             if !rule.pattern.valid() || rule.port == Some(0) {
@@ -105,36 +110,26 @@ impl Router {
                     if matches!(rule.pattern, Pattern::Range(_, _)) {
                         return Err(Fault::InvalidTarget);
                     }
-                    if result.explicit.iter().any(|r| {
-                        r.profile != rule.profile
-                            && r.port == rule.port
-                            && r.pattern == rule.pattern
-                    }) {
+                    if assignments
+                        .insert((&rule.pattern, rule.port), rule.profile)
+                        .is_some_and(|id| id != rule.profile)
+                    {
                         return Err(Fault::RouteAmbiguous);
                     }
                     result.explicit.push(rule.clone());
                 }
                 RuleKind::Confirmed => result.confirmed.push(rule.clone()),
                 RuleKind::Manual => {
-                    let r = Resource {
-                        pattern: rule.pattern.clone(),
-                        first: rule.port.unwrap_or(1),
-                        last: rule.port.unwrap_or(u16::MAX),
-                        channel: Channel::Manual,
-                    };
-                    if !r.manual()
-                        || !config.profiles.iter().any(|p| {
-                            p.id == rule.profile && p.protocol.plugin().capabilities.manual_ip
-                        })
+                    if !rule
+                        .manual_resource()
+                        .is_some_and(|r| plugin.accepts_route(&r))
                     {
                         return Err(Fault::InvalidTarget);
                     }
                 }
                 RuleKind::Preferred { last } => {
                     if rule.port.is_none_or(|port| port > last)
-                        || result.preferred.iter().any(|r| {
-                            r.pattern == rule.pattern && r.port == rule.port && r.kind == rule.kind
-                        })
+                        || !preferred.insert((&rule.pattern, rule.port, last))
                     {
                         return Err(Fault::InvalidTarget);
                     }
@@ -269,6 +264,40 @@ mod tests {
         Router::compile(config)?
             .decide(None, &Target::new(name, port)?)
             .owner()
+    }
+    #[test]
+    fn duplicate_scope_checks_preserve_ownership_and_exact_port_bounds() {
+        let (mut config, a, b) = fixture();
+        let assign = |id| rule(id, "db.lab.test", Some(443), RuleKind::Explicit);
+        config.rules = vec![assign(a), assign(a)];
+        assert_eq!(decide(&config, "db.lab.test", 443), Ok(a));
+        config.rules.push(assign(b));
+        assert!(matches!(
+            Router::compile(&config),
+            Err(Fault::RouteAmbiguous)
+        ));
+        let prefer = |owner, port, last| {
+            rule(
+                owner,
+                "*.lab.test",
+                Some(port),
+                RuleKind::Preferred { last },
+            )
+        };
+        config.rules = vec![prefer(a, 80, 443), prefer(b, 444, 900)];
+        let router = Router::compile(&config).unwrap();
+        for (port, expected) in [(443, a), (444, b)] {
+            let target = Target::new("db.lab.test", port).unwrap();
+            assert_eq!(
+                router.decide_live(None, &target, vec![b, a]).owner(),
+                Ok(expected)
+            );
+        }
+        config.rules.push(prefer(a, 444, 900));
+        assert!(matches!(
+            Router::compile(&config),
+            Err(Fault::InvalidTarget)
+        ));
     }
     #[test]
     fn overlapping_ownership_never_uses_longest_prefix_or_login_order() {

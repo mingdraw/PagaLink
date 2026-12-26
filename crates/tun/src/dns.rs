@@ -67,7 +67,7 @@ impl Policy {
                 .filter(|s| matches!(s.phase, Phase::Ready | Phase::Preparing))
                 .and_then(|s| s.snapshot.as_ref())
             {
-                for resource in &snapshot.resources {
+                for resource in snapshot.resources.iter() {
                     policy.add_resource(p.protocol, &resource.pattern);
                 }
             }
@@ -376,7 +376,8 @@ mod tests {
                         last: 443,
                         channel: Channel::Simulated,
                     })
-                    .into(),
+                    .into_iter()
+                    .collect(),
             })),
             challenge: None,
             authenticated: true,

@@ -8,8 +8,8 @@ pub mod mux;
 
 use async_trait::async_trait;
 use pagalink_contracts::{
-    Fault, GatewayAddress, GatewayCertificate, NodeCertificate, PluginInfo, Profile, Resource,
-    Result, Secret, Target, Uuid, wire::*,
+    Fault, GatewayAddress, GatewayCertificate, Grants, NodeCertificate, PluginInfo, Profile,
+    Resource, Result, Secret, Target, Uuid, wire::*,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -21,17 +21,42 @@ use tokio::{
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 pub struct Tcp {
-    pub stream: Box<dyn Stream>,
+    stream: Box<dyn Stream>,
+    vectored: bool,
+    drain_on_error: bool,
     /// Additional grants used to reach the peer, e.g. CNAMEs and the selected A record.
     /// These remain session-private, including during a policy update.
-    pub required: Vec<Target>,
+    required: Vec<Target>,
+    driver: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 impl Tcp {
     pub fn new(stream: impl Stream + 'static, required: Vec<Target>) -> Self {
         Self {
             stream: Box::new(stream),
+            vectored: false,
+            drain_on_error: false,
             required,
+            driver: None,
         }
+    }
+    /// Permit the relay to submit already queued blocks in one vectored write.
+    pub fn with_vectored_writes(mut self) -> Self {
+        self.vectored = self.stream.is_write_vectored();
+        self
+    }
+    /// Deliver earlier complete records before reporting a truncated stream.
+    pub fn drain_on_read_error(mut self) -> Self {
+        self.drain_on_error = true;
+        self
+    }
+    /// Drop the adapter task on cancellation, access revocation or idle check.
+    pub fn with_driver(mut self, task: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.driver = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(task)));
+        self
+    }
+    /// Keep the backing driver alive for as long as the stream is borrowed.
+    pub fn stream(&mut self) -> &mut dyn Stream {
+        self.stream.as_mut()
     }
 }
 
@@ -216,7 +241,7 @@ pub trait Tunnel: Send + Sync {
         Err(Fault::Protocol)
     }
     /// Called on first login and periodically. An error invalidates this session.
-    async fn resources(&self) -> Result<Vec<Resource>>;
+    async fn resources(&self) -> Result<Grants>;
     async fn dial_tcp(&self, target: Target) -> Result<Tcp>;
     async fn dial_with_nodes(
         &self,

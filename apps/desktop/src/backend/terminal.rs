@@ -84,7 +84,7 @@ mod tests {
         };
         let s = ready_status(p.id, 1, vec![]);
         let mut v = View::default();
-        v.config.profiles.push(p);
+        v.config_mut().profiles.push(p);
         (v, s)
     }
 

@@ -39,7 +39,7 @@ pub(crate) fn ready_status(
         snapshot: Some(Arc::new(Snapshot {
             revision,
             refresh_epoch: 0,
-            resources,
+            resources: resources.into(),
         })),
         challenge: None,
         authenticated: true,
@@ -78,6 +78,11 @@ pub struct LoginInput {
 
 pub enum Action {
     Save(u64, Settings),
+    MoveProfile {
+        version: u64,
+        profile: Uuid,
+        target: Uuid,
+    },
     Start {
         profile: Uuid,
         // A manually entered password may only be used with the exact
@@ -160,7 +165,7 @@ impl PluginInventory {
 
 #[derive(Default, Clone)]
 pub struct View {
-    pub config: Settings,
+    pub config: Arc<Settings>,
     pub version: u64,
     pub plugins: Arc<PluginInventory>,
     pub sessions: HashMap<Uuid, ProfileStatus>,
@@ -187,31 +192,75 @@ pub struct View {
     pub stopped: bool,
 }
 impl View {
-    pub fn live_routes(&self) -> impl Iterator<Item = (&Profile, &Resource)> {
-        self.config.profiles.iter().flat_map(|p| {
-            self.sessions
+    /// Stats publications share settings. Only an editor needs a mutable draft.
+    pub fn copy_config(&self) -> Settings {
+        (*self.config).clone()
+    }
+    #[cfg(test)]
+    fn config_mut(&mut self) -> &mut Settings {
+        Arc::make_mut(&mut self.config)
+    }
+    /// A new revision invalidates diagnostics. Rebuild conflict and OS policies
+    /// only if the applicable configuration, session, LAN or grants changed.
+    fn replace_sessions(
+        &mut self,
+        previous: &Self,
+        sessions: HashMap<Uuid, ProfileStatus>,
+    ) -> (bool, bool) {
+        let mut identities =
+            self.version != previous.version || sessions.len() != previous.sessions.len();
+        let mut routing = self.local != previous.local;
+        for (id, s) in &sessions {
+            let Some(old) = previous
+                .sessions
+                .get(id)
+                .filter(|old| old.id == s.id && old.phase == s.phase)
+            else {
+                identities = true;
+                break;
+            };
+            if !routing && !identities {
+                routing = old.snapshot.as_ref().map(|v| &v.resources)
+                    != s.snapshot.as_ref().map(|v| &v.resources);
+            }
+        }
+        self.checks.retain(|_, check| {
+            sessions.get(&check.session.profile).is_some_and(|s| {
+                s.id == check.session
+                    && s.snapshot
+                        .as_ref()
+                        .is_some_and(|v| v.revision == check.revision)
+            })
+        });
+        self.sessions = sessions;
+        (identities, identities || routing)
+    }
+    fn live_policies(&self) -> impl Iterator<Item = (&Profile, &Grants)> {
+        self.config.profiles.iter().filter_map(|p| {
+            let s = self
+                .sessions
                 .get(&p.id)
-                .filter(|s| s.phase == Phase::Ready)
-                .and_then(|s| s.snapshot.as_ref())
-                .into_iter()
-                .flat_map(|s| &s.resources)
-                .map(move |r| (p, r))
+                .filter(|s| s.phase == Phase::Ready)?;
+            Some((p, &s.snapshot.as_ref()?.resources))
         })
     }
+    pub fn live_routes(&self) -> impl Iterator<Item = (&Profile, &Resource)> {
+        self.live_policies()
+            .flat_map(|(p, rules)| rules.iter().map(move |r| (p, r)))
+    }
     pub fn live_route_count(&self) -> usize {
-        self.config
-            .profiles
-            .iter()
-            .filter_map(|p| {
-                self.sessions
-                    .get(&p.id)
-                    .filter(|s| s.phase == Phase::Ready)
-                    .and_then(|s| s.snapshot.as_ref())
-                    .map(|s| s.resources.len())
-            })
-            .sum()
+        self.live_policies().map(|(_, rules)| rules.len()).sum()
     }
     pub fn update_conflicts(&mut self) {
+        if self
+            .live_policies()
+            .filter(|(_, rules)| !rules.is_empty())
+            .nth(1)
+            .is_none()
+        {
+            self.conflicts = Arc::default();
+            return;
+        }
         if let Ok(router) = Router::compile(&self.config) {
             // Keep the published list intact for explicit mappings. Only
             // automatic candidates participate in preference conflicts.
@@ -409,7 +458,16 @@ impl View {
         ))
     }
 
+    /// Shareable report. User-supplied VPN names may identify the network.
     pub fn report(&self) -> String {
+        self.format_report(|index, _| format!("VPN {}", index + 1))
+    }
+
+    pub fn report_preview(&self) -> String {
+        self.format_report(|_, p| p.alias.clone())
+    }
+
+    fn format_report(&self, label: impl Fn(usize, &Profile) -> String) -> String {
         let mut text = format!(
             "PagaLink {}  {} / {}\n",
             crate::version_label(),
@@ -419,8 +477,8 @@ impl View {
         for (index, p) in self.config.profiles.iter().enumerate() {
             let s = self.sessions.get(&p.id);
             text.push_str(&format!(
-                "项目 {}  {}  {}  ↑ {} B  ↓ {} B  {}\n",
-                index + 1,
+                "{}  {}  {}  ↑ {} B  ↓ {} B  {}\n",
+                label(index, p),
                 p.protocol.label(),
                 self.phase_label(p.id),
                 s.map_or(0, |s| s.sent),
@@ -475,7 +533,7 @@ impl Client {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let engine = Engine::new(&config).unwrap();
         let data = Arc::new(RwLock::new(Arc::new(View {
-            config,
+            config: config.into(),
             service: pagalink_tun::ServiceState::Ready,
             ..View::default()
         })));
@@ -521,7 +579,7 @@ impl Client {
         let mut view = self.data.write().unwrap();
         assert_eq!(version, view.version);
         let v = Arc::make_mut(&mut view);
-        v.config = config;
+        v.config = config.into();
         v.version += 1;
         v.update_conflicts();
     }
@@ -665,7 +723,7 @@ impl Backend {
         let (sender, rx) = async_channel::bounded(64);
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let view = View {
-            config,
+            config: config.into(),
             log_root: directory.join("logs"),
             temporary: temporary.is_some(),
             ..Default::default()
@@ -732,6 +790,20 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.join();
     }
+}
+
+// A form may have been submitted just after a drop, before the new order
+// reached the UI. Only MoveProfile changes existing positions. Append new VPNs.
+fn retain_profile_order(current: &Settings, draft: &mut Settings) {
+    let positions: HashMap<_, _> = current
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id, i))
+        .collect();
+    draft
+        .profiles
+        .sort_by_key(|p| positions.get(&p.id).copied().unwrap_or(usize::MAX));
 }
 
 /// Fixed mappings and background checks must not inherit a different VPN identity.
@@ -993,7 +1065,7 @@ impl Worker {
         self.view.socks.clear();
         let mut moved = Vec::new();
         let mut unsaved = false;
-        for e in &mut self.view.config.entries {
+        for e in &mut Arc::make_mut(&mut self.view.config).entries {
             if let Some(port) = self.entries.bound_port(e.id)
                 && e.port != port
             {
@@ -1067,7 +1139,7 @@ impl Worker {
                 .any(|e| e.id == *id && config.entries.contains(e))
         });
         self.view.start_errors.clear();
-        self.view.config = config;
+        self.view.config = config.into();
         self.view.version += 1;
         self.bind().await;
         self.warn_vault_cleanup();
@@ -1075,7 +1147,36 @@ impl Worker {
     }
     async fn handle(&mut self, cmd: Action) -> Result<()> {
         match cmd {
-            Action::Save(version, config) => self.save_settings(version, config).await?,
+            Action::Save(version, mut config) => {
+                retain_profile_order(&self.view.config, &mut config);
+                self.save_settings(version, config).await?;
+            }
+            Action::MoveProfile {
+                version,
+                profile,
+                target,
+            } => {
+                if version != self.view.version {
+                    return Err(Fault::Stale);
+                }
+                let index = |id| {
+                    self.view
+                        .config
+                        .profiles
+                        .iter()
+                        .position(|p| p.id == id)
+                        .ok_or(Fault::Stale)
+                };
+                let (from, to) = (index(profile)?, index(target)?);
+                if from != to {
+                    // Display order doesn't invalidate authentication or routing.
+                    // Publish only after the SQLite transaction succeeds.
+                    self.store.move_profile(profile, target)?;
+                    let profiles = &mut Arc::make_mut(&mut self.view.config).profiles;
+                    let moved = profiles.remove(from);
+                    profiles.insert(to, moved);
+                }
+            }
             Action::Start {
                 profile,
                 password,
@@ -1149,7 +1250,7 @@ impl Worker {
                             resume = self.store.terminal_login(profile)?;
                         }
                         if next != cfg {
-                            let mut config = self.view.config.clone();
+                            let mut config = self.view.copy_config();
                             let p = config
                                 .profiles
                                 .iter_mut()
@@ -1218,7 +1319,7 @@ impl Worker {
                     decision != CertificateDecision::Cancel,
                 )?;
                 if let (CertificateDecision::Remember, Some(cert)) = (decision, confirmed) {
-                    let mut config = self.view.config.clone();
+                    let mut config = self.view.copy_config();
                     let profile = config
                         .profiles
                         .iter_mut()
@@ -1229,7 +1330,7 @@ impl Worker {
                         self.notice("接入节点证书未能保存，仅本次 VPN 连接信任。");
                     } else {
                         self.engine.configure(&config)?;
-                        self.view.config = config;
+                        self.view.config = config.into();
                         self.view.version += 1;
                         self.warn_vault_cleanup();
                     }
@@ -1260,7 +1361,7 @@ impl Worker {
                         // Saving a normal profile edit disconnects the session and
                         // discards its pending password. Only commit the exact
                         // identity already approved by this active session here.
-                        let mut config = self.view.config.clone();
+                        let mut config = self.view.copy_config();
                         let current = config
                             .profiles
                             .iter_mut()
@@ -1275,7 +1376,7 @@ impl Worker {
                             self.notice("证书未能保存，仅本次连接信任。下次连接将重新提示。");
                         } else {
                             self.engine.configure(&config)?;
-                            self.view.config = config;
+                            self.view.config = config.into();
                             self.view.version += 1;
                             self.warn_vault_cleanup();
                         }
@@ -1400,7 +1501,7 @@ impl Worker {
                 if self.store.cleanup_pending() {
                     self.warn_vault_cleanup();
                 } else {
-                    self.notice("已移除此项目保存的登录凭据和会话");
+                    self.notice("已移除此 VPN 保存的登录凭据和会话");
                 }
             }
             Action::RetryPorts => self.bind().await,
@@ -1487,7 +1588,6 @@ impl Worker {
         let sessions = self.engine.statuses();
         self.view.node_question = self.engine.node_question();
         let previous = self.data.read().unwrap().clone();
-        self.view.sessions.clone_from(&sessions);
         self.view.local = self.engine.local_networks();
         self.view.tun = self.tunnel.status();
         if self.view.tun != previous.tun
@@ -1496,43 +1596,12 @@ impl Worker {
         {
             self.notice(err);
         }
-        if self.view.version != previous.version
-            || self.view.local != previous.local
-            || sessions.len() != previous.sessions.len()
-            || sessions.iter().any(|(id, s)| {
-                previous.sessions.get(id).is_none_or(|old| {
-                    old.id != s.id
-                        || old.phase != s.phase
-                        || old.snapshot.as_ref().map(|v| v.revision)
-                            != s.snapshot.as_ref().map(|v| v.revision)
-                })
-            })
-        {
-            self.view.update_conflicts();
-            self.tunnel
-                .update(&self.view.config, &sessions, &self.view.local);
-        }
-        if self
-            .view
-            .demo_test
-            .is_some_and(|test| Some(test.pair) != self.view.demo_pair())
-        {
-            self.view.demo_test = None;
-        }
         self.view.last_sms.retain(|session, _| {
             sessions
                 .get(&session.profile)
                 .is_some_and(|s| s.id == *session)
         });
-        let mut refresh_credentials = self.credentials_dirty
-            || self.view.version != previous.version
-            || sessions.len() != previous.sessions.len()
-            || sessions.iter().any(|(id, s)| {
-                previous
-                    .sessions
-                    .get(id)
-                    .is_none_or(|old| old.id != s.id || old.phase != s.phase)
-            });
+        let mut refresh_credentials = self.credentials_dirty;
         for (id, s) in &sessions {
             let new_challenge = s.challenge.as_ref().is_some_and(|q| {
                 previous
@@ -1586,50 +1655,42 @@ impl Worker {
                 refresh_credentials = true;
             }
         }
-        self.view.checks.retain(|_, check| {
-            sessions.get(&check.session.profile).is_some_and(|s| {
-                s.id == check.session
-                    && s.snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.revision == check.revision)
-            })
-        });
-        if refresh_credentials {
+        let (sessions_changed, routing_changed) = self.view.replace_sessions(&previous, sessions);
+        if routing_changed {
+            self.view.update_conflicts();
+            self.tunnel
+                .update(&self.view.config, &self.view.sessions, &self.view.local);
+        }
+        if self
+            .view
+            .demo_test
+            .is_some_and(|test| Some(test.pair) != self.view.demo_pair())
+        {
+            self.view.demo_test = None;
+        }
+        if refresh_credentials || sessions_changed {
             self.credentials_dirty = false;
-            self.view.saved = self
-                .view
-                .config
-                .profiles
-                .iter()
-                .filter_map(|p| {
-                    (!p.username.is_empty() && self.store.passwords().has(p.id)).then_some(p.id)
-                })
-                .collect();
-            self.view.resumable = self
-                .view
-                .config
-                .profiles
-                .iter()
-                .filter_map(|p| {
-                    (p.auto_connect
-                        && p.protocol.plugin().capabilities.resume
-                        && !p.username.is_empty()
-                        && self.store.has_session(p.id))
-                    .then_some(p.id)
-                })
-                .collect();
-            self.view.terminal_only = self
-                .view
-                .config
-                .profiles
-                .iter()
-                .filter(|p| {
-                    p.auto_connect
-                        && p.protocol == Protocol::ATrust
-                        && self.store.has_terminal_login(p.id)
-                })
-                .map(|p| p.id)
-                .collect();
+            self.view.saved.clear();
+            self.view.resumable.clear();
+            self.view.terminal_only.clear();
+            for p in &self.view.config.profiles {
+                if !p.username.is_empty() && self.store.passwords().has(p.id) {
+                    self.view.saved.insert(p.id);
+                }
+                if p.auto_connect
+                    && p.protocol.plugin().capabilities.resume
+                    && !p.username.is_empty()
+                    && self.store.has_session(p.id)
+                {
+                    self.view.resumable.insert(p.id);
+                }
+                if p.auto_connect
+                    && p.protocol == Protocol::ATrust
+                    && self.store.has_terminal_login(p.id)
+                {
+                    self.view.terminal_only.insert(p.id);
+                }
+            }
         }
         self.view.log_error = self.logs.update(&previous, &self.view, now());
         *self.data.write().unwrap() = Arc::new(self.view.clone());
@@ -1640,6 +1701,80 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_edit_does_not_revert_drag_order_or_move_new_vpns_to_the_front() {
+        let mut current = Settings::default();
+        crate::desktop::demo(&mut current);
+        let mut draft = current.clone();
+        draft.profiles[0].alias = "改名".into();
+        draft.profiles.push(Profile::demo(true));
+        current.profiles.reverse();
+        retain_profile_order(&current, &mut draft);
+        assert_eq!(draft.profiles[0], current.profiles[0]);
+        assert_eq!(draft.profiles[1].alias, "改名");
+        assert_eq!(draft.profiles[1].id, current.profiles[1].id);
+        assert_eq!(draft.profiles.len(), 3);
+    }
+
+    #[test]
+    fn publishing_statistics_shares_settings_but_edits_are_independent() {
+        let mut old = View::default();
+        old.config_mut().profiles.push(Profile::demo(false));
+        let mut current = old.clone();
+        assert!(Arc::ptr_eq(&current.config, &old.config));
+        let mut draft = current.copy_config();
+        draft.profiles.clear();
+        assert_eq!(current.config.profiles.len(), 1);
+        current.config = draft.into();
+        assert_eq!(old.config.profiles.len(), 1);
+        assert!(current.config.profiles.is_empty());
+    }
+
+    #[test]
+    fn unchanged_grants_only_invalidate_old_checks() {
+        let id = Uuid::new_v4();
+        let grants = vec![Resource {
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            first: 5432,
+            last: 5432,
+            channel: Channel::Userspace,
+        }];
+        let mut old = View::default();
+        let ready = ready_status(id, 1, grants.clone());
+        old.checks.insert(
+            id,
+            Check {
+                id,
+                session: ready.id,
+                revision: 1,
+                outcome: None,
+                when: Instant::now(),
+            },
+        );
+        old.sessions.insert(id, ready);
+        let mut current = old.clone();
+        let fresh = HashMap::from([(id, ready_status(id, 2, grants))]);
+        assert_eq!(
+            current.replace_sessions(&old, fresh.clone()),
+            (false, false)
+        );
+        assert!(current.checks.is_empty());
+        assert_eq!(current.sessions[&id].snapshot.as_ref().unwrap().revision, 2);
+        let revoked = HashMap::from([(id, ready_status(id, 2, vec![]))]);
+        assert_eq!(current.replace_sessions(&old, revoked), (false, true));
+        current.local = LocalNetworks::new(["192.0.2.0/24".parse().unwrap()]);
+        assert_eq!(current.replace_sessions(&old, fresh.clone()), (false, true));
+        current.local = LocalNetworks::default();
+        let mut next = fresh.clone();
+        next.get_mut(&id).unwrap().id.generation += 1;
+        assert_eq!(current.replace_sessions(&old, next), (true, true));
+        let mut paused = fresh.clone();
+        paused.get_mut(&id).unwrap().phase = Phase::Preparing;
+        assert_eq!(current.replace_sessions(&old, paused), (true, true));
+        current.version += 1;
+        assert_eq!(current.replace_sessions(&old, fresh), (true, true));
+    }
 
     #[test]
     fn forti_diagnostics_distinguish_login_from_tunnel_setup_without_gateway_details() {
@@ -1657,7 +1792,7 @@ mod tests {
         status.authenticated = false;
         status.error = Some(Fault::GatewayTransfer);
         let id = p.id;
-        view.config.profiles.push(p);
+        view.config_mut().profiles.push(p);
         view.sessions.insert(id, status);
         assert!(view.report().contains("登录响应"));
         view.sessions.get_mut(&id).unwrap().authenticated = true;
@@ -1670,7 +1805,7 @@ mod tests {
     #[test]
     fn gateway_timeout_distinguishes_session_refresh_from_startup() {
         let mut view = View::default();
-        let [id, _] = crate::desktop::demo(&mut view.config);
+        let [id, _] = crate::desktop::demo(view.config_mut());
         view.sessions.insert(
             id,
             ProfileStatus {
@@ -1775,7 +1910,7 @@ mod tests {
             prepare_entries(&mut cfg);
             assert_eq!(cfg.entries, [map]);
             let mut view = View {
-                config: cfg,
+                config: cfg.into(),
                 ..Default::default()
             };
             view.tun = pagalink_tun::Status::Full;
@@ -1794,7 +1929,7 @@ mod tests {
         assert_eq!(old, cfg);
         assert!(cfg.profiles.contains(&profile));
         let view = View {
-            config: cfg,
+            config: cfg.into(),
             ..Default::default()
         };
         assert!(view.unified_status().contains("未启用  ·  127.0.0.1:31117"));
@@ -1882,15 +2017,20 @@ mod tests {
     }
 
     #[test]
-    fn reports_only_ordinal_protocol_and_counters() {
+    fn only_local_preview_includes_vpn_names() {
         let mut v = View::default();
         let mut p = Profile::demo(false);
         p.alias = "CustomerZ".into();
         p.gateway = "corp.internal".into();
         p.username = "Alice".into();
-        v.config.profiles.push(p);
-        for word in ["Alice", "CustomerZ", "corp.internal"] {
-            assert!(!v.report().contains(word));
+        v.config_mut().profiles.push(p);
+        let shared = v.report();
+        let preview = v.report_preview();
+        assert!(preview.contains("CustomerZ  模拟 VPN A"));
+        assert!(shared.contains("VPN 1  模拟 VPN A"));
+        assert_eq!(preview.replace("CustomerZ", "VPN 1"), shared);
+        for word in ["Alice", "corp.internal"] {
+            assert!(!preview.contains(word));
         }
     }
 }

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct TcpTunnel {
@@ -31,15 +32,12 @@ pub struct TcpTunnel {
     write_tx: flume::Sender<TcpTunnelCommand>,
     resume: Arc<tokio::sync::Notify>,
     read_buf: Mutex<VecDeque<u8>>,
-    closed: AtomicBool,
+    closed: CancellationToken,
     done: flume::Receiver<()>,
 }
 
 #[derive(Debug)]
-enum TcpTunnelCommand {
-    Write(Vec<u8>, flume::Sender<AtrResult<usize>>),
-    Close,
-}
+struct TcpTunnelCommand(Vec<u8>, flume::Sender<AtrResult<usize>>);
 
 mod io;
 mod nodes;
@@ -65,8 +63,126 @@ const L3_PROTOCOL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const L3_LIVENESS_TIMEOUT: Duration = Duration::from_secs(80);
 const L3_HEARTBEAT_REPLY_CMD: u8 = 0x95;
 
+/// The async halves never expose blocking reads, writes or a synchronous
+/// close that could wait on their own runtime. Finishing the upload leaves
+/// downloads active until the owner releases the read half.
+pub struct TcpSender(Arc<TcpTunnel>);
+
+impl TcpSender {
+    pub async fn send_chunk(&self, data: Vec<u8>) -> AtrResult<usize> {
+        self.0.send_chunk(data).await
+    }
+}
+
+pub struct TcpReader {
+    tunnel: Arc<TcpTunnel>,
+    pending: Option<flume::r#async::RecvFut<'static, AtrResult<Vec<u8>>>>,
+    data: Vec<u8>,
+    pos: usize,
+    end: Option<Result<(), ErrorKind>>,
+}
+
+impl Drop for TcpReader {
+    fn drop(&mut self) {
+        // Revocation must bypass any queued or backpressured upload.
+        self.tunnel.closed.cancel();
+    }
+}
+
+impl tokio::io::AsyncRead for TcpReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let reader = self.get_mut();
+        let initial = buf.remaining();
+        while reader.end.is_none() && buf.remaining() != 0 {
+            if reader.pos == reader.data.len() {
+                let packet = if let Some(recv) = &mut reader.pending {
+                    let r = std::task::ready!(std::pin::Pin::new(recv).poll(cx));
+                    reader.pending = None;
+                    r.ok()
+                } else {
+                    match reader.tunnel.incoming_rx.try_recv() {
+                        Ok(v) => Some(v),
+                        Err(flume::TryRecvError::Disconnected) => None,
+                        Err(flume::TryRecvError::Empty) if initial != buf.remaining() => break,
+                        Err(flume::TryRecvError::Empty) => {
+                            reader.pending =
+                                Some(reader.tunnel.incoming_rx.clone().into_recv_async());
+                            continue;
+                        }
+                    }
+                };
+                let data = match packet {
+                    Some(Ok(data)) => data,
+                    end => {
+                        // A lost worker is not a protocol close. Preserve this
+                        // result if the current read already yielded bytes.
+                        reader.end = Some(match end {
+                            Some(Err(AtrError::Tcp(TcpFailure::Closed))) => Ok(()),
+                            None if reader.tunnel.closed.is_cancelled() => Ok(()),
+                            _ => Err(ErrorKind::ConnectionAborted),
+                        });
+                        break;
+                    }
+                };
+                reader.tunnel.release(data.len());
+                reader.data = data;
+                reader.pos = 0;
+            }
+            let count = (reader.data.len() - reader.pos).min(buf.remaining());
+            buf.put_slice(&reader.data[reader.pos..reader.pos + count]);
+            reader.pos += count;
+        }
+        if initial != 0
+            && initial == buf.remaining()
+            && let Some(Err(kind)) = reader.end
+        {
+            return Poll::Ready(Err(kind.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl TcpTunnel {
+    fn into_split(self) -> (TcpReader, TcpSender) {
+        let tunnel = Arc::new(self);
+        (
+            TcpReader {
+                tunnel: tunnel.clone(),
+                pending: None,
+                data: Vec::new(),
+                pos: 0,
+                end: None,
+            },
+            TcpSender(tunnel),
+        )
+    }
+
     pub fn connect(client: &AtrClient, host: &str, port: u16) -> AtrResult<Self> {
+        Self::start(client, host, port, crate::io_runtime()?)
+    }
+
+    /// Perform the blocking, policy-checked handshake here, then run the
+    /// authenticated socket on the same executor as its async consumer.
+    pub fn connect_on(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        runtime: &tokio::runtime::Handle,
+    ) -> AtrResult<(TcpReader, TcpSender)> {
+        Self::start(client, host, port, runtime).map(Self::into_split)
+    }
+
+    fn start(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        runtime: &tokio::runtime::Handle,
+    ) -> AtrResult<Self> {
         let hit = match client.route_tcp(host, port) {
             RouteDecision::Managed(hit) => hit,
             RouteDecision::Direct => {
@@ -84,6 +200,8 @@ impl TcpTunnel {
         send_tcp_init(&mut stream, session, &hit.app_id, host, port)?;
         send_tcp_dest(&mut stream, host, port)?;
         wait_for_tcp_connect_status(&mut stream)?;
+        // Keep the socket's adaptive receive window. A fast handshake does
+        // not predict the bandwidth available once other sessions are busy.
         stream.sock.set_read_timeout(None)?;
         client
             .tcp_nodes
@@ -92,19 +210,22 @@ impl TcpTunnel {
             .insert(hit.node_group_id, node);
 
         let queued = Arc::new(AtomicUsize::new(0));
-        let worker_queued = queued.clone();
         let (incoming_tx, incoming_rx) = flume::bounded(TCP_WINDOW / MIN_CHARGE + 1);
         let (write_tx, write_rx) = flume::bounded(IO_BATCH);
         let (finished, done) = flume::bounded(1);
         let resume = Arc::new(tokio::sync::Notify::new());
-        let credit = resume.clone();
-        crate::io_runtime()?.spawn(async move {
-            let result =
-                run_tcp_tunnel_worker(stream, &incoming_tx, write_rx, worker_queued, credit).await;
-            if let Err(err) = result {
-                let _ = incoming_tx.try_send(Err(err));
+        let inbox = TcpInbox {
+            incoming: incoming_tx,
+            queued: queued.clone(),
+            resume: resume.clone(),
+        };
+        let closed = CancellationToken::new();
+        let stop = closed.clone();
+        runtime.spawn(async move {
+            if let Err(err) = run_tcp_tunnel_worker(stream, &inbox, write_rx, stop).await {
+                let _ = inbox.incoming.try_send(Err(err));
             }
-            drop(incoming_tx);
+            drop(inbox);
             drop(finished);
         });
         Ok(Self {
@@ -113,7 +234,7 @@ impl TcpTunnel {
             write_tx,
             resume,
             read_buf: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            closed,
             done,
         })
     }
@@ -140,12 +261,12 @@ impl TcpTunnel {
         if data.is_empty() {
             return Ok(0);
         }
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return Err(AtrError::InvalidState("tcp tunnel closed".into()));
         }
         let (tx, rx) = flume::bounded(1);
         self.write_tx
-            .send_async(TcpTunnelCommand::Write(data, tx))
+            .send_async(TcpTunnelCommand(data, tx))
             .await
             .map_err(|_| AtrError::NetworkFailed("tcp tunnel stopped".into()))?;
         rx.recv_async()
@@ -190,12 +311,12 @@ impl TcpTunnel {
         if data.is_empty() {
             return Ok(0);
         }
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.is_cancelled() {
             return Err(AtrError::InvalidState("tcp tunnel closed".into()));
         }
         let (ack_tx, ack_rx) = flume::bounded(1);
         self.write_tx
-            .send(TcpTunnelCommand::Write(data.to_vec(), ack_tx))
+            .send(TcpTunnelCommand(data.to_vec(), ack_tx))
             .map_err(|_| AtrError::NetworkFailed("tcp tunnel worker stopped".into()))?;
         ack_rx
             .recv()
@@ -203,9 +324,7 @@ impl TcpTunnel {
     }
 
     pub fn close(&self) -> AtrResult<()> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.write_tx.send(TcpTunnelCommand::Close);
-        }
+        self.closed.cancel();
         let _ = self.done.recv();
         Ok(())
     }
@@ -214,47 +333,77 @@ impl TcpTunnel {
 impl Drop for TcpTunnel {
     fn drop(&mut self) {
         // Drop may run on a reactor worker. Never join its own runtime.
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.write_tx.try_send(TcpTunnelCommand::Close);
+        self.closed.cancel();
+    }
+}
+
+struct TcpInbox {
+    incoming: flume::Sender<AtrResult<Vec<u8>>>,
+    queued: Arc<AtomicUsize>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl TcpInbox {
+    fn paused(&self) -> bool {
+        self.queued.load(Ordering::Acquire) >= TCP_WINDOW
+    }
+
+    fn deliver(&self, frame: Option<Vec<u8>>) -> AtrResult<()> {
+        if let Some(data) = frame
+            && !data.is_empty()
+        {
+            self.queued
+                .fetch_add(data.len().max(MIN_CHARGE), Ordering::AcqRel);
+            self.incoming
+                .try_send(Ok(data))
+                .map_err(|_| AtrError::NetworkFailed("tcp reader stopped".into()))?;
         }
+        Ok(())
     }
 }
 
 async fn run_tcp_tunnel_worker(
     stream: TlsStream,
-    incoming: &flume::Sender<AtrResult<Vec<u8>>>,
+    inbox: &TcpInbox,
     commands: flume::Receiver<TcpTunnelCommand>,
-    queued: Arc<AtomicUsize>,
-    resume: Arc<tokio::sync::Notify>,
+    closed: CancellationToken,
 ) -> AtrResult<()> {
     let mut io = io::Session::new(stream, Wire::Tcp)?;
     let mut output = Vec::new();
-    loop {
+    let stop = closed.cancelled();
+    tokio::pin!(stop);
+    // Receiving a frame must not unregister the waiting upload and then
+    // allocate a new waiter. Renew it only when the command branch wins.
+    let mut command = commands.recv_async();
+    'worker: loop {
         for _ in 0..IO_BATCH {
-            let paused = queued.load(Ordering::Acquire) >= TCP_WINDOW;
+            let paused = inbox.paused();
             tokio::select! {
-                _ = resume.notified(), if paused => {},
-                command = commands.recv_async() => match command {
-                    Ok(TcpTunnelCommand::Write(data, ack)) => {
-                        output.clear();
-                        write_tcp_payload(&mut output, &data)?;
-                        let result = io.send(&output).await;
-                        let _ = ack.try_send(result.clone().map(|_| data.len()));
-                        result?;
-                    }
-                    Ok(TcpTunnelCommand::Close) | Err(_) => return io.send(&[1, 1, 0, 0]).await,
-                },
-                frame = io.next(|mut bytes| read_tcp_frame(&mut bytes)), if !paused => {
-                    if let Some(TcpFrameRead::Data(data)) = frame? && !data.is_empty() {
-                        queued.fetch_add(data.len().max(MIN_CHARGE), Ordering::AcqRel);
-                        incoming.try_send(Ok(data))
-                            .map_err(|_| AtrError::NetworkFailed("tcp reader stopped".into()))?;
-                    }
+                _ = &mut stop => break 'worker,
+                _ = inbox.resume.notified(), if paused => {},
+                next = &mut command => {
+                    let Ok(TcpTunnelCommand(data, ack)) = next else { break 'worker };
+                    command = commands.recv_async();
+                    if closed.is_cancelled() { break 'worker; }
+                    if ack.is_disconnected() { continue; }
+                    output.clear();
+                    write_tcp_payload(&mut output, &data)?;
+                    let result = tokio::select! {
+                        biased;
+                        // A TLS record may already be partially sent. Drop the
+                        // socket instead of flushing the remaining payload.
+                        _ = &mut stop => return Ok(()),
+                        r = io.send_tcp(&output, inbox) => r,
+                    };
+                    let _ = ack.try_send(result.clone().map(|_| data.len()));
+                    result?;
                 }
+                frame = io.next(read_tcp_frame), if !paused => inbox.deliver(frame?)?,
             }
         }
         tokio::task::yield_now().await;
     }
+    io.send(&[1, 1, 0, 0]).await
 }
 
 #[derive(Debug, PartialEq)]
@@ -262,10 +411,6 @@ enum Batch {
     Idle,
     More,
     Closed,
-}
-enum TcpFrameRead {
-    Data(Vec<u8>),
-    Control,
 }
 
 #[cfg(target_family = "unix")]
@@ -1174,70 +1319,22 @@ fn write_tcp_payload<W: Write>(stream: &mut W, data: &[u8]) -> AtrResult<usize> 
     Ok(data.len())
 }
 
-fn read_tcp_frame<R: Read>(stream: &mut R) -> AtrResult<Option<TcpFrameRead>> {
-    let mut header = [0u8; 2];
-    if !read_tunnel_exact(stream, &mut header)? {
-        return Ok(None);
+// Frames::next has already split exactly one complete frame. Only application
+// payload needs an owned buffer. Extensions and status never enter the stream.
+fn read_tcp_frame(frame: &[u8]) -> AtrResult<Option<Vec<u8>>> {
+    match frame {
+        [1, 0, hi, lo, data @ ..] if usize::from(u16::from_be_bytes([*hi, *lo])) == data.len() => {
+            return Ok(Some(data.to_vec()));
+        }
+        [1, 0, ..] => return Err(TcpFailure::InvalidResponse.into()),
+        [1, 1, 0x30, 0x30] => return Err(TcpFailure::Closed.into()),
+        [0x53, 0, ack @ ..] | [5, 0x81, 0x53, 0, ack @ ..] => {
+            let mut input = ack;
+            read_node_ack(&mut input)?;
+        }
+        _ => {}
     }
-    match header {
-        [0x01, 0x00] => {
-            let mut len_bytes = [0u8; 2];
-            read_tunnel_exact_blocking(stream, &mut len_bytes)?;
-            let len = u16::from_be_bytes(len_bytes) as usize;
-            let mut data = vec![0u8; len];
-            read_tunnel_exact_blocking(stream, &mut data)?;
-            Ok(Some(TcpFrameRead::Data(data)))
-        }
-        [0x01, 0x01] => {
-            let mut tail = [0u8; 2];
-            read_tunnel_exact_blocking(stream, &mut tail)?;
-            if tail == [0x30, 0x30] {
-                return Err(AtrError::NetworkFailed(
-                    "connection closed by server".into(),
-                ));
-            }
-            Ok(Some(TcpFrameRead::Control))
-        }
-        [0x53, 0x00] => {
-            read_node_ack(stream)?;
-            Ok(Some(TcpFrameRead::Control))
-        }
-        [0x05, 0x81] => {
-            let mut marker = [0u8; 2];
-            read_tunnel_exact_blocking(stream, &mut marker)?;
-            if marker != [0x53, 0x00] {
-                crate::log::diag_log!(
-                    "[libreatrust][tcp] ignoring tunnel auth marker {:02x?}",
-                    marker
-                );
-                return Ok(Some(TcpFrameRead::Control));
-            }
-
-            read_node_ack(stream)?;
-            Ok(Some(TcpFrameRead::Control))
-        }
-        [0x05, status] => {
-            let mut tail = [0u8; 8];
-            read_tunnel_exact_blocking(stream, &mut tail)?;
-            crate::log::diag_log!(
-                "[libreatrust][tcp] ignoring tunnel control status={:02x} tail={:02x?}",
-                status,
-                tail
-            );
-            Ok(Some(TcpFrameRead::Control))
-        }
-        _ => {
-            // The aTrust data stream may contain undocumented two-byte
-            // extension/control headers. Match the upstream behavior by
-            // consuming them and continuing to drain already-buffered frames.
-            crate::log::diag_log!(
-                "[libreatrust][tcp] ignoring tunnel extension header {:02x} {:02x}",
-                header[0],
-                header[1]
-            );
-            Ok(Some(TcpFrameRead::Control))
-        }
-    }
+    Ok(None)
 }
 
 fn read_tunnel_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<bool> {
@@ -1267,11 +1364,6 @@ fn read_tunnel_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<bool>
         }
     }
     Ok(true)
-}
-
-fn read_tunnel_exact_blocking<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<()> {
-    reader.read_exact(buf)?;
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -1957,7 +2049,7 @@ fn authenticate_l3_stream(
         let data_len = vip_payload_length(vip_header[3]);
         if data_len > 0 {
             let mut vip_data = vec![0u8; data_len];
-            read_tunnel_exact_blocking(&mut *stream, &mut vip_data)?;
+            stream.read_exact(&mut vip_data)?;
             if let Some(ips) = parse_virtual_ip_bytes(&vip_data) {
                 crate::log::diag_log!(
                     "[libreatrust][l3] tunnel auth vip={}",
@@ -2900,7 +2992,7 @@ impl fmt::Display for PacketMeta {
 mod tests {
     use super::{
         AtrClient, DataMode, L3_HEARTBEAT_REPLY_CMD, L3_LIVENESS_TIMEOUT, L3Liveness,
-        L3RemoteCommand, TcpFrameRead, TcpTunnel, TcpTunnelCommand, cached_default_interface_index,
+        L3RemoteCommand, TcpTunnel, TcpTunnelCommand, cached_default_interface_index,
         compute_default_interface_index, configure_connected_tcp, decode_l3_data_payload,
         drain_l3_remote_commands, read_tcp_frame, refresh_default_interface_index,
         store_default_interface_index, tls_server_name_for, wait_for_tcp_connect_status,
@@ -2912,7 +3004,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{self, Cursor, Read, Write};
     use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, mpsc};
 
     struct TestIo {
@@ -3059,20 +3150,138 @@ mod tests {
         assert_eq!(output.len(), data.len() + 8);
     }
 
-    #[test]
-    fn returns_cached_tcp_data_without_waiting_for_another_frame() {
-        let (incoming_tx, incoming_rx) = flume::bounded(4);
-        incoming_tx.send(Ok(vec![1, 2, 3, 4, 5])).unwrap();
+    fn sample_tunnel(
+        incoming_rx: flume::Receiver<super::AtrResult<Vec<u8>>>,
+        charge: usize,
+    ) -> (TcpTunnel, flume::Receiver<TcpTunnelCommand>) {
         let (write_tx, write_rx) = flume::bounded(super::IO_BATCH);
         let tunnel = TcpTunnel {
-            queued: Arc::new(super::AtomicUsize::new(1024)),
+            queued: Arc::new(super::AtomicUsize::new(charge)),
             incoming_rx,
             write_tx,
             resume: Arc::default(),
             read_buf: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            closed: super::CancellationToken::new(),
             done: flume::bounded(1).1,
         };
+        (tunnel, write_rx)
+    }
+
+    #[tokio::test]
+    async fn async_reader_coalesces_ready_frames_and_releases_each_charge_once() {
+        use super::{MIN_CHARGE, Ordering, TCP_WINDOW};
+        use tokio::io::AsyncReadExt;
+        let (tx, rx) = flume::bounded(4);
+        let (tunnel, commands) = sample_tunnel(rx, TCP_WINDOW);
+        let (mut reader, super::TcpSender(handle)) = tunnel.into_split();
+        let mut buf = [0; 4];
+        assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+        tokio::select! {
+            biased;
+            _ = reader.read(&mut buf) => panic!("no packet yet"),
+            _ = std::future::ready(()) => {}
+        }
+        tx.try_send(Ok(vec![1, 2])).unwrap();
+        tx.try_send(Ok(vec![3, 4, 5])).unwrap();
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(buf, [1, 2, 3, 4]);
+        tokio::time::timeout(super::Duration::from_secs(1), handle.resume.notified())
+            .await
+            .unwrap();
+        // The peer has not sent another packet or EOF.
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 1);
+        assert_eq!(buf[0], 5);
+        assert_eq!(
+            handle.queued.load(Ordering::Acquire),
+            TCP_WINDOW - 2 * MIN_CHARGE
+        );
+        tx.try_send(Err(super::TcpFailure::Closed.into())).unwrap();
+        drop(tx);
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        drop(reader);
+        assert!(handle.closed.is_cancelled());
+        assert!(handle.send_chunk(vec![1]).await.is_err());
+        assert!(commands.is_empty());
+        drop(handle);
+        assert!(commands.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_can_cancel_upload_with_an_unacknowledged_write() {
+        let (_tx, rx) = flume::bounded(1);
+        let (tunnel, commands) = sample_tunnel(rx, 0);
+        let stop = tunnel.closed.clone();
+        let (reader, sender) = tunnel.into_split();
+        let upload = tokio::spawn(async move { sender.send_chunk(vec![7; 2048]).await });
+        let TcpTunnelCommand(bytes, ack) = commands.recv_async().await.unwrap();
+        assert_eq!(bytes.len(), 2048);
+        drop(reader);
+        assert!(stop.is_cancelled());
+        assert!(commands.is_empty());
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+        assert!(ack.is_disconnected());
+        assert!(commands.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn revocation_bypasses_a_full_write_queue_but_upload_fin_allows_downloads() {
+        use tokio::io::AsyncReadExt;
+        let (tx, rx) = flume::bounded(1);
+        let (tunnel, commands) = sample_tunnel(rx, super::MIN_CHARGE);
+        let stop = tunnel.closed.clone();
+        let (mut reader, sender) = tunnel.into_split();
+        let (ack, _reply) = flume::bounded(1);
+        for _ in 0..super::IO_BATCH {
+            sender
+                .0
+                .write_tx
+                .try_send(TcpTunnelCommand(vec![1], ack.clone()))
+                .unwrap();
+        }
+        drop(sender);
+        assert!(!stop.is_cancelled());
+        tx.try_send(Ok(vec![42])).unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), 42);
+        drop(reader);
+        assert!(commands.is_full());
+        assert!(stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn async_reader_reports_malformed_frames_after_delivering_prior_bytes() {
+        use super::TcpFailure;
+        use tokio::io::AsyncReadExt;
+        for reason in [
+            Some(TcpFailure::InvalidResponse),
+            Some(TcpFailure::Closed),
+            None,
+        ] {
+            let (tx, rx) = flume::bounded(2);
+            tx.try_send(Ok(vec![42])).unwrap();
+            if let Some(reason) = reason {
+                tx.try_send(Err(reason.into())).unwrap();
+            }
+            drop(tx);
+            let (mut reader, _sender) = sample_tunnel(rx, super::MIN_CHARGE).0.into_split();
+            let mut data = vec![];
+            let result = reader.read_to_end(&mut data).await;
+            assert_eq!(data, [42]);
+            if reason == Some(TcpFailure::Closed) {
+                assert_eq!(result.unwrap(), 1);
+                assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+                assert!(reader.read(&mut [0]).await.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn returns_cached_tcp_data_without_waiting_for_another_frame() {
+        let (incoming_tx, incoming_rx) = flume::bounded(4);
+        incoming_tx.send(Ok(vec![1, 2, 3, 4, 5])).unwrap();
+        let (tunnel, write_rx) = sample_tunnel(incoming_rx, super::MIN_CHARGE);
 
         let mut first = [0u8; 3];
         assert_eq!(tunnel.read(&mut first).unwrap(), 3);
@@ -3083,7 +3292,7 @@ mod tests {
         assert_eq!(&second[..2], &[4, 5]);
 
         drop(tunnel);
-        assert!(matches!(write_rx.recv(), Ok(TcpTunnelCommand::Close)));
+        assert!(write_rx.recv().is_err());
     }
 
     #[test]
@@ -3175,27 +3384,22 @@ mod tests {
         let mut input = Cursor::new(vec![
             0x53, 0x00, 0x00, 0x02, b'O', b'K', 0x01, 0x00, 0x00, 0x03, 1, 2, 3,
         ]);
-        assert!(matches!(
-            read_tcp_frame(&mut input).unwrap(),
-            Some(TcpFrameRead::Control)
-        ));
-        match read_tcp_frame(&mut input).unwrap() {
-            Some(TcpFrameRead::Data(data)) => assert_eq!(data, [1, 2, 3]),
-            _ => panic!("expected data frame"),
-        }
+        let mut frames = super::Frames::new(super::Wire::Tcp, super::Duration::from_secs(1));
+        let mut next = || read_tcp_frame(frames.next(&mut input).unwrap().unwrap()).unwrap();
+        assert_eq!(next(), None);
+        assert_eq!(next(), Some(vec![1, 2, 3]));
+        assert!(read_tcp_frame(&[5, 0x81, 0x53, 0, 0, 2, b'N', b'O']).is_err());
+        assert!(read_tcp_frame(&[1, 1, 0x30, 0x30]).is_err());
+        assert!(read_tcp_frame(&[1, 0, 0, 2, 1]).is_err());
     }
 
     #[test]
     fn ignores_extension_header_and_continues_with_application_data() {
         let mut input = Cursor::new(vec![0xaa, 0xbb, 0x01, 0x00, 0x00, 0x03, 1, 2, 3]);
-        assert!(matches!(
-            read_tcp_frame(&mut input).unwrap(),
-            Some(TcpFrameRead::Control)
-        ));
-        match read_tcp_frame(&mut input).unwrap() {
-            Some(TcpFrameRead::Data(data)) => assert_eq!(data, [1, 2, 3]),
-            _ => panic!("expected application data after extension header"),
-        }
+        let mut frames = super::Frames::new(super::Wire::Tcp, super::Duration::from_secs(1));
+        let mut next = || read_tcp_frame(frames.next(&mut input).unwrap().unwrap()).unwrap();
+        assert_eq!(next(), None);
+        assert_eq!(next(), Some(vec![1, 2, 3]));
     }
 
     fn ipv4_packet() -> Vec<u8> {
@@ -3264,16 +3468,7 @@ mod tests {
             let data: Vec<u8> = frame.map(|n| (n % 251) as u8).collect();
             incoming_tx.send(Ok(data)).unwrap();
         }
-        let (write_tx, _write_rx) = flume::bounded(super::IO_BATCH);
-        let tunnel = TcpTunnel {
-            queued: Arc::new(super::AtomicUsize::new(2048)),
-            incoming_rx,
-            write_tx,
-            resume: Arc::default(),
-            read_buf: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
-            done: flume::bounded(1).1,
-        };
+        let (tunnel, _write_rx) = sample_tunnel(incoming_rx, 2 * super::MIN_CHARGE);
 
         let mut collected = Vec::new();
         let mut chunk = [0u8; 257];
@@ -3373,6 +3568,10 @@ mod tests {
             assert_eq!(&payload, b"world");
             tls.write_all(&[1, 42]).unwrap();
             send_window(&mut tls);
+            tls.read_exact(&mut frame).unwrap();
+            assert_eq!(frame, [1, 0, 0, 5]);
+            tls.read_exact(&mut payload).unwrap();
+            assert_eq!(&payload, b"again");
             let mut close = [0u8; 4];
             tls.read_exact(&mut close).unwrap();
             assert_eq!(&close, &[0x01, 0x01, 0x00, 0x00]);
@@ -3424,6 +3623,14 @@ mod tests {
             }
         };
         wait_full();
+        // A cancelled upload must neither reach the peer nor consume the
+        // waiter's next wake-up. Keep the receive side paused throughout.
+        let (ack, cancelled) = flume::bounded(1);
+        drop(cancelled);
+        tunnel
+            .write_tx
+            .send(TcpTunnelCommand(b"stale".to_vec(), ack))
+            .unwrap();
         assert_eq!(tunnel.write(b"world").unwrap(), 5);
         let mut chunk = [0u8; 8192];
         for i in 0..super::TCP_WINDOW / chunk.len() {
@@ -3433,6 +3640,7 @@ mod tests {
         assert_eq!(tunnel.read(&mut chunk).unwrap(), 1);
         assert_eq!(chunk[0], 42);
         wait_full();
+        assert_eq!(tunnel.write(b"again").unwrap(), 5);
         tunnel.close().unwrap();
         node.join().unwrap();
     }
@@ -3455,6 +3663,7 @@ fn partial_header_timeout_is_not_retried() {
         }
     }
     let mut m = Mock(0);
-    assert!(read_tcp_frame(&mut m).is_err());
+    let mut frames = Frames::new(Wire::Tcp, Duration::from_secs(1));
+    assert!(frames.next(&mut m).is_err());
     assert_eq!(m.0, 2);
 }

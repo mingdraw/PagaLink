@@ -63,82 +63,32 @@ impl Protocol {
     ];
 
     pub const fn plugin(self) -> PluginSpec {
-        match self {
-            Self::ATrust => PluginSpec {
-                id: "atrust",
-                ipc: IpcOffer::CURRENT,
-                capabilities: Capabilities {
-                    data_plane: DataPlane::ManagedTcp,
-                    probe: GatewayProbe::LoginMethods,
-                    resume: true,
-                    node_review: true,
-                    manual_ip: false,
-                    manual_domain: true,
-                },
-            },
-            Self::EasyConnect => PluginSpec {
-                id: "easyconnect",
-                ipc: IpcOffer::CURRENT,
-                capabilities: Capabilities {
-                    data_plane: DataPlane::Userspace,
-                    probe: GatewayProbe::PasswordSetup,
-                    resume: false,
-                    node_review: false,
-                    manual_ip: true,
-                    manual_domain: true,
-                },
-            },
-            Self::FortiClient | Self::AnyConnect => PluginSpec {
-                ipc: IpcOffer::CURRENT,
-                id: if matches!(self, Self::FortiClient) {
-                    "forticlient"
-                } else {
-                    "anyconnect"
-                },
-                capabilities: Capabilities {
-                    data_plane: DataPlane::Userspace,
-                    probe: GatewayProbe::Tls,
-                    resume: false,
-                    node_review: false,
-                    manual_ip: true,
-                    manual_domain: true,
-                },
-            },
-            Self::Tailscale => PluginSpec {
-                id: "tailscale",
-                ipc: IpcOffer::CURRENT,
-                capabilities: Capabilities {
-                    data_plane: DataPlane::Userspace,
-                    probe: GatewayProbe::Tls,
-                    resume: true,
-                    node_review: false,
-                    manual_ip: false,
-                    manual_domain: false,
-                },
-            },
-            Self::PagaGateway => PluginSpec {
-                id: "pagagateway",
-                ipc: IpcOffer::CURRENT,
-                capabilities: Capabilities {
-                    data_plane: DataPlane::ManagedTcp,
-                    probe: GatewayProbe::None,
-                    resume: false,
-                    node_review: false,
-                    manual_ip: true,
-                    manual_domain: true,
-                },
-            },
-            Self::DemoA | Self::DemoB => PluginSpec {
-                id: "demo",
-                ipc: IpcOffer::CURRENT,
-                capabilities: Capabilities {
-                    data_plane: DataPlane::Fixture,
-                    probe: GatewayProbe::None,
-                    resume: false,
-                    node_review: false,
-                    manual_ip: false,
-                    manual_domain: false,
-                },
+        use DataPlane::{Fixture, ManagedTcp, Userspace};
+        use GatewayProbe::{LoginMethods, PasswordSetup, Tls};
+        use Protocol::*;
+        let (id, data_plane, probe) = match self {
+            ATrust => ("atrust", ManagedTcp, LoginMethods),
+            EasyConnect => ("easyconnect", Userspace, PasswordSetup),
+            FortiClient => ("forticlient", Userspace, Tls),
+            AnyConnect => ("anyconnect", Userspace, Tls),
+            Tailscale => ("tailscale", Userspace, Tls),
+            PagaGateway => ("pagagateway", ManagedTcp, GatewayProbe::None),
+            DemoA | DemoB => ("demo", Fixture, GatewayProbe::None),
+        };
+        // Keep each capability opt-in, including when adding another protocol.
+        PluginSpec {
+            id,
+            ipc: IpcOffer::CURRENT,
+            capabilities: Capabilities {
+                data_plane,
+                probe,
+                resume: matches!(self, ATrust | Tailscale),
+                node_review: matches!(self, ATrust),
+                manual_ip: matches!(self, EasyConnect | FortiClient | AnyConnect | PagaGateway),
+                manual_domain: matches!(
+                    self,
+                    ATrust | EasyConnect | FortiClient | AnyConnect | PagaGateway
+                ),
             },
         }
     }

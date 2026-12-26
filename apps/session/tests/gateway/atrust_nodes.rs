@@ -149,9 +149,373 @@ fn target() -> Target {
     Target::new(BUSINESS, PORT).unwrap()
 }
 
+async fn local_tcp_pair() -> (TcpStream, TcpStream) {
+    let entry = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = TcpStream::connect(entry.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = entry.accept().await.unwrap();
+    app.set_nodelay(true).unwrap();
+    stream.set_nodelay(true).unwrap();
+    (app, stream)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "one aTrust process, multiple local TCP downloads, use --release"]
+async fn parallel_downloads_in_one_atrust_session() {
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(Duration::from_secs(30), async {
+        let gateway = Gateway::new().await;
+        let (engine, id) = start(&config(&gateway), &gateway, &gateway).await;
+        let pid = engine.status(id.profile).unwrap().pid.unwrap();
+        let mut sockets = Vec::new();
+        let mut forwarders = Vec::new();
+        for count in [1usize, 4, 8] {
+            // Retain the original streams as more downloads join the session.
+            while sockets.len() < count {
+                let (flow, peer) = tokio::join!(engine.open(Some(id.profile), target()), async {
+                    let (mut tls, _) = node_init(&gateway).await;
+                    authorize(&mut tls, 0).await;
+                    tls.get_ref().0.set_nodelay(true).unwrap();
+                    tls
+                });
+                let (app, stream) = local_tcp_pair().await;
+                forwarders.push(tokio::spawn(flow.unwrap().relay(stream)));
+                sockets.push((app, peer));
+            }
+            for width in [1400usize, 32769] {
+                let size = 64 * 1024 * 1024 / count + 1;
+                let barrier = Arc::new(tokio::sync::Barrier::new(count));
+                let mut jobs = Vec::new();
+                for (index, (mut app, mut node)) in sockets.drain(..).enumerate() {
+                    let ready = barrier.clone();
+                    jobs.push(tokio::spawn(async move {
+                        let marker = (width ^ count ^ index) as u8;
+                        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8 ^ marker).collect();
+                        let mut got = vec![0; size];
+                        ready.wait().await;
+                        let start = std::time::Instant::now();
+                        let (_, read) = tokio::join!(
+                            send_frames(&mut node, &data, width),
+                            app.read_exact(&mut got)
+                        );
+                        let end = std::time::Instant::now();
+                        assert_eq!(read.unwrap(), size);
+                        assert!(data == got);
+                        ((app, node), start, end)
+                    }));
+                }
+                let mut spans = Vec::new();
+                for job in jobs {
+                    let (pair, start, end) = job.await.unwrap();
+                    sockets.push(pair);
+                    spans.push((start, end));
+                }
+                let start = spans.iter().map(|p| p.0).min().unwrap();
+                let end = spans.iter().map(|p| p.1).max().unwrap();
+                let rate = (size * count) as f64 / 1048576. / (end - start).as_secs_f64();
+                println!("aTrust {count} flows {width} bytes MiB/s={rate:.2}");
+                let live = engine.status(id.profile).unwrap();
+                assert_eq!(
+                    (live.id, live.pid, live.phase),
+                    (id, Some(pid), Phase::Ready)
+                );
+            }
+        }
+        engine.shutdown().await;
+        for task in forwarders {
+            let _ = task.await.unwrap();
+        }
+    })
+    .await
+    .expect("parallel aTrust downloads stalled");
+}
+
+#[cfg(all(feature = "pagagateway", feature = "demo"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atrust_download_and_relay_backpressure_are_independent() {
+    run_mixed(false).await;
+}
+
+#[cfg(all(feature = "pagagateway", feature = "demo"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "concurrent downloads through core, session IPC and local TCP, use --release"]
+async fn simultaneous_atrust_and_relay_downloads_over_tcp() {
+    run_mixed(true).await;
+}
+
+#[cfg(all(feature = "pagagateway", feature = "demo"))]
+async fn run_mixed(measure: bool) {
+    async fn accept_relay(peer: &Gateway) -> TlsStream<TcpStream> {
+        let (socket, _) = peer.socket.accept().await.unwrap();
+        let mut tls = peer.tls.accept(socket).await.unwrap();
+        let len = tls.read_u32().await.unwrap() as usize;
+        assert!((1..=8192).contains(&len));
+        let mut body = vec![0; len];
+        tls.read_exact(&mut body).await.unwrap();
+        let open: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(open["kind"], "open");
+        assert_eq!(open["token"], "local-relay");
+        assert_eq!(open["host"], BUSINESS);
+        assert_eq!(open["port"], PORT);
+        let reply = br#"{"version":1,"kind":"ready"}"#;
+        tls.write_u32(reply.len() as u32).await.unwrap();
+        tls.write_all(reply).await.unwrap();
+        tls.flush().await.unwrap();
+        tls
+    }
+
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(WAIT, async {
+        let (gateway, relay) = tokio::join!(Gateway::new(), Gateway::new());
+        let mut cfg = config(&gateway);
+        let p = Profile {
+            alias: "relay".into(),
+            username: "fixture".into(),
+            protocol: Protocol::PagaGateway,
+            gateway: format!("https://{}", relay.socket.local_addr().unwrap()),
+            options: ConnectionOptions::Relay {
+                fingerprint: relay.fingerprint,
+                check: target(),
+            },
+            ..Profile::demo(false)
+        };
+        let key = p.id;
+        let demo = Profile {
+            demo_mfa: false,
+            ..Profile::demo(true)
+        };
+        let other = demo.id;
+        cfg.profiles.extend([p, demo]);
+        let (engine, a) = start(&cfg, &gateway, &gateway).await;
+        let b = engine.connect(key, Secret::new("local-relay")).unwrap();
+        let c = engine.connect(other, Secret::new("")).unwrap();
+        assert_eq!(accept_relay(&relay).await.read(&mut [0]).await.unwrap(), 0);
+        let mut updates = engine.subscribe();
+        while [key, other]
+            .iter()
+            .any(|&profile| engine.status(profile).unwrap().phase != Phase::Ready)
+        {
+            updates.changed().await.unwrap();
+        }
+        let pid = engine.status(key).unwrap().pid.unwrap();
+        let control_pid = engine.status(other).unwrap().pid.unwrap();
+        assert_ne!(pid, control_pid);
+        assert_ne!(engine.status(a.profile).unwrap().pid, Some(pid));
+        assert_eq!(
+            engine.diagnose(None, &target()).decision.owner(),
+            Err(Fault::RouteAmbiguous)
+        );
+        let open_bound = async |id, service| {
+            let flow = engine.open(Some(id), service).await.unwrap();
+            let pair: (Box<dyn pagalink_transport::Stream>, _) = if measure && id != other {
+                let (app, stream) = local_tcp_pair().await;
+                (Box::new(app), tokio::spawn(flow.relay(stream)))
+            } else {
+                let (app, stream) = tokio::io::duplex(4096);
+                (Box::new(app), tokio::spawn(flow.relay(stream)))
+            };
+            pair
+        };
+        let (mut control, task_c) =
+            open_bound(other, Target::new("db.corp.test", 5432).unwrap()).await;
+        const GREETING: &[u8] = b"B 10.0.0.8:5432\n";
+        let mut hello = [0; GREETING.len()];
+        control.read_exact(&mut hello).await.unwrap();
+        assert_eq!(hello, GREETING);
+        let ((mut app_a, task_a), mut node, (mut app_b, task_b), mut page) = tokio::join!(
+            open_bound(a.profile, target()),
+            async {
+                let (mut tls, _) = node_init(&gateway).await;
+                authorize(&mut tls, 0).await;
+                tls
+            },
+            open_bound(key, target()),
+            accept_relay(&relay)
+        );
+        if measure {
+            // The two streams have the same target, different payloads and
+            // separate processes. Include the last byte without any FIN.
+            node.get_ref().0.set_nodelay(true).unwrap();
+            page.get_ref().0.set_nodelay(true).unwrap();
+            let a_data: Vec<u8> = (0..16 * 1024 * 1024 + 1).map(|i| (i % 251) as u8).collect();
+            let b_data: Vec<u8> = a_data.iter().map(|n| !n).collect();
+            let mut a_got = vec![0; a_data.len()];
+            let mut b_got = vec![0; b_data.len()];
+            for width in [1400, 32769] {
+                let start = std::time::Instant::now();
+                let (_, _, a_time, b_time) = tokio::join!(
+                    send_frames(&mut node, &a_data, width),
+                    async {
+                        page.write_all(&b_data).await.unwrap();
+                        page.flush().await.unwrap();
+                    },
+                    async {
+                        app_a.read_exact(&mut a_got).await.unwrap();
+                        start.elapsed()
+                    },
+                    async {
+                        app_b.read_exact(&mut b_got).await.unwrap();
+                        start.elapsed()
+                    }
+                );
+                assert!(a_got == a_data && b_got == b_data);
+                let mib = a_data.len() as f64 / 1048576.;
+                println!(
+                    "TCP {width} bytes MiB/s aTrust={:.3} PagaGateway={:.3}",
+                    mib / a_time.as_secs_f64(),
+                    mib / b_time.as_secs_f64()
+                );
+            }
+        }
+        // Fill the relay's receive window and leave its reader paused while
+        // aTrust crosses multiple windows with fragmented frames and a tail.
+        const BLOCK: usize = (WINDOW + 4) * CHUNK + 1;
+        let writer = tokio::spawn(async move {
+            page.write_all(&vec![0xBA; BLOCK]).await.unwrap();
+            page.flush().await.unwrap();
+            page
+        });
+        assert_eq!(app_b.read_u8().await.unwrap(), 0xBA);
+        let data: Vec<_> = (0..CHUNK * 64 + 1).map(|n| (n % 251) as u8).collect();
+        let mut got = vec![0; data.len()];
+        tokio::join!(
+            async {
+                for bytes in data.chunks(1400) {
+                    node.write_u16(0x0100).await.unwrap();
+                    node.write_u16(bytes.len() as u16).await.unwrap();
+                    node.write_all(bytes).await.unwrap();
+                }
+                node.flush().await.unwrap();
+            },
+            async {
+                app_a.read_exact(&mut got).await.unwrap();
+            },
+            async {
+                for n in 0..32 {
+                    control.write_u8(n).await.unwrap();
+                    assert_eq!(control.read_u8().await.unwrap(), n);
+                }
+            }
+        );
+        assert!(got == data);
+        engine.disconnect(a.profile).await;
+        let _ = task_a.await;
+        let live = engine.status(key).unwrap();
+        assert_eq!(
+            (live.id, live.pid, live.phase),
+            (b, Some(pid), Phase::Ready)
+        );
+        assert_eq!(engine.diagnose(None, &target()).decision.owner(), Ok(key));
+        let mut pending = vec![0; BLOCK - 1];
+        app_b.read_exact(&mut pending).await.unwrap();
+        assert!(pending.iter().all(|&byte| byte == 0xBA));
+        let mut page = writer.await.unwrap();
+        app_b.write_all(b"B").await.unwrap();
+        assert_eq!(page.read_u8().await.unwrap(), b'B');
+        app_b.shutdown().await.unwrap();
+        assert_eq!(page.read(&mut [0]).await.unwrap(), 0);
+        page.write_all(b"!").await.unwrap();
+        page.shutdown().await.unwrap();
+        assert_eq!(app_b.read_u8().await.unwrap(), b'!');
+        assert_eq!(app_b.read(&mut [0]).await.unwrap(), 0);
+        task_b.await.unwrap().unwrap();
+        engine.disconnect(key).await;
+        control.write_all(b"C").await.unwrap();
+        assert_eq!(control.read_u8().await.unwrap(), b'C');
+        let live = engine.status(other).unwrap();
+        assert_eq!(
+            (live.id, live.pid, live.phase),
+            (c, Some(control_pid), Phase::Ready)
+        );
+        control.shutdown().await.unwrap();
+        assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
+        task_c.await.unwrap().unwrap();
+        engine.shutdown().await;
+    })
+    .await
+    .expect("mixed VPN transfer stalled");
+}
+
 fn open(engine: &Engine) -> tokio::task::JoinHandle<Result<Flow>> {
     let e = engine.clone();
     tokio::spawn(async move { e.transparent(target()).await?.ok_or(Fault::NoRoute) })
+}
+
+#[tokio::test]
+async fn atrust_stalled_upload_keeps_downloading_and_can_be_cancelled() {
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(WAIT, async {
+        let gateway = Gateway::new().await;
+        let (engine, id) = start(&config(&gateway), &gateway, &gateway).await;
+        let request = open(&engine);
+        let (mut tls, _) = node_init(&gateway).await;
+        authorize(&mut tls, 0).await;
+        let stream = request.await.unwrap().unwrap();
+        let (mut app, peer) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(stream.relay(peer));
+        // Stop consuming uploads at the node. Fill all bounded windows,
+        // including the OS send buffer, before writing a response.
+        let block = vec![7; 64 * 1024];
+        let mut full = false;
+        for _ in 0..512 {
+            match timeout(Duration::from_millis(150), app.write_all(&block)).await {
+                Ok(result) => result.unwrap(),
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full, "upload never encountered backpressure");
+        tls.write_all(b"\x01\x00\x00\x04pong").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut reply = [0; 4];
+        timeout(Duration::from_secs(2), app.read_exact(&mut reply))
+            .await
+            .expect("a stalled upload blocked the download")
+            .unwrap();
+        assert_eq!(&reply, b"pong");
+        // Cross the receive window several times without ever reading the
+        // upload. Check both frame order and the remainder of every frame.
+        tokio::join!(
+            async {
+                let mut frame = vec![0; 16_385];
+                frame[..4].copy_from_slice(&[1, 0, 0x3f, 0xfd]);
+                for n in 0..128 {
+                    frame[4..].fill(n);
+                    tls.write_all(&frame).await.unwrap();
+                }
+                tls.flush().await.unwrap();
+            },
+            async {
+                let mut buf = vec![0; 16_381];
+                for n in 0..128 {
+                    app.read_exact(&mut buf).await.unwrap();
+                    assert!(buf.iter().all(|&b| b == n));
+                }
+            },
+        );
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        // Cancellation is local to this stream. The session can still dial.
+        assert_eq!(engine.status(id.profile).unwrap().phase, Phase::Ready);
+        finish(&gateway, open(&engine)).await;
+        // Drain the bytes already buffered by the OS. Even a partial TLS
+        // write must release the socket before session shutdown.
+        let mut scratch = [0; 8192];
+        loop {
+            match tls.get_mut().0.read(&mut scratch).await {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("unexpected socket error {e}"),
+            }
+        }
+        engine.shutdown().await;
+    })
+    .await
+    .expect("stalled upload did not stop");
 }
 
 async fn rejected_tls(node: &Gateway) {

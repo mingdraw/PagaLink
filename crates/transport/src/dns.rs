@@ -28,18 +28,12 @@ impl Resolved {
         }
     }
 }
-#[derive(Hash, Eq, PartialEq, Clone)]
-struct Key {
-    session: SessionId,
-    revision: u64,
-    name: String,
-    rr_type: u16,
-}
-
+/// Each table belongs to one session, one revision and A records only.
+/// Replace both tables together on refresh. Hits can borrow the hostname.
 pub struct Cache {
     session: SessionId,
     revision: u64,
-    records: HashMap<Key, (Instant, Answer)>,
+    records: HashMap<String, (Instant, Answer)>,
     pending: HashMap<String, Weak<OnceCell<Result<Answer>>>>,
 }
 impl Cache {
@@ -55,6 +49,13 @@ impl Cache {
         self.records.clear();
         self.pending.clear();
         self.revision = revision;
+    }
+    /// A different certificate approval set must not reuse records or waiters.
+    pub fn empty_at(&self, revision: u64) -> Self {
+        Self {
+            revision,
+            ..Self::new(self.session)
+        }
     }
     /// Share a tunneled A query across simultaneous dials to the same name.
     /// A cancelled leader releases the OnceCell for another waiter. No cache
@@ -119,20 +120,12 @@ impl Cache {
         }
         verify(target, result.as_ref().map_err(|e| *e)?, allowed)
     }
-    fn key(&self, name: &str) -> Key {
-        Key {
-            session: self.session,
-            revision: self.revision,
-            name: name.to_string(),
-            rr_type: 1,
-        }
-    }
     pub fn lookup(
         &self,
         target: &Target,
         allowed: impl Fn(&Target) -> bool,
     ) -> Result<Option<Resolved>> {
-        let Some((end, answer)) = self.records.get(&self.key(&target.host)) else {
+        let Some((end, answer)) = self.records.get(&target.host) else {
             return Ok(None);
         };
         if *end <= Instant::now() {
@@ -156,8 +149,7 @@ impl Cache {
                 self.records.clear();
             }
             let deadline = Instant::now() + answer.ttl.min(Duration::from_secs(3600));
-            self.records
-                .insert(self.key(&target.host), (deadline, answer));
+            self.records.insert(target.host.clone(), (deadline, answer));
         }
         Ok(ip)
     }

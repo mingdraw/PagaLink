@@ -360,13 +360,7 @@ impl Adapter for EasyConnect {
 #[async_trait]
 impl Tunnel for Session {
     fn permits_resolved_ip(&self, target: &Target) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .policy
-            .dns_bounds
-            .iter()
-            .any(|r| r.allows(target))
+        self.state.lock().unwrap().policy.dns_bounds.allows(target)
     }
     fn set_manual_routes(&self, routes: Vec<Resource>) -> Result<()> {
         if routes.len() > MAX_RESOURCES || !routes.iter().all(Resource::manual) {
@@ -375,7 +369,7 @@ impl Tunnel for Session {
         self.state.lock().unwrap().manual = routes;
         Ok(())
     }
-    async fn resources(&self) -> Result<Vec<Resource>> {
+    async fn resources(&self) -> Result<Grants> {
         let initial = self.state.lock().unwrap().revision == 0;
         let updated = if initial {
             None
@@ -384,9 +378,13 @@ impl Tunnel for Session {
             Some(blocking(move || refresh_policy(&mut portal.lock().unwrap())).await?)
         };
         let mut state = self.state.lock().unwrap();
-        let mut policy = updated.unwrap_or_else(|| state.policy.as_ref().clone());
-        policy.with_manual(&state.manual)?;
-        state.policy = Arc::new(policy);
+        let State { policy, manual, .. } = &mut *state;
+        if let Some(mut next) = updated {
+            next.with_manual(manual)?;
+            *policy = Arc::new(next);
+        } else {
+            Arc::make_mut(policy).with_manual(manual)?;
+        }
         state.revision += 1;
         let rev = state.revision;
         state.cache.lock().unwrap().replace(rev);
@@ -397,7 +395,7 @@ impl Tunnel for Session {
         let (policy, rev, cache) = {
             let state = self.state.lock().unwrap();
             let policy = &state.policy;
-            if !target.valid() || !policy.allows(&target) {
+            if !policy.allows(&target) {
                 return Err(Fault::AccessDenied);
             }
             (policy.clone(), state.revision, state.cache.clone())

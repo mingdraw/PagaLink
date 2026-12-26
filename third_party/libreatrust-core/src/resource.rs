@@ -3,7 +3,7 @@ use crate::types::{ProtocolKind, RouteDecision, RouteHit};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +204,14 @@ pub fn parse_resource_bytes(resource: &[u8], service_host: &str) -> AtrResult<Re
         for app_item in app.apps {
             for addr in app_item.address_list {
                 let (port_min, port_max) = parse_port_range(&addr.port)?;
+                // Keep the DNS key verbatim before reusing the owned host
+                // string for the wildcard-stripped application selector.
+                if !addr.ip.is_empty()
+                    && is_domain_like(&addr.host)
+                    && let Some(ip) = addr.ip.iter().find_map(|s| s.parse::<Ipv4Addr>().ok())
+                {
+                    snapshot.dns_resource.insert(addr.host.clone(), ip);
+                }
                 if let Some(entry) = parse_host_entry(
                     &addr.host,
                     &addr.protocol,
@@ -214,21 +222,21 @@ pub fn parse_resource_bytes(resource: &[u8], service_host: &str) -> AtrResult<Re
                 )? {
                     match entry {
                         HostEntry::Ip(resource) => snapshot.ip_resources.push(resource),
-                        HostEntry::Domain(domain, resource) => {
-                            if snapshot.domain_resources.contains_key(&domain) {
-                                snapshot.additional_domains.push((domain, resource));
-                            } else {
-                                snapshot.domain_resources.insert(domain, resource);
+                        HostEntry::Domain(resource) => {
+                            let mut domain = addr.host;
+                            if domain.contains('*') {
+                                domain.retain(|c| c != '*');
                             }
-                        }
-                    }
-                }
-
-                if !addr.ip.is_empty() && is_domain_like(&addr.host) {
-                    for ip_str in addr.ip {
-                        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                            snapshot.dns_resource.insert(addr.host.clone(), ip);
-                            break;
+                            match snapshot.domain_resources.entry(domain) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(resource);
+                                }
+                                Entry::Occupied(slot) => {
+                                    snapshot
+                                        .additional_domains
+                                        .push((slot.key().clone(), resource));
+                                }
+                            }
                         }
                     }
                 }
@@ -574,7 +582,7 @@ fn parse_port_range(port: &str) -> AtrResult<(u16, u16)> {
 
 enum HostEntry {
     Ip(IpResource),
-    Domain(String, DomainResource),
+    Domain(DomainResource),
 }
 
 fn parse_host_entry(
@@ -630,17 +638,13 @@ fn parse_host_entry(
     }
 
     if is_domain_like(host) {
-        let domain = host.replace('*', "");
-        return Ok(Some(HostEntry::Domain(
-            domain,
-            DomainResource {
-                port_min,
-                port_max,
-                protocol: protocol.to_string(),
-                app_id: app_id.to_string(),
-                node_group_id: node_group_id.to_string(),
-            },
-        )));
+        return Ok(Some(HostEntry::Domain(DomainResource {
+            port_min,
+            port_max,
+            protocol: protocol.to_string(),
+            app_id: app_id.to_string(),
+            node_group_id: node_group_id.to_string(),
+        })));
     }
 
     Ok(None)
@@ -701,6 +705,36 @@ fn ip_order(ip: Ipv4Addr) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsing_keeps_duplicate_domain_ports_groups_and_the_original_dns_key() {
+        let app = |id: &str, port: &str, ip: &[&str]| {
+            serde_json::json!({
+                "id":id, "nodeGroupId":id,
+                "addressList":[{"host":"*.lab.test","protocol":"tcp","port":port,"ip":ip}]
+            })
+        };
+        let policy = serde_json::json!({"data":{"appList":{"data":{
+            "appInfo":[{"apps":[
+                app("web","443",&["invalid","192.0.2.1","192.0.2.2"]),
+                app("ssh","22",&[]),
+                app("db","5432",&[])
+            ]}],
+            "config":{"nodeGroupConf":{"majorNodeGroup":{"id":"web"},"nodeGroupList":[]}}
+        }}}});
+        let snap =
+            parse_resource_bytes(&serde_json::to_vec(&policy).unwrap(), "gateway.test").unwrap();
+        assert_eq!(snap.dns_resource["*.lab.test"], Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(snap.domain_resources[".lab.test"].app_id, "web");
+        assert_eq!(snap.additional_domains.len(), 2);
+        assert_eq!(snap.additional_domains[0].1.app_id, "ssh");
+        assert_eq!(snap.additional_domains[1].1.app_id, "db");
+        let lookup = |port| match_domain(&snap, "host.lab.test", port, ProtocolKind::Tcp);
+        for (port, group) in [(443, "web"), (22, "ssh"), (5432, "db")] {
+            assert_eq!(lookup(port).unwrap().node_group_id, group);
+        }
+        assert!(lookup(80).is_none());
+    }
 
     #[test]
     fn many_domain_routes_preserve_boundaries_and_narrow_ports() {

@@ -1,5 +1,8 @@
 //! Translate only resource shapes with known TCP semantics. DNS records never grant a port.
-use ec_compat::{config::parse_port_policy, xml::parse_xml};
+use ec_compat::{
+    config::{PortPolicy, parse_port_policy},
+    xml::parse_xml,
+};
 use pagalink_contracts::{wire::MAX_RESOURCES, *};
 use std::{
     collections::{HashMap, HashSet},
@@ -8,7 +11,7 @@ use std::{
 
 #[derive(Clone, Default)]
 pub struct Policy {
-    pub grants: Vec<Resource>,
+    pub grants: Grants,
     pub restricted: bool,
     pub servers: Vec<Ipv4Addr>,
     pub hosts: HashMap<String, Ipv4Addr>,
@@ -16,7 +19,7 @@ pub struct Policy {
     pub(super) scoped_servers: HashMap<Pattern, Vec<Ipv4Addr>>,
     // When a gateway publishes only named TCP services, its L3 ranges
     // constrain DNS answers without making those addresses directly routable.
-    pub(super) dns_bounds: Vec<Resource>,
+    pub(super) dns_bounds: Grants,
 }
 pub use pagalink_transport::dns::packet::usable;
 
@@ -37,6 +40,30 @@ fn pattern(text: &str) -> Option<Pattern> {
         return Pattern::parse(&format!("{a}/{prefix}")).ok();
     }
     Pattern::parse(text).ok()
+}
+fn add_ports(
+    rules: &mut Grants,
+    pattern: Pattern,
+    ports: &PortPolicy,
+    channel: Channel,
+) -> Result<()> {
+    let rules = rules.edit();
+    let mut push = |first, last| {
+        if rules.len() >= MAX_RESOURCES {
+            return Err(Fault::Protocol);
+        }
+        rules.push(Resource {
+            pattern: pattern.clone(),
+            first,
+            last,
+            channel,
+        });
+        Ok(())
+    };
+    if ports.unrestricted {
+        return push(1, u16::MAX);
+    }
+    ports.ranges.iter().try_for_each(|p| push(p.start, p.end))
 }
 impl Policy {
     pub fn servers_for(&self, host: &str) -> &[Ipv4Addr] {
@@ -75,32 +102,15 @@ impl Policy {
                 }) {
                     continue;
                 }
-                let mut push = |first, last| {
-                    if destination.len() >= MAX_RESOURCES {
-                        return Err(Fault::Protocol);
-                    }
-                    destination.push(Resource {
-                        pattern: pattern.clone(),
-                        first,
-                        last,
-                        channel: Channel::GatewayRoute,
-                    });
-                    Ok(())
-                };
-                if ports.unrestricted {
-                    push(1, 65535)?;
-                } else {
-                    for port in &ports.ranges {
-                        push(port.start, port.end)?;
-                    }
-                }
+                add_ports(destination, pattern, &ports, Channel::GatewayRoute)?;
             }
         }
         Ok(())
     }
     pub fn with_manual(&mut self, routes: &[Resource]) -> Result<()> {
-        if self.grants.is_empty() && !self.restricted {
-            self.grants.extend(
+        let grants = self.grants.edit();
+        if grants.is_empty() && !self.restricted {
+            grants.extend(
                 routes
                     .iter()
                     .filter(|r| r.channel == Channel::Manual && r.manual())
@@ -109,7 +119,7 @@ impl Policy {
         }
         // A DNS selector permits only the name lookup. Cache::insert and
         // revalidation still require a separate grant for the resulting IP.
-        self.grants.extend(
+        grants.extend(
             routes
                 .iter()
                 .filter(|r| {
@@ -119,25 +129,23 @@ impl Policy {
                 })
                 .cloned(),
         );
-        self.grants
-            .extend(self.dns_names.iter().cloned().map(|pattern| Resource {
-                pattern,
-                first: 1,
-                last: u16::MAX,
-                channel: Channel::GatewayDns,
-            }));
-        if self.grants.len() > MAX_RESOURCES {
+        grants.extend(self.dns_names.iter().cloned().map(|pattern| Resource {
+            pattern,
+            first: 1,
+            last: u16::MAX,
+            channel: Channel::GatewayDns,
+        }));
+        if grants.len() > MAX_RESOURCES {
             return Err(Fault::Protocol);
         }
-        self.grants
-            .sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
+        grants.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
         Ok(())
     }
     pub fn allows(&self, t: &Target) -> bool {
-        self.grants.iter().any(|g| g.allows(t))
+        self.grants.allows(t)
     }
     pub fn allows_resolution(&self, t: &Target) -> bool {
-        self.allows(t) || self.dns_bounds.iter().any(|g| g.allows(t))
+        self.allows(t) || self.dns_bounds.allows(t)
     }
     pub fn from_gateway(
         xml: &[u8],
@@ -154,8 +162,11 @@ impl Policy {
         }
         if config.l3_restricted {
             policy.restricted = true;
-            policy.grants.retain(|r| r.channel != Channel::GatewayRoute);
-            policy.dns_bounds.clear();
+            policy
+                .grants
+                .edit()
+                .retain(|r| r.channel != Channel::GatewayRoute);
+            policy.dns_bounds.edit().clear();
         } else if !policy.grants.iter().any(|r| r.pattern.interval().is_some())
             && policy.dns_bounds.is_empty()
         {
@@ -297,25 +308,7 @@ impl Policy {
                         let Some(pattern) = pattern(host) else {
                             continue;
                         };
-                        let mut grant = |first, last| -> Result<()> {
-                            if policy.grants.len() >= MAX_RESOURCES {
-                                return Err(Fault::Protocol);
-                            }
-                            policy.grants.push(Resource {
-                                pattern: pattern.clone(),
-                                first,
-                                last,
-                                channel: Channel::Userspace,
-                            });
-                            Ok(())
-                        };
-                        if ports.unrestricted {
-                            grant(1, 65535)?;
-                        } else {
-                            for range in &ports.ranges {
-                                grant(range.start, range.end)?;
-                            }
-                        }
+                        add_ports(&mut policy.grants, pattern, &ports, Channel::Userspace)?;
                     }
                 }
                 "Dns" => policy.add_dns(attr("filter"), attr("dnsserver"), attr("data"))?,

@@ -2,7 +2,7 @@ use crate::route::{Decision, LocalNetworks, Router, Source};
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::mux::{self, Flow, Mux, Outbox};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, RandomState},
     path::PathBuf,
     sync::{
@@ -250,6 +250,9 @@ impl Slot {
         let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
         self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
         let mut flow = mux.register(self.next_flow, target.clone())?;
+        if profile.protocol == Protocol::PagaGateway && purpose == TcpPurpose::Relay {
+            flow.acknowledge_each_block();
+        }
         let nodes = (prompts && profile.protocol.plugin().capabilities.node_review)
             .then(|| self.nodes.trust(profile));
         flow.request(revision, target.clone(), nodes, purpose)?;
@@ -275,11 +278,9 @@ impl State {
             .is_some_and(|p| p.protocol == Protocol::Tailscale)
             && target.host.parse().is_ok_and(|ip| self.local.contains(ip))
             && !self.router.claims(id, target)
-            && !snap.resources.iter().any(|r| {
-                !matches!(r.pattern, Pattern::Network(_))
-                    && (r.first..=r.last).contains(&target.port)
-                    && r.pattern.matches(&target.host)
-            })
+            && !snap
+                .resources
+                .allows_if(target, |r| !matches!(r.pattern, Pattern::Network(_)))
     }
     fn selection(&self, bound: Option<Uuid>, target: &Target) -> (Decision, Vec<Uuid>) {
         let mut owners = vec![];
@@ -467,10 +468,11 @@ impl Engine {
                     slot.routes_dirty = true;
                     if let Some(snapshot) = &slot.status.snapshot {
                         if let Some(m) = &slot.mux {
+                            let manual: HashSet<_> = slot.manual_routes.iter().collect();
                             m.retain(|t| {
-                                snapshot.resources.iter().any(|r| {
-                                    r.allows(t) && (!r.manual() || slot.manual_routes.contains(r))
-                                })
+                                snapshot
+                                    .resources
+                                    .allows_if(t, |r| !r.manual() || manual.contains(r))
                             });
                         }
                         if slot.request_refresh().is_err() {
@@ -1178,9 +1180,12 @@ impl Engine {
                     };
                 }
             }
+            // Publish completion under the same lock as the terminal phase.
+            // Otherwise a concurrent disconnect can put an exited session
+            // back into Stopping, leaving its next connect permanently busy.
+            let _ = tx.send(true);
             drop(st);
             engine.notify_change();
-            let _ = tx.send(true);
         });
         Ok(id)
     }
@@ -1244,7 +1249,7 @@ impl Engine {
             return Err(error);
         }
         let out = Outbox::start(ipc, stdin);
-        let mut input = mux::inbox(ipc, stdout);
+        let mut input = FrameReader::new(ipc, stdout);
         let mux = Mux::new(out.clone());
         let setup = self.scoped(id, |s| {
             if cancel.is_cancelled() {
@@ -1293,8 +1298,8 @@ impl Engine {
                 },
                 msg=input.recv()=>{
                     let msg=match msg {
-                        Some(Ok(msg))=>msg,
-                        Some(Err(Fault::Protocol|Fault::Stale))=>break Err(Fault::Protocol),
+                        Ok(msg)=>msg,
+                        Err(Fault::Protocol|Fault::Stale)=>break Err(Fault::Protocol),
                         _=>break Err(Fault::ProcessLost),
                     };
                     let msg = match msg {
@@ -1332,7 +1337,15 @@ impl Engine {
         self.notify_change();
         mux.close();
         let _ = out.send(Message::Stop);
-        if timeout(CLEANUP, child.wait()).await.is_err() {
+        let cleanup = async {
+            // Keep draining the private pipe while the child logs out. A full
+            // stdout must not prevent it from processing Stop or exiting.
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = async { while input.recv().await.is_ok() {} } => { let _ = child.wait().await; }
+            }
+        };
+        if timeout(CLEANUP, cleanup).await.is_err() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
@@ -1440,9 +1453,10 @@ impl Engine {
                         s.refresh_after_login = false;
                         return s.request_refresh();
                     }
+                    let manual: HashSet<_> = s.manual_routes.iter().collect();
                     if snapshot.resources.iter().any(|r| {
                         matches!(r.channel, Channel::Manual | Channel::ManualDns)
-                            && !s.manual_routes.contains(r)
+                            && !manual.contains(r)
                     }) {
                         return Err(Fault::Protocol);
                     }
@@ -1519,6 +1533,97 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_status_and_finished_signal_are_published_together() {
+        use std::{
+            sync::atomic::AtomicBool,
+            task::{Context, Wake, Waker},
+        };
+
+        // Observe the exact notification, before the session task can run
+        // another instruction. A polling loop would miss this race.
+        struct Probe(watch::Receiver<bool>, AtomicBool);
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                self.1.store(*self.0.borrow(), Ordering::Relaxed);
+            }
+        }
+
+        let profile = Profile::demo(false);
+        let id = profile.id;
+        let engine = Engine::new(&Settings {
+            profiles: vec![profile],
+            ..Default::default()
+        })
+        .unwrap();
+        // On this single-thread runtime cancellation wins before any launch.
+        engine.connect(id, Secret::new("")).unwrap();
+        let mut done = engine.begin_disconnect(id).unwrap();
+        let probe = Arc::new(Probe(done.clone(), AtomicBool::new(false)));
+        let waker = Waker::from(probe.clone());
+        let mut notices = engine.subscribe();
+        let mut notification = std::pin::pin!(notices.changed());
+        assert!(
+            notification
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        done.wait_for(|ready| *ready).await.unwrap();
+        assert!(probe.1.load(Ordering::Relaxed));
+        assert_eq!(engine.status(id).unwrap().phase, Phase::Offline);
+        engine.connect(id, Secret::new("")).unwrap();
+        engine.disconnect(id).await;
+    }
+
+    #[tokio::test]
+    async fn only_pagagateway_returns_a_credit_before_the_rest_of_a_blocked_batch() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let engine = Engine::new(&Settings::default()).unwrap();
+        let target = Target::new("echo.lab.test", 443).unwrap();
+        for &protocol in Protocol::SUPPORTED {
+            let profile = Profile {
+                protocol,
+                ..Profile::demo(false)
+            };
+            let id = engine.id(profile.id);
+            let mux = Mux::new(Outbox::start(IpcSession::legacy(id), tokio::io::sink()));
+            let mut slot = Slot::new(id, CancellationToken::new(), watch::channel(false).1);
+            slot.mux = Some(mux.clone());
+            let mut flow = slot
+                .register_flow(&profile, &target, 1, false, TcpPurpose::Relay)
+                .unwrap();
+            mux.dispatch(1, Signal::Opened).unwrap();
+            assert!(flow.opened().await.unwrap().is_none());
+            for byte in 1..=4 {
+                mux.dispatch(1, Signal::Data(vec![byte])).unwrap();
+            }
+            mux.dispatch(1, Signal::Fin).unwrap();
+            let (stream, mut peer) = duplex(1);
+            let relay = tokio::spawn(flow.relay(stream));
+            timeout(Duration::from_secs(2), async {
+                assert_eq!(peer.read_u8().await.unwrap(), 1);
+                // At least two blocks still don't fit. A batched receiver
+                // cannot have finished and acknowledged the first group.
+                let received = mux.stats.received.load(Ordering::Relaxed);
+                assert_eq!(
+                    received,
+                    u64::from(protocol == Protocol::PagaGateway),
+                    "{protocol:?}"
+                );
+                peer.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                peer.read_to_end(&mut rest).await.unwrap();
+                assert_eq!(rest, [2, 3, 4]);
+                relay.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn local_tailnet_overlap_only_affects_automatic_subnets_and_tracks_roaming() {
@@ -1772,7 +1877,7 @@ mod tests {
         status.snapshot = Some(Arc::new(Snapshot {
             revision: 1,
             refresh_epoch: 0,
-            resources: vec![],
+            resources: Grants::default(),
         }));
         let slot = Slot {
             saved_session: Some(SessionUpdate::Active(Secret::new("old"))),
@@ -1856,7 +1961,8 @@ mod tests {
                             first: 5432,
                             last: 5432,
                             channel: Channel::Simulated,
-                        }],
+                        }]
+                        .into(),
                     },
                     Some(Secret::new("test rotation")),
                     Some(LoginPath::Restored),

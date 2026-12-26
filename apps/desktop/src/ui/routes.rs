@@ -82,7 +82,7 @@ impl Dashboard {
             if enabled { "停用" } else { "启用" },
             Style::Normal,
             move |s, _, _| {
-                let mut cfg = s.client.view().config.clone();
+                let mut cfg = s.client.view().copy_config();
                 if let Some(e) = cfg.entries.iter_mut().find(|x| x.id == id) {
                     if !enabled && cfg.forbid_forward && !socks {
                         s.error = Some("请先在设置中允许 TCP 转发".into());
@@ -111,7 +111,7 @@ impl Dashboard {
                 "移除",
                 Style::Danger,
                 move |s, _, _| {
-                    let mut cfg = s.client.view().config.clone();
+                    let mut cfg = s.client.view().copy_config();
                     cfg.entries.retain(|e| e.id != id);
                     s.save(cfg, page);
                 },
@@ -167,7 +167,7 @@ impl Dashboard {
                 let (description, color) = match check {
                     None => ("仅建立 TCP 连接，不发送业务数据。".into(), c.sub),
                     Some(info) => match info.outcome {
-                        None => ("正在通过此项目连接目标…".into(), c.blue),
+                        None => ("正在通过此 VPN 连接目标…".into(), c.blue),
                         Some(Ok(elapsed)) => (
                             format!(
                                 "{} 秒前可达 · {:.1} ms",
@@ -222,7 +222,7 @@ impl Dashboard {
         let Some(port) = self.listen_port(0, edit, w, cx) else {
             return;
         };
-        let mut cfg = self.client.view().config.clone();
+        let mut cfg = self.client.view().copy_config();
         let mut entry = if let Some(profile) = profile {
             match Target::parse(self.value(1, cx).trim(), None) {
                 Ok(target) => Entry::forward(profile, port, target),
@@ -264,7 +264,7 @@ impl Dashboard {
                 }
             }
         };
-        let mut cfg = self.client.view().config.clone();
+        let mut cfg = self.client.view().copy_config();
         let kind = self.rule_kind;
         if kind == RuleKind::Manual
             && !(pagalink_contracts::Resource {
@@ -285,7 +285,7 @@ impl Dashboard {
         }
         if let Some(key) = self.editing_rule {
             if !cfg.rules.iter().any(|r| r.id == key && r.profile == id) {
-                self.error = Some("路由已移除，请返回项目详情。".into());
+                self.error = Some("路由已移除，请返回 VPN 详情。".into());
                 return;
             }
             cfg.rules.retain(|r| r.id != key);
@@ -306,7 +306,7 @@ impl Dashboard {
             pattern,
         });
         if matches!(Router::compile(&cfg), Err(Fault::RouteAmbiguous)) {
-            self.invalid(0, "其他项目已绑定该目标，请修改目标或端口", w, cx);
+            self.invalid(0, "其他 VPN 已绑定该目标，请修改目标或端口", w, cx);
             return;
         }
         self.save(cfg, Page::Details(id));
@@ -447,7 +447,7 @@ impl Dashboard {
                     Style::Primary
                 },
                 |s, _, _| {
-                    let mut cfg = s.client.view().config.clone();
+                    let mut cfg = s.client.view().copy_config();
                     cfg.tunnel_enabled = !cfg.tunnel_enabled;
                     s.save(cfg, Page::Home);
                 },
@@ -550,7 +550,7 @@ impl Dashboard {
                 label,
                 Style::Segment(selected),
                 move |s, _, _| {
-                    let mut cfg = s.client.view().config.clone();
+                    let mut cfg = s.client.view().copy_config();
                     if cfg.tunnel_all != all {
                         cfg.tunnel_all = all;
                         s.save(cfg, Page::Home);
@@ -640,7 +640,7 @@ impl Dashboard {
             "移除",
             Style::Danger,
             move |s, _, _| {
-                let mut cfg = s.client.view().config.clone();
+                let mut cfg = s.client.view().copy_config();
                 cfg.rules.retain(|r| r.id != key || r.profile != id);
                 s.save(cfg, Page::Details(id));
             },
@@ -699,14 +699,14 @@ impl Dashboard {
             ));
         }
         col()
-            .child(header(if self.editing_rule.is_some() {"编辑路由"} else {"添加路由"}, format!("目标项目   ·   {alias}"), c))
+            .child(header(if self.editing_rule.is_some() {"编辑路由"} else {"添加路由"}, format!("目标 VPN   ·   {alias}"), c))
             .child(
                 card(c)
                     .gap(px(16.))
                     .child(kinds)
                     .child(subtitle(
                         match self.rule_kind {
-                            RuleKind::Confirmed => "其他项目也确认拥有该目标时，会提示冲突。",
+                            RuleKind::Confirmed => "其他 VPN 也确认拥有该目标时，会提示冲突。",
                             RuleKind::Manual if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的 IPv4 或网段。建议同时指定允许访问的端口。",
                             RuleKind::Manual => "仅在网关未下发 TCP 资源或可用网段时生效。请填写已获准的 IPv4 或网段。",
                             _ if protocol == Some(Protocol::Tailscale) => "只绑定已发布的节点名、节点 IP 或获准子网。此规则不会为设备新增访问权限。",
@@ -719,7 +719,7 @@ impl Dashboard {
                     .child(self.input(if self.rule_kind == RuleKind::Manual {"IPv4 地址或网段"} else {"域名、子域名或 IPv4 网段"}, &self.fields[0], c))
                     .child(self.input("限定 TCP 端口（可选）", &self.fields[1], c))
                     .child(subtitle(
-                        "规则只决定归属。实际访问仍需通过所选项目的资源授权。",
+                        "规则只决定归属。实际访问仍需通过所选 VPN 的资源授权。",
                         c,
                     ))
                     .child(

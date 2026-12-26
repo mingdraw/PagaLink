@@ -1,6 +1,6 @@
 # VPN 插件架构与接入
 
-**一种 VPN 对应一个可独立构建的插件，一个在线配置对应一个独立进程。** 组件版本随适配器发布。项目、凭据、证书、路由和会话仍按配置 ID 管理。升级插件不需要重建已有项目。
+**一种 VPN 对应一个可独立构建的插件，一个在线配置对应一个独立进程。** 组件版本随适配器发布。每个 VPN 的凭据、证书、路由和会话仍按配置 ID 管理。升级插件不需要重建已有 VPN 配置。
 
 ```text
 桌面 / Core
@@ -9,7 +9,7 @@
   └─ 配置 C ── 独立管道 ── pagalink-session-easyconnect  进程 3 ── 网关 C
 ```
 
-例如 A、B 均发布同一地址和端口时，先在「统一路由」选择首选配置，也可以用两个不同的本地 TCP 端口分别绑定 A、B。若两个项目都匹配且未指定归属，统一入口会提示冲突。断开 A 后，指定 A 的映射会拒绝新连接，B 的已有流保持不变。全局并发上限仍为 16 条活动会话，同一个配置不会重复启动。厂商对单账号的并发限制仍然生效。
+例如 A、B 均发布同一地址和端口时，先在「统一路由」选择首选配置，也可以用两个不同的本地 TCP 端口分别绑定 A、B。若两个 VPN 都匹配且未指定归属，统一入口会提示冲突。断开 A 后，指定 A 的映射会拒绝新连接，B 的已有流保持不变。全局并发上限仍为 16 条活动会话，同一个配置不会重复启动。厂商对单账号的并发限制仍然生效。
 
 ## 各层职责
 
@@ -21,7 +21,7 @@
 | [Adapter 与 Tunnel](../crates/transport/src/lib.rs) | `Adapter` 报告插件信息、检查网关、处理登录。`Tunnel` 在本次会话内复核目标、刷新资源、解析、拨号和关闭。不可用的能力明确报错。 |
 | [aTrust](../adapters/atrust) / [EasyConnect](../adapters/easyconnect) | 各自封装第三方库。aTrust 使用授权的托管 TCP，EasyConnect 使用独立用户态网络栈。测试服务由 [Demo](../tests/fixtures) 单独提供。 |
 | [FortiClient](../adapters/forticlient) / [AnyConnect](../adapters/anyconnect) | 插件 ID 分别为 `forticlient`、`anyconnect`。认证、PPP 或 CSTP 各自维护。[公共网络库](../crates/vpn-net)提供 HTTPS、会话内 IPv4 栈、DNS 和分流策略。 |
-| [Tailscale](../adapters/tailscale) | 插件 ID 为 `tailscale`。官方和自建 Headscale 是同一类型的两种控制服务。每个项目独占用户态节点。详见[外层连接和证书适配](../third_party/tailscale-rs/PAGALINK.md)。 |
+| [Tailscale](../adapters/tailscale) | 插件 ID 为 `tailscale`。官方和自建 Headscale 是同一类型的两种控制服务。每个 VPN 独占用户态节点。详见[外层连接和证书适配](../third_party/tailscale-rs/PAGALINK.md)。 |
 | [PagaGateway](../adapters/pagagateway) | 插件 ID 为 `pagagateway`。直接实现 Page v1 的 TLS 中转访问端，按目标建立 TCP 连接。 |
 
 手动 IP 路由和域名绑定分别由 `manual_ip` 与 `manual_domain` 控制。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。四种类型的字段和维护方式见[新增连接](新增连接.md)。
@@ -54,7 +54,19 @@
 
 **从构建 37 或更早版本升级时请完整更换应用。** IPC 19 不在支持范围内。配置数据库仍使用原有迁移规则，首次保存新增类型后升为版本 9，回退到构建 34 或更早版本需要对应的旧配置备份。
 
-构建 38 和 39 中，FortiClient 和 Tailscale 插件均为 0.1.1。Tailscale 的外层连接、TLS、中继和探测使用[仓库内的固定版本](../third_party/tailscale-rs/PAGALINK.md)。单独调整协议实现时应以插件管理页读取的本机版本及会话实际版本为准。
+构建 42 的 aTrust 和 PagaGateway 插件升级到 0.1.3。FortiClient 和 Tailscale 保持 0.1.3，EasyConnect 和 AnyConnect 保持 0.1.2。六个插件仍支持 IPC 20 和 21。Tailscale 的外层连接、TLS、中继和探测使用[仓库内的固定版本](../third_party/tailscale-rs/PAGALINK.md)。单独调整协议实现时应以插件管理页读取的本机版本及会话实际版本为准。
+
+源码适配器的 `Tunnel::resources` 返回 [`Grants`](../crates/contracts/src/grants.rs)。已有的 `Vec<Resource>` 可用 `.into()` 转换。需要修改规则时使用 `edit()`，写入不会改变已发布的快照。拨号返回 `Tcp::new`。需要后台转发的适配器用 `with_driver` 绑定任务，在断开、撤权或结束探测时取消。
+
+PagaGateway 在收到 `ready` 后用 `with_vectored_writes` 启用业务流的向量写入。aTrust 用 `drain_on_read_error` 在读异常时等待已交付的完整块得到确认，超时或撤权会结束等待。两个选项都默认关闭。此处的 Rust 接口变化要求重新编译受影响的源码，已经构建的旧插件仍按原协议通信。
+
+构建 43 的 aTrust 升至 0.1.4，减少资源刷新时的重复查表和主机名分配。PagaGateway 仍为 0.1.3。[逐块确认](实现说明.md)由主程序在 PagaGateway 下载方向启用，流窗口、确认消息格式和 IPC 版本保持不变。旧主程序单独换入新插件仍按原有批次处理下载。新主程序配合支持 IPC 20 或 21 的旧中转插件也能逐块确认。
+
+构建 44 的 PagaGateway 升至 0.1.4，调整 macOS 低延迟连接的持续上传缓冲。其余五个插件的版本与构建 43 相同，IPC 版本不变。
+
+构建 45 的 aTrust 和 PagaGateway 均升至 0.1.5。aTrust 恢复 TCP 接收窗口的系统自动调节，单独配置 3 个工作线程以支持同一会话的并行下载。PagaGateway 恢复默认 TLS 分片大小，macOS 上仅对低延迟连接的连续小块上传调整发送缓冲。主程序在发布会话终态时同步标记回收完成，避免立即重连时停在断开中。仍使用 IPC 20 和 21。
+
+构建 46 的 aTrust 升至 0.1.6。登录答案自动附带终端授信申请，继续按网关要求完成图形、短信验证和审批。此改动可单独更新 aTrust 插件，原有终端标识、会话存储格式和 IPC 20、21 均保持不变。
 
 | 改动 | 交付范围 |
 | --- | --- |

@@ -186,17 +186,20 @@ impl Policy {
     }
 }
 
-pub enum Inbound {
-    Ip(Vec<u8>),
+pub enum Inbound<'a> {
+    Ip(&'a [u8]),
     Respond(Vec<u8>),
     Ignore,
 }
 
 /// read_frame runs to completion, even while packets are being written.
-#[async_trait]
 pub trait Framing: Send + Sync + 'static {
-    async fn read_frame(&self, stream: &mut ReadHalf<Socket>) -> Result<Inbound>;
-    fn encapsulate(&self, ip: &[u8]) -> Vec<u8>;
+    fn read_frame<'a>(
+        &self,
+        stream: &mut ReadHalf<Socket>,
+        buf: &'a mut [u8; 4096],
+    ) -> impl Future<Output = Result<Inbound<'a>>> + Send;
+    fn encapsulate(&self, ip: &[u8], batch: &mut Vec<u8>);
     fn interval(&self) -> Duration;
     fn lifetime(&self) -> Option<Duration> {
         None
@@ -236,12 +239,13 @@ async fn bridge(
         .interval()
         .clamp(Duration::from_secs(2), Duration::from_secs(60));
     let incoming = async {
+        let mut buf = [0; 4096];
         loop {
-            match timeout(interval * 4, framing.read_frame(&mut reader))
+            match timeout(interval * 4, framing.read_frame(&mut reader, &mut buf))
                 .await
                 .map_err(|_| Fault::Timeout)??
             {
-                Inbound::Ip(ip) if packet_for(&ip, addr, 16, mtu) => tx.send_async(&ip).await,
+                Inbound::Ip(ip) if packet_for(ip, addr, 16, mtu) => tx.send_async(ip).await,
                 Inbound::Respond(frame) => control.send(frame).await.map_err(|_| Fault::Network)?,
                 _ => {}
             }
@@ -253,24 +257,34 @@ async fn bridge(
         let mut tick = tokio::time::interval_at(Instant::now() + interval, interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seq = 0_u8;
+        let mut batch = Vec::with_capacity(16 * 1024);
         loop {
-            let frame = tokio::select! {
+            batch.clear();
+            tokio::select! {
                 biased;
                 _=quit.changed()=>{
                     writer.write_all(&framing.close()).await?;
                     writer.shutdown().await?;
                     return Ok(());
                 }
-                response=response.recv()=>response.ok_or(Fault::Network)?,
-                _=tick.tick()=>{seq=seq.wrapping_add(1);framing.heartbeat(seq)}
+                response=response.recv()=>batch.extend(response.ok_or(Fault::Network)?),
+                _=tick.tick()=>{seq=seq.wrapping_add(1);batch.extend(framing.heartbeat(seq))}
                 packet=rx.recv_async()=>{
-                    let packet=packet.ok_or(Fault::Network)?;
-                    if !packet_for(&packet,addr,12,mtu){return Err(Fault::Protocol);}
-                    framing.encapsulate(&packet)
+                    // Ten frames fit one TLS record even at MTU 1500. Never
+                    // wait for another packet or starve control and shutdown.
+                    let mut ip = packet.ok_or(Fault::Network)?;
+                    for n in 1..=10 {
+                        if !packet_for(&ip,addr,12,mtu){return Err(Fault::Protocol);}
+                        framing.encapsulate(&ip, &mut batch);
+                        // This is the only consumer. In netstack 0.43 try_recv()
+                        // blocks on an empty pipe, so check readiness first.
+                        if n == 10 || !rx.rx_ready() { break; }
+                        ip = rx.recv_async().await.ok_or(Fault::Network)?;
+                    }
                 }
             };
             timeout(Duration::from_secs(12), async {
-                writer.write_all(&frame).await?;
+                writer.write_all(&batch).await?;
                 writer.flush().await
             })
             .await
@@ -289,7 +303,8 @@ async fn bridge(
 struct Rules {
     policy: Policy,
     manual: Vec<Resource>,
-    active: Arc<Vec<Resource>>,
+    active: Grants,
+    servers: Arc<[Ipv4Addr]>,
     revision: u64,
 }
 struct Session {
@@ -334,7 +349,8 @@ pub async fn start(
             mtu,
             loopback: false,
             command_channel_capacity: Some(256),
-            tcp_buffer_size: 512 * 1024,
+            // Match EasyConnect's per-direction window on high-RTT links.
+            tcp_buffer_size: 1024 * 1024,
             tcp_timeout: Some(Duration::from_secs(120)),
             ..Default::default()
         },
@@ -358,7 +374,8 @@ pub async fn start(
         state: Mutex::new(Rules {
             policy,
             manual: vec![],
-            active: Arc::default(),
+            active: Grants::default(),
+            servers: Arc::default(),
             revision: 0,
         }),
         dns: Mutex::new(Cache::new(id)),
@@ -378,29 +395,37 @@ impl Session {
         )
             .into()
     }
-    async fn lookup(&self, servers: &[Ipv4Addr], host: &str) -> Result<Answer> {
-        for &server in servers.iter().take(4) {
-            let (id, request) = packet::query(host)?;
-            let dest = SocketAddr::from((server, 53));
-            let query = async {
-                let udp = self
-                    .stack
-                    .udp_bind(self.local())
-                    .await
-                    .map_err(|_| Fault::Dns)?;
-                udp.send_to(dest, &request).await.map_err(|_| Fault::Dns)?;
-                let (source, data) = udp.recv_from_bytes().await.map_err(|_| Fault::Dns)?;
-                if source != dest || data.len() > 4096 {
-                    return Err(Fault::Dns);
-                }
-                packet::parse(&data, id, host)
-            };
-            if let Ok(Ok(answer)) = timeout(Duration::from_secs(3), query).await {
-                return Ok(answer);
+}
+
+/// Query the selected session's virtual stack. A system socket cannot be
+/// supplied here. Only a timeout or DNS failure can try the next resolver.
+pub async fn lookup_udp<F, E>(
+    servers: &[Ipv4Addr],
+    host: &str,
+    bind: impl Fn() -> F,
+) -> Result<Answer>
+where
+    F: Future<Output = std::result::Result<ts_netstack_smoltcp::netsock::UdpSocket, E>>,
+{
+    for &server in servers {
+        let (id, request) = packet::query(host)?;
+        let dest = SocketAddr::from((server, 53));
+        let query = async {
+            let udp = bind().await.map_err(|_| Fault::Dns)?;
+            udp.send_to(dest, &request).await.map_err(|_| Fault::Dns)?;
+            // Read the full datagram, so a valid prefix cannot hide truncation.
+            let (source, data) = udp.recv_from_bytes().await.map_err(|_| Fault::Dns)?;
+            if source != dest || data.len() > 4096 {
+                return Err(Fault::Dns);
             }
+            packet::parse(&data, id, host)
+        };
+        match timeout(Duration::from_secs(3), query).await {
+            Err(_) | Ok(Err(Fault::Dns)) => continue,
+            Ok(result) => return result,
         }
-        Err(Fault::Dns)
     }
+    Err(Fault::Dns)
 }
 
 #[async_trait]
@@ -412,7 +437,7 @@ impl Tunnel for Session {
         self.state.lock().unwrap().manual = routes;
         Ok(())
     }
-    async fn resources(&self) -> Result<Vec<Resource>> {
+    async fn resources(&self) -> Result<Grants> {
         let renew = self.state.lock().unwrap().revision != 0;
         let mut lease = self.lease.lock().await;
         let next = if renew && let Some(lease) = lease.as_mut() {
@@ -427,27 +452,26 @@ impl Tunnel for Session {
             }
             state.policy = policy;
         }
-        let grants = state.policy.publish(&state.manual)?;
-        state.active = Arc::new(grants.clone());
+        state.active = state.policy.publish(&state.manual)?.into();
+        state.servers = state
+            .policy
+            .dns
+            .iter()
+            .copied()
+            .filter(|&ip| usable(ip) && !state.policy.excluded(ip))
+            .take(4)
+            .collect();
         state.revision += 1;
         self.dns.lock().unwrap().replace(state.revision);
-        Ok(grants)
+        Ok(state.active.clone())
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
         self.health().await?;
         let (revision, grants, servers) = {
             let s = self.state.lock().unwrap();
-            let resolvers = s
-                .policy
-                .dns
-                .iter()
-                .copied()
-                .filter(|&ip| usable(ip) && !s.policy.excluded(ip))
-                .collect::<Vec<_>>();
-            (s.revision, s.active.clone(), resolvers)
+            (s.revision, s.active.clone(), s.servers.clone())
         };
-        let allowed = |t: &Target| grants.iter().any(|r| r.allows(t));
-        if !target.valid() || !allowed(&target) {
+        if !grants.allows(&target) {
             return Err(Fault::AccessDenied);
         }
         let resolved = match target.host.parse::<Ipv4Addr>() {
@@ -457,8 +481,8 @@ impl Tunnel for Session {
                     &self.dns,
                     revision,
                     &target,
-                    allowed,
-                    self.lookup(&servers, &target.host),
+                    |t| grants.allows(t),
+                    lookup_udp(&servers, &target.host, || self.stack.udp_bind(self.local())),
                 )
                 .await?
             }

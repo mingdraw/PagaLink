@@ -5876,6 +5876,7 @@ dependencies = [
  "socket2",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -7072,7 +7073,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-anyconnect"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7086,7 +7087,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-atrust"
-version = "0.1.0"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "libreatrust-core",
@@ -7096,6 +7097,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -7152,7 +7154,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-easyconnect"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ec-compat",
@@ -7161,6 +7163,7 @@ dependencies = [
  "pagalink-contracts",
  "pagalink-gateway-tls",
  "pagalink-transport",
+ "pagalink-vpn-net",
  "rcgen",
  "rsa",
  "serde_json",
@@ -7183,7 +7186,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-forticlient"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -7211,7 +7214,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-pagagateway"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7219,6 +7222,7 @@ dependencies = [
  "pagalink-vpn-net",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "zeroize",
 ]
@@ -7277,7 +7281,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-tailscale"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "geiserx_tailscale",

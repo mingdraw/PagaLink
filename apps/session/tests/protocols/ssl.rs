@@ -88,9 +88,6 @@ async fn anyconnect(ep: &Endpoint) -> Server {
     let (headers, _) = request(&mut s, "CONNECT /CSCOSSLC/tunnel").await;
     assert!(headers.contains("Cookie: webvpn=fixture-only\r\n"));
     send(&mut s,b"HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-MTU: 1320\r\nX-CSTP-Address: 10.44.0.2\r\nX-CSTP-DNS: 10.55.0.53\r\nX-CSTP-Split-DNS: corp.test\r\nX-CSTP-Split-Include: 10.55.0.0/255.255.0.0\r\nX-CSTP-Split-Exclude: 10.55.1.0/24\r\n\r\nSTF\x01\x00\x03\x03\x00abc").await;
-    let mut pong = [0; 11];
-    s.read_exact(&mut pong).await.unwrap();
-    assert_eq!(&pong, b"STF\x01\x00\x03\x04\x00abc");
     s
 }
 
@@ -182,9 +179,6 @@ async fn forti_tunnel(ep: &Endpoint) -> Server {
         assert_eq!(receive_ppp(&mut s).await, (proto, peer));
     }
     ppp(&mut s, LCP, &[9, 33, 0, 8, 1, 2, 3, 4]).await;
-    let (proto, echo) = receive_ppp(&mut s).await;
-    assert_eq!(proto, LCP);
-    assert_eq!(&echo[..4], &[10, 33, 0, 8]);
     s
 }
 
@@ -295,8 +289,13 @@ async fn forti_distinguishes_login_failure_from_post_login_failure_without_repla
     }
 }
 
-// Minimal remote DNS and TCP endpoint, independent of the client netstack.
-fn packet_reply(bytes: &[u8], mark: u8) -> Option<Vec<u8>> {
+// Use the offset from SYN for the echo, even if several segments arrive
+// before the client can ACK the previous response.
+fn packet_reply(
+    bytes: &[u8],
+    mark: u8,
+    starts: &mut std::collections::HashMap<u16, u32>,
+) -> Option<Vec<u8>> {
     let mut response = vec![];
     assert_eq!(bytes[12..16], CLIENT);
     match SlicedPacket::from_ip(bytes).unwrap().transport.unwrap() {
@@ -321,6 +320,7 @@ fn packet_reply(bytes: &[u8], mark: u8) -> Option<Vec<u8>> {
             let builder = PacketBuilder::ipv4(HOST, CLIENT, 64);
             let seq = tcp.sequence_number();
             if tcp.syn() {
+                starts.insert(tcp.source_port(), seq.wrapping_add(1));
                 builder
                     .tcp(5432, tcp.source_port(), 200, 65535)
                     .syn()
@@ -328,12 +328,15 @@ fn packet_reply(bytes: &[u8], mark: u8) -> Option<Vec<u8>> {
                     .write(&mut response, &[])
                     .unwrap();
             } else if !tcp.payload().is_empty() {
-                assert!(
-                    tcp.payload().iter().all(|&b| b == mark),
-                    "stream crossed VPNs"
-                );
+                let pos = seq.wrapping_sub(starts[&tcp.source_port()]);
+                if mark != 0 {
+                    assert!(
+                        tcp.payload().iter().all(|&b| b == mark),
+                        "stream crossed VPNs"
+                    );
+                }
                 builder
-                    .tcp(5432, tcp.source_port(), tcp.acknowledgment_number(), 65535)
+                    .tcp(5432, tcp.source_port(), 201u32.wrapping_add(pos), 65535)
                     .ack(seq.wrapping_add(tcp.payload().len() as u32))
                     .write(&mut response, tcp.payload())
                     .unwrap();
@@ -347,14 +350,32 @@ fn packet_reply(bytes: &[u8], mark: u8) -> Option<Vec<u8>> {
 }
 
 async fn data(mut s: Server, forti: bool, marker: u8) {
+    let mut starts = std::collections::HashMap::new();
+    // Once the tunnel is up, an authorized IP packet can race the response
+    // to our probe. Check both without assuming which one arrives first.
+    let mut pong = false;
+    s.get_ref().get_ref().0.set_nodelay(true).unwrap();
     loop {
         if forti {
             let (proto, bytes) = receive_ppp(&mut s).await;
-            if proto == LCP && bytes[0] == 5 {
-                return;
+            if proto == LCP {
+                match bytes.as_slice() {
+                    [5, _, 0, 4] => {
+                        assert!(pong, "missing PPP echo reply");
+                        return;
+                    }
+                    // A long transfer can span a client heartbeat. Its request
+                    // does not acknowledge our independent login probe.
+                    [9, id, 0, 8, _, _, _, _] => {
+                        ppp(&mut s, LCP, &[10, *id, 0, 8, 1, 2, 3, 4]).await;
+                    }
+                    [10, 33, 0, 8, _, _, _, _] if !pong => pong = true,
+                    _ => panic!("unexpected LCP control packet"),
+                }
+                continue;
             }
             assert_eq!(proto, IP);
-            if let Some(reply) = packet_reply(&bytes, marker) {
+            if let Some(reply) = packet_reply(&bytes, marker, &mut starts) {
                 ppp(&mut s, IP, &reply).await;
             }
         } else {
@@ -362,12 +383,28 @@ async fn data(mut s: Server, forti: bool, marker: u8) {
             s.read_exact(&mut header).await.unwrap();
             assert_eq!(&header[..4], b"STF\x01");
             if header[6] == 5 {
+                assert!(pong, "missing CSTP probe reply");
                 return;
+            }
+            if header[6] == 3 {
+                assert_eq!(&header[4..], &[0, 0, 3, 0]);
+                header[6] = 4;
+                send(&mut s, &header).await;
+                continue;
+            }
+            if header[6] == 4 {
+                assert!(!pong);
+                assert_eq!(&header[4..], &[0, 3, 4, 0]);
+                let mut body = [0; 3];
+                s.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"abc");
+                pong = true;
+                continue;
             }
             assert_eq!(header[6], 0);
             let mut ip = vec![0; u16::from_be_bytes([header[4], header[5]]) as usize];
             s.read_exact(&mut ip).await.unwrap();
-            if let Some(reply) = packet_reply(&ip, marker) {
+            if let Some(reply) = packet_reply(&ip, marker, &mut starts) {
                 header[4..6].copy_from_slice(&(reply.len() as u16).to_be_bytes());
                 send(&mut s, &[&header[..], &reply].concat()).await;
             }
@@ -375,7 +412,7 @@ async fn data(mut s: Server, forti: bool, marker: u8) {
     }
 }
 
-async fn tls_profile(ep: &Endpoint, protocol: Protocol) -> Profile {
+pub(super) async fn tls_profile(ep: &Endpoint, protocol: Protocol) -> Profile {
     let p = profile(protocol, ep);
     let probe = engine(vec![p.clone()], vec![]);
     let (result, accept) = tokio::join!(probe.check_gateway(p.id), ep.accept());
@@ -397,7 +434,7 @@ async fn tls_profile(ep: &Endpoint, protocol: Protocol) -> Profile {
     p
 }
 
-async fn otp(engine: &Engine, p: &Profile) -> ProfileStatus {
+pub(super) async fn otp(engine: &Engine, p: &Profile) -> ProfileStatus {
     let id = engine.connect(p.id, Secret::new("p&<")).unwrap();
     let challenge = status(engine, id, |s| s.phase == Phase::Waiting)
         .await
@@ -472,7 +509,7 @@ async fn simultaneous_cstp_and_ppp_authenticate_then_resolve_and_dial_the_same_s
     .expect("gateway fixture timed out");
 }
 
-async fn same_type_gateway(ep: Endpoint, protocol: Protocol, marker: u8) {
+pub(super) async fn same_type_gateway(ep: Endpoint, protocol: Protocol, marker: u8) {
     if protocol == Protocol::FortiClient {
         let socket = forti(&ep).await;
         let logout = async {
@@ -483,6 +520,26 @@ async fn same_type_gateway(ep: Endpoint, protocol: Protocol, marker: u8) {
         tokio::join!(data(socket, true, marker), logout);
     } else {
         data(anyconnect(&ep).await, false, marker).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local bulk TLS + userspace TCP measurement, use --release"]
+async fn bulk_ssl_echo() {
+    for protocol in [Protocol::AnyConnect, Protocol::FortiClient] {
+        timeout(Duration::from_secs(25), async {
+            let ep = Endpoint::new().await;
+            let p = tls_profile(&ep, protocol).await;
+            let e = engine(vec![p.clone()], vec![]);
+            let server = tokio::spawn(same_type_gateway(ep, protocol, 0));
+            otp(&e, &p).await;
+            let mut flow = open(&e, p.id, &Target::new("db.corp.test", 5432).unwrap()).await;
+            bulk_echo(&mut flow, protocol).await;
+            e.shutdown().await;
+            server.await.unwrap();
+        })
+        .await
+        .expect("local SSL bulk transfer timed out");
     }
 }
 

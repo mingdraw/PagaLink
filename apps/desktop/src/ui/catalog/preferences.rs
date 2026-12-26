@@ -100,7 +100,7 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
                 if current.selected == Some(rule.profile) {
                     return;
                 }
-                let mut cfg = view.config.clone();
+                let mut cfg = view.copy_config();
                 cfg.rules.retain(|r| !current.same_scope(r));
                 cfg.rules.push(rule.clone());
                 s.save_at(view.version, cfg, Page::Rules);
@@ -168,7 +168,7 @@ pub(super) fn saved_row(rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
                     Style::Link,
                     move |s, _, _| {
                         let view = s.client.view();
-                        let mut cfg = view.config.clone();
+                        let mut cfg = view.copy_config();
                         cfg.rules.retain(|r| {
                             r.id != key || !matches!(r.kind, RuleKind::Preferred { .. })
                         });

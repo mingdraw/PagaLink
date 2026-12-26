@@ -172,26 +172,32 @@ struct Cstp {
 }
 
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut header = Vec::with_capacity(payload.len() + 8);
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    append(&mut out, kind, payload);
+    out
+}
+fn append(header: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     header.extend_from_slice(b"STF\x01");
     header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     header.extend_from_slice(&[kind, 0]);
     header.extend_from_slice(payload);
-    header
 }
 
-async fn read_cstp(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Inbound> {
+async fn read_cstp<'a>(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &'a mut [u8; 4096],
+) -> Result<Inbound<'a>> {
     let mut header = [0; 8];
     stream.read_exact(&mut header).await?;
     let len = u16::from_be_bytes([header[4], header[5]]) as usize;
     if header[..4] != *b"STF\x01" || header[7] != 0 || len > 4096 {
         return Err(Fault::Protocol);
     }
-    let mut payload = vec![0; len];
-    stream.read_exact(&mut payload).await?;
+    let payload = &mut buf[..len];
+    stream.read_exact(payload).await?;
     match header[6] {
         0 => Ok(Inbound::Ip(payload)),
-        3 => Ok(Inbound::Respond(frame(4, &payload))),
+        3 => Ok(Inbound::Respond(frame(4, payload))),
         4 | 7 => Ok(Inbound::Ignore),
         5 | 9 => Err(Fault::Reauthenticate),
         8 => Err(Fault::Unsupported),
@@ -199,13 +205,16 @@ async fn read_cstp(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<I
     }
 }
 
-#[async_trait]
 impl Framing for Cstp {
-    async fn read_frame(&self, stream: &mut ReadHalf<Socket>) -> Result<Inbound> {
-        read_cstp(stream).await
+    async fn read_frame<'a>(
+        &self,
+        stream: &mut ReadHalf<Socket>,
+        buf: &'a mut [u8; 4096],
+    ) -> Result<Inbound<'a>> {
+        read_cstp(stream, buf).await
     }
-    fn encapsulate(&self, ip: &[u8]) -> Vec<u8> {
-        frame(0, ip)
+    fn encapsulate(&self, ip: &[u8], batch: &mut Vec<u8>) {
+        append(batch, 0, ip)
     }
     fn interval(&self) -> Duration {
         self.interval
@@ -238,16 +247,18 @@ mod tests {
         assert_eq!(policy.exclude[0].prefix_len(), 16);
         assert!(policy.domains.iter().any(|d| d.matches("in.corp.test")));
         let ping = frame(3, b"test");
-        let Inbound::Respond(pong) = read_cstp(&mut ping.as_slice()).await.unwrap() else {
+        let mut buf = [0; 4096];
+        let Inbound::Respond(pong) = read_cstp(&mut ping.as_slice(), &mut buf).await.unwrap()
+        else {
             panic!()
         };
         assert_eq!(pong, frame(4, b"test"));
         assert!(matches!(
-            read_cstp(&mut frame(9, &[]).as_slice()).await,
+            read_cstp(&mut frame(9, &[]).as_slice(), &mut buf).await,
             Err(Fault::Reauthenticate)
         ));
         assert!(matches!(
-            read_cstp(&mut b"STF\x01\xff\xff\x00\x00".as_slice()).await,
+            read_cstp(&mut b"STF\x01\xff\xff\x00\x00".as_slice(), &mut buf).await,
             Err(Fault::Protocol)
         ));
     }

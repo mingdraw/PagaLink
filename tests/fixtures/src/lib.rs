@@ -86,12 +86,12 @@ fn grants(state: &State, second: bool) -> Vec<Resource> {
 
 #[async_trait]
 impl Tunnel for Service {
-    async fn resources(&self) -> Result<Vec<Resource>> {
+    async fn resources(&self) -> Result<Grants> {
         let mut state = self.inner.lock().unwrap();
         state.revision += 1;
         let rev = state.revision;
         state.cache.replace(rev);
-        Ok(grants(&state, self.second))
+        Ok(grants(&state, self.second).into())
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
         let resolved = {

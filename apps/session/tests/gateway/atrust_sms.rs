@@ -244,12 +244,12 @@ async fn standard_sms_requests_recognition_with_the_answer_and_respects_pending_
                 )
                 .await;
             if mode == Mode::Standard {
-                assert_eq!(body, b"code=123456&skipSecondaryAuth=0");
+                assert_eq!(body, b"code=123456&skipSecondaryAuth=1");
             } else {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["authId"], "sms-fixture");
                 assert_eq!(body["code"], "123456");
-                assert_eq!(body["skipSecondaryAuth"], "0");
+                assert_eq!(body["skipSecondaryAuth"], "1");
             }
             loop {
                 match Frame::read(&mut output).await.unwrap().accept(id).unwrap() {
@@ -293,10 +293,10 @@ async fn sms_recognition_keeps_following_the_gateway_until_it_finishes_authentic
                 r#"{"code":0,"data":{"nextService":"auth/customSms"}}"#,
             ).await;
             if mode == Mode::Standard {
-                assert_eq!(body, b"code=345678&skipSecondaryAuth=0");
+                assert_eq!(body, b"code=345678&skipSecondaryAuth=1");
             } else {
                 let answer: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(answer["skipSecondaryAuth"], "0");
+                assert_eq!(answer["skipSecondaryAuth"], "1");
                 assert_eq!(answer["authId"], "sms-fixture");
             }
             approve(&gateway, id, &mut input, &mut output).await;
@@ -312,7 +312,7 @@ async fn sms_recognition_keeps_following_the_gateway_until_it_finishes_authentic
                 "Set-Cookie: fixture-device=scoped; Secure; Path=/passport; HttpOnly; Max-Age=300\r\n").await;
             let answer: Value = serde_json::from_slice(&answer).unwrap();
             assert_eq!(answer["customCode"], "654321");
-            assert_eq!(answer["skipSecondaryAuth"], "0");
+            assert_eq!(answer["skipSecondaryAuth"], "1");
             finish_terminal_login(&gateway, id, child, input, output, LoginPath::SmsVerified).await;
         }).await.expect("local chained SMS fixture timed out");
     }

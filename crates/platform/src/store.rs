@@ -272,6 +272,33 @@ impl Store {
             Err(Fault::Stale)
         }
     }
+    /// Move to the target's slot, shifting intervening rows without rewriting
+    /// profile data, references to credentials or the rest of the settings.
+    pub fn move_profile(&mut self, profile: Uuid, target: Uuid) -> Result<()> {
+        let tx = self.db.transaction().map_err(store_error)?;
+        let position = |id: Uuid| {
+            tx.query_row(
+                "SELECT position FROM profiles WHERE id=?1",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(store_error)?
+            .ok_or(Fault::Stale)
+        };
+        let from = position(profile)?;
+        let to = position(target)?;
+        if from != to {
+            let shift = if from < to { -1 } else { 1 };
+            tx.execute(
+                "UPDATE profiles SET position=CASE WHEN id=?1 THEN ?2 ELSE position+?3 END
+                 WHERE position BETWEEN ?4 AND ?5",
+                params![profile.to_string(), to, shift, from.min(to), from.max(to)],
+            )
+            .map_err(store_error)?;
+        }
+        tx.commit().map_err(store_error)
+    }
     /// Trust changes also require the user to provide the password again.
     pub fn save(&mut self, next: &Settings) -> Result<()> {
         self.save_settings(next, None)
@@ -843,6 +870,40 @@ mod tests {
         db.save(&cfg).unwrap();
         drop(db);
         assert_eq!(open().load().unwrap(), cfg);
+    }
+    #[test]
+    fn moving_profiles_only_changes_their_order_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Memory::default());
+        let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
+        let mut db = open();
+        let [a, b, c] = [
+            Profile::demo(false),
+            Profile::demo(true),
+            Profile::demo(false),
+        ];
+        let mut config = Settings {
+            profiles: vec![a.clone(), b.clone(), c.clone()],
+            entries: vec![Entry::forward(
+                a.id,
+                15432,
+                Target::new("db.lab.test", 5432).unwrap(),
+            )],
+            ..Default::default()
+        };
+        db.save(&config).unwrap();
+        db.move_profile(a.id, c.id).unwrap();
+        config.profiles.rotate_left(1);
+        assert_eq!(db.load().unwrap(), config);
+        assert_eq!(db.move_profile(b.id, Uuid::new_v4()), Err(Fault::Stale));
+        db.move_profile(c.id, c.id).unwrap();
+        assert_eq!(db.load().unwrap(), config);
+        db.move_profile(a.id, b.id).unwrap();
+        config.profiles.rotate_right(1);
+        db.move_profile(c.id, b.id).unwrap();
+        config.profiles.swap(1, 2);
+        drop(db);
+        assert_eq!(open().load().unwrap(), config);
     }
     #[test]
     fn saved_route_choices_round_trip_and_can_be_removed_offline() {

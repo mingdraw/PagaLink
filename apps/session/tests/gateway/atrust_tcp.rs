@@ -67,6 +67,16 @@ impl Worker {
     }
 
     async fn publish(&mut self, gateway: &Gateway, nodes: &[String], cookie: &str) {
+        self.publish_with(gateway, nodes, cookie, |_| {}).await;
+    }
+
+    async fn publish_with(
+        &mut self,
+        gateway: &Gateway,
+        nodes: &[String],
+        cookie: &str,
+        configure: impl FnOnce(&mut Value),
+    ) {
         if self.revision > 0 {
             self.send(Message::Refresh(self.revision)).await;
             let mut resumed: Value = serde_json::from_str(&LOGIN_CONFIG).unwrap();
@@ -79,7 +89,7 @@ impl Worker {
             .iter()
             .map(|node| json!({"type":"wan","address":node}))
             .collect();
-        let resources = json!({"data":{"appList":{"data":{
+        let mut resources = json!({"data":{"appList":{"data":{
             "appInfo":[{"apps":[{"id":"web","nodeGroupId":"n","addressList":[
                 {"protocol":"tcp","port":PORT.to_string(),"host":BUSINESS}
             ]}]}],
@@ -88,6 +98,7 @@ impl Worker {
                 "nodeGroupList":[{"id":"n","addressInfo":addresses}]
             }}
         }}}});
+        configure(&mut resources);
         gateway
             .exchange_cookie(
                 RESOURCE_PATH,
@@ -157,6 +168,15 @@ async fn node_init(gateway: &Gateway) -> (TlsStream<TcpStream>, Value) {
 }
 
 async fn accept_init(gateway: &Gateway, tcp: TcpStream) -> (TlsStream<TcpStream>, Value) {
+    accept_target(gateway, tcp, BUSINESS, PORT).await
+}
+
+async fn accept_target(
+    gateway: &Gateway,
+    tcp: TcpStream,
+    host: &str,
+    port: u16,
+) -> (TlsStream<TcpStream>, Value) {
     let mut tls = gateway.tls.accept(tcp).await.unwrap();
     let mut header = [0; 5];
     tls.read_exact(&mut header).await.unwrap();
@@ -165,12 +185,16 @@ async fn accept_init(gateway: &Gateway, tcp: TcpStream) -> (TlsStream<TcpStream>
     tls.read_exact(&mut init).await.unwrap();
     let data: Value = serde_json::from_slice(&init).unwrap();
     assert_eq!(data["appId"], "web");
-    assert_eq!(data["destAddr"], format!("{BUSINESS}:{PORT}"));
+    assert_eq!(data["destAddr"], format!("{host}:{port}"));
     assert_eq!(data["userName"], "alex.z");
     let mut dest = [0; 10];
     tls.read_exact(&mut dest).await.unwrap();
-    assert_eq!(&dest[..8], &[5, 1, 1, 1, 10, 42, 7, 8]);
-    assert_eq!(&dest[8..], &PORT.to_be_bytes());
+    assert_eq!(&dest[..4], &[5, 1, 1, 1]);
+    assert_eq!(
+        dest[4..8],
+        host.parse::<std::net::Ipv4Addr>().unwrap().octets()
+    );
+    assert_eq!(dest[8..], port.to_be_bytes());
     (tls, data)
 }
 
@@ -281,6 +305,258 @@ async fn idle_check_closes_at_node_without_waiting_for_the_desktop_or_sending_pa
     })
     .await
     .expect("idle check did not close its data socket");
+}
+
+#[tokio::test]
+async fn only_complete_atrust_or_tls_closes_end_a_download_normally() {
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(WAIT, async {
+        let gateway = Gateway::new().await;
+        let nodes = [gateway.socket.local_addr().unwrap().to_string()];
+        let mut worker = Worker::login(&gateway).await;
+        worker.publish(&gateway, &nodes, "").await;
+        for flow in 1..=6 {
+            worker.open(flow).await;
+            let (mut tls, _) = node_init(&gateway).await;
+            authorize(&mut tls, 0).await;
+            assert!(matches!(worker.signal(flow).await, Signal::Opened));
+            let (blocks, size) = if flow == 6 { (WINDOW, CHUNK) } else { (1, 1) };
+            let payload = vec![42; size];
+            for _ in 0..blocks {
+                tls.write_u16(0x0100).await.unwrap();
+                tls.write_u16(size as u16).await.unwrap();
+                tls.write_all(&payload).await.unwrap();
+            }
+            tls.flush().await.unwrap();
+            match flow {
+                1 | 5 | 6 => drop(tls), // TCP EOF without TLS close_notify
+                2 => {
+                    tls.write_all(&[1, 0, 0, 2, 42]).await.unwrap();
+                    tls.shutdown().await.unwrap();
+                }
+                3 => tls.shutdown().await.unwrap(),
+                _ => {
+                    tls.write_all(&[1, 1, 0x30, 0x30]).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            }
+            for _ in 0..blocks {
+                assert!(matches!(worker.signal(flow).await, Signal::Data(data) if data == payload));
+            }
+            if !matches!(flow, 3 | 4) {
+                worker.send(Message::Ping).await;
+                assert!(matches!(worker.read().await, Message::Pong));
+                // Leave one stream awaiting acknowledgement of its final block,
+                // and one stuck at a full window. Stop must cancel both.
+                if flow >= 5 {
+                    continue;
+                }
+            }
+            worker
+                .send(Message::Stream {
+                    flow,
+                    signal: Signal::Credit,
+                })
+                .await;
+            if flow <= 2 {
+                assert!(matches!(worker.signal(flow).await, Signal::Reset(_)));
+            } else {
+                assert!(matches!(worker.signal(flow).await, Signal::Fin));
+                worker
+                    .send(Message::Stream {
+                        flow,
+                        signal: Signal::Fin,
+                    })
+                    .await;
+            }
+        }
+        worker.stop().await;
+    })
+    .await
+    .expect("aTrust close handling stalled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "loopback TLS bulk transfer in each direction, use --release"]
+async fn bulk_atrust() {
+    transfer_atrust(16, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "sustained loopback TLS download, use --release"]
+async fn sustained_atrust_download() {
+    transfer_atrust(64, false).await;
+}
+
+async fn send_frames(tls: &mut TlsStream<TcpStream>, payload: &[u8], width: usize) {
+    let mut frame = vec![1, 0];
+    for bytes in payload.chunks(width) {
+        frame.truncate(2);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        frame.extend_from_slice(bytes);
+        tls.write_all(&frame).await.unwrap();
+    }
+    tls.flush().await.unwrap();
+}
+
+async fn transfer_atrust(mib: usize, upload: bool) {
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(Duration::from_secs(30), async {
+        let gateway = Gateway::new().await;
+        let nodes = [gateway.socket.local_addr().unwrap().to_string()];
+        let mut worker = Worker::login(&gateway).await;
+        worker.publish(&gateway, &nodes, "").await;
+        worker.open(1).await;
+        let (mut tls, _) = node_init(&gateway).await;
+        tls.get_ref().0.set_nodelay(true).unwrap();
+        authorize(&mut tls, 0).await;
+        assert!(matches!(worker.signal(1).await, Signal::Opened));
+        let payload: Vec<u8> = (0..mib * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let stream = |signal| Message::Stream { flow: 1, signal };
+        // The same buffered host drives both the old and current plugin so
+        // the measured time does not include a fresh scratch buffer per ACK.
+        let mut frames = FrameReader::new(IpcSession::legacy(worker.id), &mut worker.output);
+        let mut scratch = FrameBuf::default();
+        let mut send = async |signal| {
+            Frame::new(worker.id, stream(signal))
+                .write_buffered(&mut worker.input, &mut scratch)
+                .await
+                .unwrap();
+        };
+        let mut recv = async || {
+            let Message::Stream { flow: 1, signal } = frames.recv().await.unwrap() else {
+                panic!("unexpected worker response")
+            };
+            signal
+        };
+        if upload {
+            let start = std::time::Instant::now();
+            tokio::join!(
+                async {
+                    for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+                        if i >= WINDOW {
+                            assert!(matches!(recv().await, Signal::Credit));
+                        }
+                        send(Signal::Data(chunk.to_vec())).await;
+                    }
+                    for _ in 0..WINDOW {
+                        assert!(matches!(recv().await, Signal::Credit));
+                    }
+                },
+                async {
+                    let mut block = vec![0; u16::MAX as usize];
+                    let mut pos = 0;
+                    while pos < payload.len() {
+                        assert_eq!(tls.read_u16().await.unwrap(), 0x0100);
+                        let len = tls.read_u16().await.unwrap() as usize;
+                        assert!(len > 0);
+                        tls.read_exact(&mut block[..len]).await.unwrap();
+                        assert!(block[..len] == payload[pos..pos + len]);
+                        pos += len;
+                    }
+                }
+            );
+            let up = start.elapsed().as_secs_f64();
+            println!("aTrust MiB/s upload={:.2}", mib as f64 / up);
+        }
+        for width in [32 * 1024 + 1, 1400, 16 * 1024 - 4, u16::MAX as usize] {
+            let start = std::time::Instant::now();
+            tokio::join!(
+                async {
+                    let mut pos = 0;
+                    while pos < payload.len() {
+                        let Signal::Data(data) = recv().await else {
+                            panic!("early EOF")
+                        };
+                        assert!(!data.is_empty() && data.len() <= CHUNK);
+                        assert!(data == payload[pos..pos + data.len()]);
+                        pos += data.len();
+                        send(Signal::Credit).await;
+                    }
+                },
+                send_frames(&mut tls, &payload, width)
+            );
+            let down = start.elapsed().as_secs_f64();
+            println!(
+                "aTrust {width} bytes MiB/s download={:.2}",
+                mib as f64 / down
+            );
+        }
+        worker.stop().await;
+    })
+    .await
+    .expect("aTrust loopback transfer timed out");
+}
+
+#[tokio::test]
+async fn managed_tcp_dns_reads_split_answers_and_rechecks_the_service_port() {
+    const DNS: &str = "10.0.0.53";
+    const NAME: &str = "db.corp.test";
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(WAIT, async {
+        let gateway = Gateway::new().await;
+        let nodes = [gateway.socket.local_addr().unwrap().to_string()];
+        let mut worker = Worker::login(&gateway).await;
+        worker
+            .publish_with(&gateway, &nodes, "", |resources| {
+                let data = &mut resources["data"];
+                data["appList"]["data"]["appInfo"][0]["apps"][0]["addressList"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"protocol":"tcp","port":"53","host":DNS}));
+                data["sdpPolicy"] = json!({"data":{"clientOption":{"dnsOptionV2":{
+                    "enable":1, "firstDNS":DNS, "whitelist":["corp.test"]
+                }}}});
+            })
+            .await;
+        let revision = worker.revision;
+        let open = |flow, port| Message::OpenTcp {
+            flow,
+            purpose: TcpPurpose::Relay,
+            revision,
+            target: Target::new(NAME, port).unwrap(),
+            nodes: None,
+        };
+        worker.send(open(1, PORT)).await;
+        let (tcp, peer) = gateway.socket.accept().await.unwrap();
+        assert!(peer.ip().is_loopback());
+        let (mut dns, _) = accept_target(&gateway, tcp, DNS, 53).await;
+        authorize(&mut dns, 0).await;
+        assert_eq!(dns.read_u16().await.unwrap(), 0x0100);
+        let frame = dns.read_u16().await.unwrap();
+        let len = dns.read_u16().await.unwrap();
+        assert_eq!(frame, len + 2);
+        let mut answer = vec![0; len as usize];
+        dns.read_exact(&mut answer).await.unwrap();
+        let (_, expected) = pagalink_transport::dns::packet::query(NAME).unwrap();
+        assert_eq!(answer[2..], expected[2..]);
+        answer[2..4].copy_from_slice(&[0x81, 0x80]);
+        answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 42, 7, 8]);
+        let size = (answer.len() as u16).to_be_bytes();
+        // Split the DNS length itself and the A record across native frames.
+        for part in [
+            &size[..1],
+            &size[1..],
+            &answer[..answer.len() - 2],
+            &answer[answer.len() - 2..],
+        ] {
+            dns.write_u16(0x0100).await.unwrap();
+            dns.write_u16(part.len() as u16).await.unwrap();
+            dns.write_all(part).await.unwrap();
+        }
+        let (mut service, _) = node_init(&gateway).await;
+        http(&mut worker, 1, &mut service).await;
+        // Same cached answer, different port. No further dial is authorized.
+        worker.send(open(2, PORT + 1)).await;
+        assert!(matches!(
+            worker.signal(2).await,
+            Signal::Reset(Fault::AccessDenied)
+        ));
+        worker.stop().await;
+    })
+    .await
+    .expect("tunneled TCP DNS deadline exceeded");
 }
 
 #[tokio::test]

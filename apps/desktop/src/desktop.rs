@@ -1,6 +1,6 @@
 use crate::{
     backend::{Action, Backend, Client},
-    tray::Tray,
+    tray::{Destination, Tray},
     ui::Dashboard,
 };
 use gpui_kit::{
@@ -114,7 +114,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     );
     capture("add", Page::Edit(None), None, w, cx);
     capture("missing-name", Page::Edit(None), None, w, cx);
-    let mut config = view.config.clone();
+    let mut config = view.copy_config();
     config.profiles[0].demo_mfa = true;
     let challenge = detached(config.clone());
     let mut status = view.sessions[&id].clone();
@@ -427,7 +427,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             online.snapshot = Some(std::sync::Arc::new(Snapshot {
                 revision: 1,
                 refresh_epoch: 0,
-                resources,
+                resources: resources.into(),
             }));
             online.login_path = None;
             client.test_status(online.clone());
@@ -463,7 +463,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     connected.snapshot = Some(std::sync::Arc::new(pagalink_contracts::wire::Snapshot {
         revision: 1,
         refresh_epoch: 0,
-        resources: vec![],
+        resources: Default::default(),
     }));
     connected.last_grants = 0;
     connected.opened = 0;
@@ -582,7 +582,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             online.snapshot = Some(std::sync::Arc::new(Snapshot {
                 revision: 3,
                 refresh_epoch: 0,
-                resources,
+                resources: resources.into(),
             }));
             online.opened = 12;
             online.sent = 456_706;
@@ -609,7 +609,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         cx,
     );
     let sample = live(Appearance::Auto, false).view();
-    let mut idle = sample.config.clone();
+    let mut idle = sample.copy_config();
     idle.idle_targets.insert(
         id,
         pagalink_contracts::Target::new("code.example.com", 443)
@@ -840,13 +840,13 @@ pub fn run() -> pagalink_contracts::Result<()> {
     let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);
-    let opening = Rc::new(Cell::new(false));
+    let opening = Rc::new(Cell::new(None));
     let reopened = client.clone();
     let pending = opening.clone();
-    app.on_reopen(move |cx| show(cx, reopened.clone(), pending.clone()));
+    app.on_reopen(move |cx| show(cx, reopened.clone(), pending.clone(), Destination::Main));
     app.run(move |cx| {
         gpui_kit::init(cx);
-        let tray = Tray::new(client.wake_sender());
+        let mut tray = Tray::new(&client);
         let tray_ok = tray.is_some();
         let mut appearance = client.view().config.appearance;
         apply_appearance(appearance, cx);
@@ -869,7 +869,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
         .detach();
         let c = client.clone();
         let pending = opening.clone();
-        cx.on_action(move |_: &ShowMain, cx| show(cx, c.clone(), pending.clone()));
+        cx.on_action(move |_: &ShowMain, cx| show(cx, c.clone(), pending.clone(), Destination::Main));
         cx.on_action(|_: &CloseMain, cx| {
             if let Some(w) = cx.windows().first() {
                 let _ = w.update(cx, |_, window, _| window.remove_window());
@@ -888,16 +888,22 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 MenuItem::action("退出 PagaLink", Quit),
             ],
         }]);
-        if !tray_ok {
-            let fallback = client.clone();
-            cx.on_window_closed(move |cx, _| {
-                if cx.windows().is_empty() {
-                    fallback.quit();
-                }
-            })
-            .detach();
-        }
-        show(cx, client.clone(), opening.clone());
+        let fallback = client.clone();
+        cx.on_window_closed(move |cx, _| {
+            if !cx.windows().is_empty() {
+                return;
+            }
+            if !tray_ok {
+                fallback.quit();
+                return;
+            }
+            // Only closing the last window enters tray mode. Minimizing the
+            // window or switching to another application keeps the Dock icon.
+            #[cfg(target_os = "macos")]
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        })
+        .detach();
+        show(cx, client.clone(), opening.clone(), Destination::Main);
         let updates = client.updates();
         cx.spawn(async move |cx| {
             let start = Instant::now();
@@ -919,10 +925,11 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 };
                 let ticked = wait_signal(&updates, timer).await;
                 let view = client.view();
-                let reveal = tray.as_ref().is_some_and(|t| t.poll(&client))
-                    || view.node_question.as_ref().is_some_and(|q| {
+                let reveal = tray.as_mut().and_then(|t| t.poll(&client, &view)).or_else(|| {
+                    view.node_question.as_ref().filter(|q| {
                         last_view.node_question.as_ref().map(|old| old.id) != Some(q.id)
-                    });
+                    }).map(|_| Destination::Main)
+                });
                 let done = cx.update(|cx| {
                     if view.stopped {
                         if let Some(count) = smoke {
@@ -951,10 +958,10 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         close_started = true;
                     } else if verify_reopen && close_started && !reopened && cx.windows().is_empty() {
                         reopened = true;
-                        show(cx, client.clone(), opening.clone());
+                        show(cx, client.clone(), opening.clone(), Destination::Main);
                         let _ = client.send(Action::ReadPluginVersions);
-                    } else if reveal {
-                        show(cx, client.clone(), opening.clone());
+                    } else if let Some(destination) = reveal {
+                        show(cx, client.clone(), opening.clone(), destination);
                     }
                     if verify_reopen && reopened && !verifying
                         && view.plugins.read_at.is_some() && let Some(pair) = view.demo_pair() {
@@ -1040,17 +1047,38 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
     set_theme(dark, cx);
 }
 
-fn show(cx: &mut App, client: Client, opening: Rc<Cell<bool>>) {
+fn show(
+    cx: &mut App,
+    client: Client,
+    opening: Rc<Cell<Option<Destination>>>,
+    destination: Destination,
+) {
+    if opening.get().is_some() {
+        if destination != Destination::Main {
+            opening.set(Some(destination));
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if cx.windows().is_empty() {
+        cx.set_activation_policy(ActivationPolicy::Regular);
+    }
     if !preview() {
         cx.activate(true);
     }
     if let Some(handle) = cx.windows().first().copied() {
-        let _ = handle.update(cx, |_, w, _| w.activate_window());
+        let _ = handle.update(cx, |root, w, cx| {
+            w.activate_window();
+            if destination != Destination::Main
+                && let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(dashboard) = root.read(cx).view().clone().downcast::<Dashboard>()
+            {
+                dashboard.update(cx, |d, cx| d.open_from_tray(destination, w, cx));
+            }
+        });
         return;
     }
-    if opening.replace(true) {
-        return;
-    }
+    opening.set(Some(destination));
     apply_appearance(client.view().config.appearance, cx);
     let options = WindowOptions {
         show: !preview(),
@@ -1071,8 +1099,13 @@ fn show(cx: &mut App, client: Client, opening: Rc<Cell<bool>>) {
         }),
         ..Default::default()
     };
+    let pending = opening.clone();
     let result = gpui_kit::open_window(options, cx, move |w, cx| {
-        cx.new(|cx| Dashboard::new(client, w, cx))
+        cx.new(|cx| {
+            let mut dashboard = Dashboard::new(client, w, cx);
+            dashboard.open_from_tray(pending.take().unwrap_or(Destination::Main), w, cx);
+            dashboard
+        })
     });
     cx.spawn(async move |cx| {
         let opened = result.await;
@@ -1083,7 +1116,6 @@ fn show(cx: &mut App, client: Client, opening: Rc<Cell<bool>>) {
             cx.update(|cx| cx.set_global(DemoRoot(d.clone())));
         }
         let ok = opened.is_ok();
-        opening.set(false);
         if !ok {
             cx.update(|cx| cx.quit());
         }

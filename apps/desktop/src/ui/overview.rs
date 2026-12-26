@@ -137,7 +137,7 @@ impl Dashboard {
                 .child(header(
                     "连接概览",
                     if count == 0 {
-                        "添加项目后，可在这里管理 VPN 和网络入口。".into()
+                        "添加 VPN 后，可在这里管理连接和网络入口。".into()
                     } else {
                         format!("{online} 个 VPN 在线，共 {count} 个连接")
                     },
@@ -177,7 +177,7 @@ impl Dashboard {
                                 .mt(px(10.))
                                 .child(title("在一个窗口连接多个内网", 19., c.ink))
                                 .child(text(
-                                    "每个项目独立登录，按域名、IP 和端口分配流量。",
+                                    "每个 VPN 独立登录，按域名、IP 和端口分配流量。",
                                     14.,
                                     c.sub,
                                 )),
@@ -273,9 +273,10 @@ impl Dashboard {
         } else {
             format!("连接所选 ({})", self.selected.len())
         };
-        let mut section = card(c).gap(px(12.)).child(
+        let mut section = card(c).gap_0().child(
             row()
-                .child(title("项目连接", 16., c.ink))
+                .mb(px(12.))
+                .child(title("VPN 连接", 16., c.ink))
                 .child(btn(
                     cx,
                     c,
@@ -315,7 +316,7 @@ impl Dashboard {
                         }),
                 ),
         );
-        for p in &v.config.profiles {
+        for (index, p) in v.config.profiles.iter().enumerate() {
             let id = p.id;
             let phase = v.phase(id);
             let problem = v.connection_error(id);
@@ -357,6 +358,22 @@ impl Dashboard {
             } else {
                 "square"
             };
+            let identity = row()
+                .id(SharedString::from(format!("detail{id}")))
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .gap(px(9.))
+                .when(count > 1, |r| r.child(order::grip(c)))
+                .child(profile_icon(p, c))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0()
+                        .child(title(p.alias.clone(), 15., c.ink).truncate())
+                        .child(text(detail, 12., detail_color).truncate()),
+                );
             let mut r = row()
                 .w_full()
                 .gap(px(11.))
@@ -380,21 +397,7 @@ impl Dashboard {
                         },
                     ))
                 })
-                .child(profile_icon(p, c))
-                .child(
-                    col()
-                        .id(SharedString::from(format!("detail{id}")))
-                        .cursor_pointer()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0()
-                        .child(title(p.alias.clone(), 15., c.ink).truncate())
-                        .child(text(detail, 12., detail_color).truncate())
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.go(Page::Details(id), w, cx);
-                            cx.notify();
-                        })),
-                )
+                .child(order::source(identity, v, index, c, cx))
                 .child(status_badge(v, id, c).mr(px(8.)));
             let action = if phase == Phase::Waiting {
                 "去验证"
@@ -434,7 +437,15 @@ impl Dashboard {
                     Style::Link,
                     move |s, w, cx| s.go(Page::Details(id), w, cx),
                 ));
-            section = section.child(line(c)).child(r);
+            // Include the whitespace beside the divider in the drop target.
+            let slot = div()
+                .w_full()
+                .pt(px(12.))
+                .when(index + 1 < count, |d| d.pb(px(12.)))
+                .child(r);
+            section = section
+                .child(line(c))
+                .child(order::target(slot, id, index, c, cx));
         }
         column.child(section)
     }
@@ -473,7 +484,7 @@ impl Dashboard {
                 label,
                 Style::Segment(v.config.appearance == mode),
                 move |s, _, _| {
-                    let mut cfg = s.client.view().config.clone();
+                    let mut cfg = s.client.view().copy_config();
                     if cfg.appearance != mode {
                         cfg.appearance = mode;
                         s.save(cfg, Page::Preferences);
@@ -523,7 +534,7 @@ impl Dashboard {
                         if enabled { "已开启" } else { "已关闭" },
                         if enabled { Style::On } else { Style::Normal },
                         move |s, _, _| {
-                            let mut cfg = s.client.view().config.clone();
+                            let mut cfg = s.client.view().copy_config();
                             cfg.forbid_forward = !enabled;
                             if cfg.forbid_forward {
                                 for e in &mut cfg.entries {
@@ -539,7 +550,7 @@ impl Dashboard {
         panel = panel.child(prefs);
         let mut creds = card(c).child(title("登录凭据", 16., c.ink)).child(subtitle(
             if cfg!(target_os = "macos") {
-                "各项目的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
+                "各 VPN 的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
             } else {
                 "按登录时的选择保存密码、访问令牌或会话。Tailscale 登录后自动保存设备身份。不会保存验证码或预授权密钥。"
             },
@@ -590,8 +601,9 @@ impl Dashboard {
                         |s, _, cx| s.copy(s.client.view().report(), cx),
                     )),
             )
+            .child(subtitle("仅本机预览显示 VPN 名称，复制时会替换为编号。", c))
             .child(
-                text(v.report(), 13., c.sub)
+                text(v.report_preview(), 13., c.sub)
                     .font_family(mono_font())
                     .rounded(px(8.))
                     .border_1()

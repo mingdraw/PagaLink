@@ -249,7 +249,7 @@ impl Journal {
                     let reason = if replacement.is_some() {
                         "已更换网关或协议"
                     } else {
-                        "项目已移除"
+                        "VPN 已移除"
                     };
                     let disconnected = if old.phase(profile.id).active() {
                         "已断开连接  "
@@ -408,7 +408,7 @@ mod tests {
         a.protocol = Protocol::ATrust;
         b.protocol = Protocol::EasyConnect;
         let ids = (a.id, b.id);
-        view.config.profiles.extend([a, b]);
+        view.config_mut().profiles.extend([a, b]);
         (view, ids.0, ids.1)
     }
 
@@ -433,7 +433,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut view, a, b) = fixture(dir.path());
-        let p = &mut view.config.profiles[0];
+        let p = &mut view.config_mut().profiles[0];
         p.protocol = Protocol::Tailscale;
         p.realm.clear();
         p.options = ConnectionOptions::Tailnet {
@@ -531,7 +531,7 @@ mod tests {
         assert!(!second.contains("HTTP 200") && !second.contains("aTrust"));
         let mut renamed = view.clone();
         renamed.version += 1;
-        renamed.config.profiles[0].alias = "other".into();
+        renamed.config_mut().profiles[0].alias = "other".into();
         assert!(!journal.update(&view, &renamed, at + 5));
         assert_eq!(read(&file_a), first);
         journal.pending = Some((
@@ -567,21 +567,21 @@ mod tests {
         let first = day_file(&original, a, at);
         let mut next = original.clone();
         next.version += 1;
-        next.config.profiles[0].gateway = "https://INTERNAL.example:443/".into();
+        next.config_mut().profiles[0].gateway = "https://INTERNAL.example:443/".into();
         assert_eq!(first, day_file(&next, a, at));
-        next.config.profiles[0].gateway = "https://other.example".into();
+        next.config_mut().profiles[0].gateway = "https://other.example".into();
         let second = day_file(&next, a, at);
         assert_ne!(first, second);
         assert!(!journal.update(&original, &next, at + 1));
         let mut removed = next.clone();
         removed.version += 1;
         removed.sessions.remove(&a);
-        removed.config.profiles.remove(0);
+        removed.config_mut().profiles.remove(0);
         assert!(!journal.update(&next, &removed, at + 2));
         let old_text = fs::read_to_string(&first).unwrap();
         let new_text = fs::read_to_string(&second).unwrap();
-        assert!(old_text.contains("已更换网关或协议") && !old_text.contains("项目已移除"));
-        assert!(new_text.contains("已断开连接  项目已移除") && !new_text.contains("other.example"));
+        assert!(old_text.contains("已更换网关或协议") && !old_text.contains("VPN 已移除"));
+        assert!(new_text.contains("已断开连接  VPN 已移除") && !new_text.contains("other.example"));
     }
 
     #[test]
@@ -593,7 +593,7 @@ mod tests {
         assert!(!journal.update(&View::default(), &view, first));
         let old_b = day_file(&view, b, first);
         let old = view.clone();
-        view.config.profiles.pop();
+        view.config_mut().profiles.pop();
         view.version += 1;
         assert!(!journal.update(&old, &view, first + 1));
         let unrelated = view.log_root.join("other");

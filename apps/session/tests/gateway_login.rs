@@ -180,14 +180,17 @@ impl Gateway {
         };
         assert_eq!(values("clientType"), ["SDPClient"]);
         assert!(values("skipSecondaryAuth").is_empty());
+        let custom_answer = path == atrust_sms::CUSTOM && values("action") == ["checkcustomcode"];
         if path == atrust_sms::SEND {
             assert_eq!(values("action"), ["sendsms"]);
-            assert!(values("code").is_empty() && values("skipSecondaryAuth").is_empty());
+            assert!(values("code").is_empty());
             if !values("authId").is_empty() {
                 assert_eq!(values("authId"), ["sms-fixture"]);
                 assert_eq!(values("isPrevEffect"), ["0"]);
                 assert_eq!(values("taskId"), [""]);
             }
+        } else if path == "POST /passport/v1/auth/sms" {
+            assert_eq!(values("action"), ["checkcode"]);
         } else if path == atrust_sms::CUSTOM {
             assert!(matches!(
                 values("action").as_slice(),
@@ -237,9 +240,9 @@ impl Gateway {
         reader.read_exact(&mut body).await.unwrap();
         if path == PASSWORD_PATH {
             let answer: Value = serde_json::from_slice(&body).unwrap();
-            assert!(answer.get("skipSecondaryAuth").is_none());
+            assert_eq!(answer["skipSecondaryAuth"], "1");
             assert_eq!(answer["rememberPwd"], "0");
-        } else if !matches!(path, atrust_sms::CUSTOM | "POST /passport/v1/auth/sms") {
+        } else if !custom_answer && path != "POST /passport/v1/auth/sms" {
             assert!(!String::from_utf8_lossy(&body).contains("skipSecondaryAuth"));
         }
         let mut stream = reader.into_inner().into_inner();
@@ -621,7 +624,7 @@ async fn t02_atrust_sends_configured_login_to_https_not_the_local_proxy_name() {
 }
 
 #[tokio::test]
-async fn atrust_password_and_graphic_answers_never_request_terminal_trust() {
+async fn atrust_password_and_graphic_answers_request_terminal_trust() {
     let gateway = Gateway::new().await;
     let config = LOGIN_CONFIG.as_str();
     for graphic in [false, true] {
@@ -696,7 +699,7 @@ async fn atrust_terminal_replies_are_distinct_from_success_and_sms_dispatch() {
 }
 
 #[tokio::test]
-async fn atrust_sms_does_not_request_trust_and_approval_is_not_login() {
+async fn atrust_sms_requests_terminal_trust_but_approval_is_not_login() {
     let gateway = Gateway::new().await;
     let config = LOGIN_CONFIG.as_str();
     let profile = Profile {
@@ -785,7 +788,7 @@ async fn atrust_sms_does_not_request_trust_and_approval_is_not_login() {
                 .await;
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["customCode"], "123456");
-            assert_eq!(body["skipSecondaryAuth"], "0");
+            assert_eq!(body["skipSecondaryAuth"], "1");
             let Some(issue) = issue else {
                 let saved = finish_terminal_login(&gateway, id, child, input, output, LoginPath::SmsVerified).await;
                 retry_terminal_login(&gateway, &profile, saved).await;

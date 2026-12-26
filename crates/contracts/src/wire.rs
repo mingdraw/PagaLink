@@ -1,7 +1,7 @@
 //! Private framed protocol over inherited stdin and stdout. No shell, service or management port.
 use crate::{
-    Fault, GatewayCertificate, NodeCertificate, Phase, PluginInfo, Profile, Protocol, Resource,
-    Result, Secret, Target, Uuid,
+    Fault, GatewayCertificate, Grants, NodeCertificate, Phase, PluginInfo, Profile, Protocol,
+    Resource, Result, Secret, Target, Uuid,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -140,7 +140,7 @@ pub struct Snapshot {
     pub revision: u64,
     /// Last controller refresh request covered by this health + policy read.
     pub refresh_epoch: u64,
-    pub resources: Vec<Resource>,
+    pub resources: Grants,
 }
 impl Snapshot {
     pub fn validate(&self) -> Result<()> {
@@ -155,13 +155,7 @@ impl Snapshot {
         Ok(())
     }
     pub fn allows(&self, target: &Target) -> bool {
-        if !target.valid() {
-            return false;
-        }
-        let ip = target.host.parse::<std::net::Ipv4Addr>().ok();
-        self.resources.iter().any(|r| {
-            (r.first..=r.last).contains(&target.port) && r.pattern.matches_with_ip(&target.host, ip)
-        })
+        self.resources.allows(target)
     }
 }
 
@@ -322,8 +316,10 @@ impl Message {
     }
 }
 
-const FRAME_BUF_SHRINK_AT: usize = 64 * 1024;
 const FRAME_BUF_DEFAULT_CAP: usize = CHUNK + 64;
+// A three-frame batch can grow the initial allocation twice. Retain that
+// capacity including the envelopes, also after a large policy was recycled.
+const FRAME_BUF_SHRINK_AT: usize = 4 * FRAME_BUF_DEFAULT_CAP;
 
 /// Reusable scratch buffer for framed IPC. Zeroized on drop and immediately
 /// after sensitive messages or errors; oversized buffers shrink back down.
@@ -334,9 +330,14 @@ impl FrameBuf {
         Self(Zeroizing::new(Vec::with_capacity(cap)))
     }
 
-    fn shrink_if_large(&mut self) {
-        if self.0.capacity() > FRAME_BUF_SHRINK_AT {
+    fn recycle(&mut self, mut buf: Zeroizing<Vec<u8>>, sensitive: bool) {
+        if buf.capacity() > FRAME_BUF_SHRINK_AT {
             *self = Self::with_capacity(FRAME_BUF_DEFAULT_CAP);
+        } else {
+            if sensitive {
+                buf.zeroize();
+            }
+            self.0 = buf;
         }
     }
 }
@@ -344,34 +345,6 @@ impl FrameBuf {
 impl Default for FrameBuf {
     fn default() -> Self {
         Self::with_capacity(FRAME_BUF_DEFAULT_CAP)
-    }
-}
-
-struct VecFlavor<'a>(&'a mut Vec<u8>);
-
-impl postcard::ser_flavors::Flavor for VecFlavor<'_> {
-    type Output = ();
-
-    #[inline]
-    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-        if self.0.len().saturating_add(data.len()) > 4 + MAX_FRAME {
-            return Err(postcard::Error::SerializeBufferFull);
-        }
-        self.0.extend_from_slice(data);
-        Ok(())
-    }
-
-    #[inline]
-    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-        if self.0.len() >= 4 + MAX_FRAME {
-            return Err(postcard::Error::SerializeBufferFull);
-        }
-        self.0.push(data);
-        Ok(())
-    }
-
-    fn finalize(self) -> postcard::Result<Self::Output> {
-        Ok(())
     }
 }
 
@@ -422,58 +395,79 @@ impl Frame {
         if !(1..=MAX_FRAME).contains(&len) {
             return Err(Fault::Protocol);
         }
-        scratch.0.resize(len, 0);
-        if let Err(err) = input.read_exact(&mut scratch.0).await {
-            scratch.0.zeroize();
-            scratch.shrink_if_large();
-            return Err(err.into());
-        }
-        let parsed = postcard::take_from_bytes::<Self>(&scratch.0)
-            .map_err(|_| Fault::Protocol)
-            .and_then(|(frame, rest)| {
-                if !rest.is_empty()
-                    || frame.version != version
-                    || frame.session.generation == 0
-                    || frame.session.boot.is_nil()
-                    || frame.session.profile.is_nil()
-                {
-                    Err(Fault::Protocol)
-                } else {
-                    Ok(frame)
-                }
-            });
-        if parsed.as_ref().is_err() || parsed.as_ref().is_ok_and(|f| f.msg.is_sensitive()) {
-            scratch.0.zeroize();
-        }
-        scratch.shrink_if_large();
-        parsed
+        // Keep the zeroizing owner in the future so an error or cancellation
+        // erases partially received data before the caller can reuse scratch.
+        let mut buf = std::mem::take(&mut scratch.0);
+        buf.resize(len, 0);
+        input.read_exact(&mut buf).await?;
+        let parsed = Self::decode(&buf, version)?;
+        scratch.recycle(buf, parsed.msg.is_sensitive());
+        Ok(parsed)
     }
-    fn encode_into(&self, buf: &mut Vec<u8>) -> Result<()> {
-        buf.clear();
-        buf.extend_from_slice(&[0; 4]);
-        postcard::serialize_with_flavor(self, VecFlavor(buf)).map_err(|_| Fault::Protocol)?;
-        let payload = buf.len() - 4;
-        if !(1..=MAX_FRAME).contains(&payload) {
+    fn decode(bytes: &[u8], version: u16) -> Result<Self> {
+        let (frame, rest) =
+            postcard::take_from_bytes::<Self>(bytes).map_err(|_| Fault::Protocol)?;
+        if !rest.is_empty()
+            || frame.version != version
+            || frame.session.generation == 0
+            || frame.session.boot.is_nil()
+            || frame.session.profile.is_nil()
+        {
             return Err(Fault::Protocol);
         }
-        buf[..4].copy_from_slice(&(payload as u32).to_be_bytes());
-        Ok(())
+        Ok(frame)
+    }
+    fn append_to(&self, buf: &mut Vec<u8>, start: usize) -> Result<usize> {
+        // Size counts byte slices without visiting each byte. Grow before
+        // encoding any secret and reuse initialized storage between batches.
+        let len = postcard::experimental::serialized_size(self).map_err(|_| Fault::Protocol)?;
+        if !(1..=MAX_FRAME).contains(&len) {
+            return Err(Fault::Protocol);
+        }
+        let end = start + 4 + len;
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        let encoded =
+            postcard::to_slice(self, &mut buf[start + 4..end]).map_err(|_| Fault::Protocol)?;
+        if encoded.len() != len {
+            return Err(Fault::Protocol);
+        }
+        Ok(end)
     }
     pub async fn write_buffered(
         &self,
         out: &mut (impl AsyncWrite + Unpin),
         scratch: &mut FrameBuf,
     ) -> Result<()> {
-        let encoded = self.encode_into(&mut scratch.0);
-        let result = match encoded {
-            Ok(()) => out.write_all(&scratch.0).await.map_err(Fault::from),
-            Err(err) => Err(err),
-        };
-        if self.msg.is_sensitive() || result.is_err() {
-            scratch.0.zeroize();
+        self.write_batch(out, scratch, || Ok(None)).await
+    }
+    /// Encode queued frames directly into one write. Never wait for a batch
+    /// to fill, and erase sensitive data before collecting another batch.
+    pub async fn write_batch(
+        &self,
+        out: &mut (impl AsyncWrite + Unpin),
+        scratch: &mut FrameBuf,
+        mut next: impl FnMut() -> Result<Option<Frame>>,
+    ) -> Result<()> {
+        let mut buf = std::mem::take(&mut scratch.0);
+        let mut sensitive = self.msg.is_sensitive();
+        let mut end = self.append_to(&mut buf, 0)?;
+        for _ in 1..16 {
+            if sensitive || end >= 3 * CHUNK {
+                break;
+            }
+            let Some(frame) = next()? else { break };
+            if frame.session != self.session || frame.version != self.version {
+                return Err(Fault::Protocol);
+            }
+            sensitive = frame.msg.is_sensitive();
+            end = frame.append_to(&mut buf, end)?;
         }
-        scratch.shrink_if_large();
-        result
+        out.write_all(&buf[..end]).await?;
+        scratch.recycle(buf, sensitive);
+        Ok(())
     }
     pub async fn write(&self, out: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let mut scratch = FrameBuf::default();

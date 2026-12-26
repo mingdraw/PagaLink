@@ -285,7 +285,7 @@ fn auth_step_from_data(data: AuthStepData) -> AuthStep {
         data.next_service_list
             .iter()
             .find(|item| item.auth_type == service)
-            .or_else(|| match data.next_service_list.as_slice() {
+            .or(match data.next_service_list.as_slice() {
                 [only] if only.auth_type.is_empty() => Some(only),
                 _ => None,
             })
@@ -1079,10 +1079,19 @@ impl AuthSession {
             "password": hex::encode(cipher),
             "rememberPwd": "0"
         });
-        Ok(Self::login_answer(payload, captcha))
+        Ok(self.login_answer(payload, captcha))
     }
 
-    fn login_answer(mut payload: Value, captcha: &str) -> String {
+    // A request for future recognition, never proof of binding or completion
+    // of the current challenge. Keep it out of queries and SMS dispatch.
+    fn terminal_trust_request(&self) -> Option<&'static str> {
+        self.config.request_terminal_trust.then_some("1")
+    }
+
+    fn login_answer(&self, mut payload: Value, captcha: &str) -> String {
+        if let Some(request) = self.terminal_trust_request() {
+            payload["skipSecondaryAuth"] = json!(request);
+        }
         if !captcha.is_empty() {
             payload["graphCheckCode"] = json!(captcha);
         }
@@ -1151,7 +1160,7 @@ impl AuthSession {
             .header("x-csrf-token", &self.csrf_token)
             .header("x-sdp-env", &self.env)
             .header("x-sdp-traceid", self.trace_id())
-            .body(Self::login_answer(payload, captcha))
+            .body(self.login_answer(payload, captcha))
             .send()?;
         self.record_response_cookies(&resp, self.config.retain_login_cookies);
         let reply: SmsResponse = auth_reply(resp)?;
@@ -1241,8 +1250,8 @@ impl AuthSession {
             }
             qp.append_pair("action", "checkcode");
         }
-        // Both SMS encodings use the explicit negative value for this option.
-        let skip = "0";
+        // Unlike primary login, SMS answers have an explicit negative value.
+        let skip = self.terminal_trust_request().unwrap_or("0");
         let resp = if step.sms_mode == Some(SmsMode::WithoutAuthId) {
             let payload = [("code", code), ("skipSecondaryAuth", skip)];
             self.client
@@ -1311,7 +1320,7 @@ impl AuthSession {
         let payload = json!({
             "isPrevEffect": false,
             "customCode": code,
-            "skipSecondaryAuth": "0",
+            "skipSecondaryAuth": self.terminal_trust_request().unwrap_or("0"),
             "taskId": ""
         });
         let resp = self
@@ -1720,12 +1729,12 @@ fn validate_client_resource_response(status: StatusCode, body: &[u8]) -> AtrResu
         &["message", "Message", "msg", "error", "errorMessage"],
     )
     .unwrap_or("empty error message");
-    if let Some(code) = code {
-        if code != 0 {
-            return Err(AtrError::Unauthorized(format!(
-                "clientResource failed: code {code}: {message}"
-            )));
-        }
+    if let Some(code) = code
+        && code != 0
+    {
+        return Err(AtrError::Unauthorized(format!(
+            "clientResource failed: code {code}: {message}"
+        )));
     }
     if payload.get("success").and_then(Value::as_bool) == Some(false) {
         return Err(AtrError::Unauthorized(format!(
@@ -1828,6 +1837,27 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_request_is_independent_of_cookie_retention_and_survives_password_retry() {
+        let mut auth = test_auth_session();
+        for retain in [false, true] {
+            auth.config.retain_login_cookies = retain;
+            for request in [false, true] {
+                auth.config.request_terminal_trust = request;
+                let retry = auth.password_retry().unwrap();
+                let body = retry.login_answer(json!({"code":"fixture"}), "fixture-graphic");
+                let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(answer["code"], "fixture");
+                assert_eq!(answer["graphCheckCode"], "fixture-graphic");
+                assert_eq!(
+                    answer.get("skipSecondaryAuth"),
+                    request.then_some(&json!("1"))
+                );
+                assert_eq!(retry.config.retain_login_cookies, retain);
+            }
+        }
     }
 
     #[test]

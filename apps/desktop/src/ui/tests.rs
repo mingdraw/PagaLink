@@ -58,6 +58,7 @@ fn shipping_assets_include_every_navigation_and_action_icon() {
         "folder",
         "folder-open",
         "globe",
+        "grip-vertical",
         "info",
         "key-round",
         "layout-dashboard",
@@ -135,6 +136,136 @@ fn apply(client: &Client, rx: &Receiver<Action>, window: &mut Window, cx: &mut A
     window.render_frame(cx);
 }
 
+#[gpui_kit::test]
+fn dragging_either_list_updates_both_without_opening_details_or_resetting_forms(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    let mut store = pagalink_platform::Store::open(&dir).unwrap();
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    config.profiles[1].alias = config.profiles[0].alias.clone();
+    store.save(&config).unwrap();
+    let mut backend = crate::backend::Backend::start(store, Some(temp), &dir).unwrap();
+    let client = backend.client.clone();
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(size(px(1080.), px(880.)), |w, cx| {
+        let content = cx.new(|cx| Dashboard::new(client.clone(), w, cx));
+        Root::new(content, w, cx)
+    });
+    let nav = |id| SharedString::from(format!("vpn-{id}"));
+    let home = |id| SharedString::from(format!("detail{id}"));
+    let wait_for = |first| {
+        let start = std::time::Instant::now();
+        while client.view().config.profiles[0].id != first {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "drop did not take effect"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("check{a}")), cx);
+        w.drag_to(home(a), home(b), cx);
+        wait_for(b);
+        w.render_frame(cx);
+        assert!(w.find(nav(b)).bounds().top() < w.find(nav(a)).bounds().top());
+        assert!(w.find(home(b)).bounds().top() < w.find(home(a)).bounds().top());
+        assert_eq!(w.find("all-on").label(), Some("连接所选 (1)"));
+        w.drag_to(nav(a), nav(b), cx);
+        wait_for(a);
+        w.render_frame(cx);
+        assert!(w.find(nav(a)).bounds().top() < w.find(nav(b)).bounds().top());
+        assert!(w.find(home(a)).bounds().top() < w.find(home(b)).bounds().top());
+        w.click("add", cx);
+        w.click("VPN 名称", cx);
+        w.input("未保存的名称", cx);
+        w.drag_to(nav(b), nav(a), cx);
+        wait_for(b);
+        w.render_frame(cx);
+        assert_eq!(w.find("VPN 名称").value(), Some("未保存的名称"));
+        assert_eq!(client.view().version, 0);
+        w.click(nav(a), cx);
+        assert!(w.find("edit").visible());
+    })
+    .unwrap();
+    backend.join();
+}
+
+#[gpui_kit::test]
+fn tray_destinations_reuse_the_login_flow_and_ignore_stale_connections(cx: &mut TestAppContext) {
+    use super::Page;
+    use crate::tray::Destination;
+    let mut config = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut config);
+    mount(cx, 1080., 800., config, |w, client, rx, cx| {
+        let main = w
+            .root::<Root>()
+            .flatten()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Dashboard>()
+            .unwrap();
+        let mut open = |request| {
+            main.update(cx, |s, cx| s.open_from_tray(request, w, cx));
+            w.render_frame(cx);
+            main.read(cx).page
+        };
+        assert!(open(Destination::Page(Page::Preferences)) == Page::Preferences);
+        assert!(open(Destination::Page(Page::Details(a))) == Page::Details(a));
+        assert!(open(Destination::Connect(b, 0)) == Page::Login(b));
+        client.test_resumable(a, true);
+        assert!(open(Destination::Connect(a, 0)) == Page::Login(b));
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Start { profile, password: None, .. }) if profile == a)
+        );
+        assert!(open(Destination::Page(Page::Diagnose)) == Page::Diagnose);
+        assert!(open(Destination::Connect(a, 1)) == Page::Diagnose);
+        assert!(open(Destination::Page(Page::Details(Uuid::new_v4()))) == Page::Diagnose);
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn long_lists_scroll_at_their_own_edges_only(cx: &mut TestAppContext) {
+    use super::order::scroll_edge;
+    use gpui_kit::point;
+    let config = Settings {
+        profiles: (0..12).map(|i| Profile::demo(i % 2 == 0)).collect(),
+        ..Default::default()
+    };
+    mount(cx, 860., 600., config, |w, _, rx, cx| {
+        let main = w
+            .root::<Root>()
+            .flatten()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Dashboard>()
+            .unwrap();
+        let d = main.read(cx);
+        for (list, other) in [(&d.nav_scroll, &d.scroll), (&d.scroll, &d.nav_scroll)] {
+            let bounds = list.bounds();
+            let top = point(bounds.center().x, bounds.top() + px(1.));
+            let bottom = point(bounds.center().x, bounds.bottom() - px(1.));
+            assert!(!scroll_edge(list, top));
+            assert!(!scroll_edge(list, bounds.center()));
+            assert!(!scroll_edge(other, bottom));
+            assert!(scroll_edge(list, bottom));
+            assert!(list.offset().y < px(0.));
+            assert!(scroll_edge(list, top));
+            assert_eq!(list.offset().y, px(0.));
+        }
+        assert!(rx.is_empty());
+    });
+}
+
 fn expect_problem(w: &mut Window, cx: &mut App, field: &'static str, message: &str) {
     w.simulate_next_frame(cx);
     w.render_frame(cx);
@@ -159,7 +290,7 @@ fn report_the_first_problem_next_to_its_editor_without_losing_other_values(
     })
     .unwrap();
     for (field, message, answer) in [
-        ("项目名称", "请输入项目名称", "研发环境"),
+        ("VPN 名称", "请输入 VPN 名称", "研发环境"),
         ("网关地址", "请输入网关地址", "https://vpn.example"),
     ] {
         cx.update_window(window, |_, w, cx| {
@@ -220,7 +351,7 @@ fn scrolled_edit_reveals_the_missing_name_and_preserves_gateway_and_account(
         w.click("edit", cx);
         w.press("cmd-a", cx);
         w.press("backspace", cx);
-        assert_eq!(w.find("项目名称").value(), Some(""));
+        assert_eq!(w.find("VPN 名称").value(), Some(""));
         w.click("网关地址", cx);
         w.scroll(
             "网关地址",
@@ -230,9 +361,9 @@ fn scrolled_edit_reveals_the_missing_name_and_preserves_gateway_and_account(
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         // The label above this input has scrolled beyond the viewport.
-        assert!(w.find("项目名称").bounds().top() < px(24.));
+        assert!(w.find("VPN 名称").bounds().top() < px(24.));
         w.click("save-edit", cx);
-        expect_problem(w, cx, "项目名称", "请输入项目名称");
+        expect_problem(w, cx, "VPN 名称", "请输入 VPN 名称");
         assert!(w.find("field-error").bounds().top() >= px(0.));
         assert!(w.try_find("登录账号").is_none());
         assert_eq!(w.find("网关地址").value(), Some("https://vpn.example"));
@@ -404,7 +535,7 @@ fn plugin_inventory_counts_parallel_profiles_and_compares_live_versions(cx: &mut
         w.click("blocks", cx);
         assert_eq!(
             w.find("plugin-atrust").label(),
-            Some("aTrust · 2.0.1 · IPC 21 · 2 / 2 · 可用 · 在线项目仍在使用 1.9.0 · IPC 20")
+            Some("aTrust · 2.0.1 · IPC 21 · 2 / 2 · 可用 · 在线 VPN 仍在使用 1.9.0 · IPC 20")
         );
         let mut previous = ready_status(profiles[1].id, 1, vec![]);
         previous.plugin_version = Some(plugin_build("2.0.1", BASELINE));
@@ -414,7 +545,7 @@ fn plugin_inventory_counts_parallel_profiles_and_compares_live_versions(cx: &mut
             w.find("plugin-atrust")
                 .label()
                 .unwrap()
-                .ends_with("在线项目仍在使用 2.0.1 · IPC 20")
+                .ends_with("在线 VPN 仍在使用 2.0.1 · IPC 20")
         );
         assert!(
             client
@@ -440,7 +571,7 @@ fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut Tes
     for (width, height, wraps) in [(860., 600., true), (1080., 725., false)] {
         mount(cx, width, height, Settings::default(), |w, _, rx, cx| {
             w.click("first", cx);
-            let name = w.find("项目名称").bounds();
+            let name = w.find("VPN 名称").bounds();
             let first = w.find("aTrust").bounds();
             let last = w.find("PagaGateway").bounds();
             assert!(name.bottom() < first.top());
@@ -477,7 +608,7 @@ fn ssl_vpn_editors_roundtrip_group_and_show_only_tls_probe(cx: &mut TestAppConte
             w.click("first", cx);
             w.click(protocol.label(), cx);
             for (key, text) in [
-                ("项目名称", "研发"),
+                ("VPN 名称", "研发"),
                 ("网关地址", "vpn.example.test:8443"),
                 (field, "Staff"),
             ] {
@@ -566,7 +697,7 @@ fn keys_are_only_entered_at_login_and_the_device_or_relay_id_is_read_only(cx: &m
             let relay = mode == "中转";
             let custom = mode == "自建";
             w.click("first", cx);
-            w.click("项目名称", cx);
+            w.click("VPN 名称", cx);
             w.input(mode, cx);
             w.click(if relay { "PagaGateway" } else { "Tailscale" }, cx);
             assert!(w.try_find("login-password").is_none());
@@ -753,7 +884,7 @@ fn add_chinese_profile_and_login_requires_explicit_secret(cx: &mut TestAppContex
         assert!(w.try_find("show-demo").is_none());
         w.click("layout-dashboard", cx);
         w.click("first", cx);
-        let alias = w.find("项目名称").bounds();
+        let alias = w.find("VPN 名称").bounds();
         let gateway = w.find("网关地址").bounds();
         assert!(w.try_find("登录账号").is_none());
         let realm = w.find("认证域（可选）").bounds();
@@ -770,7 +901,7 @@ fn add_chinese_profile_and_login_requires_explicit_secret(cx: &mut TestAppContex
         assert!(w.try_find("skip-node-certificate-check").is_none());
         assert!(w.find("idle-enabled").visible());
         for (field, text) in [
-            ("项目名称", "研发双线"),
+            ("VPN 名称", "研发双线"),
             ("网关地址", "https://VPN.example:8443/"),
         ] {
             w.click(field, cx);
@@ -827,7 +958,7 @@ fn add_chinese_profile_and_login_requires_explicit_secret(cx: &mut TestAppContex
         w.click("connect", cx);
         w.click("login-password", cx);
         w.input("abandoned", cx);
-        let mut changed = view.config.clone();
+        let mut changed = view.copy_config();
         changed.profiles[0].gateway = "replacement.example".into();
         client.apply_test_save(view.version, changed);
         w.render_frame(cx);
@@ -1316,7 +1447,7 @@ fn live_routes_search_all_pages_and_follow_session_changes(cx: &mut TestAppConte
 fn http_origin_round_trips_without_adding_an_explicit_default_port(cx: &mut TestAppContext) {
     mount(cx, 1080., 725., Settings::default(), |w, client, rx, cx| {
         w.click("first", cx);
-        for (field, text) in [("项目名称", "研发"), ("网关地址", "HTTP://VPN.example/")] {
+        for (field, text) in [("VPN 名称", "研发"), ("网关地址", "HTTP://VPN.example/")] {
             w.click(field, cx);
             w.input(text, cx);
         }
@@ -1764,7 +1895,7 @@ fn per_vpn_idle_check_requires_explicit_target_and_can_be_disabled(cx: &mut Test
                 w.click("new", cx);
                 w.click(protocol, cx);
             }
-            w.click("项目名称", cx);
+            w.click("VPN 名称", cx);
             w.input(protocol, cx);
             w.click("网关地址", cx);
             w.input("https://vpn.example", cx);
@@ -1847,7 +1978,7 @@ fn atrust_edit_preserves_device_for_renames_and_rotates_it_for_other_gateways(
 ) {
     mount(cx, 1080., 820., Settings::default(), |w, client, rx, cx| {
         w.click("first", cx);
-        w.click("项目名称", cx);
+        w.click("VPN 名称", cx);
         w.input("first project", cx);
         w.click("网关地址", cx);
         w.input("https://vpn.example", cx);
@@ -1860,7 +1991,7 @@ fn atrust_edit_preserves_device_for_renames_and_rotates_it_for_other_gateways(
         assert_ne!(terminal, original.id);
 
         for (field, value, same_device) in [
-            ("项目名称", "renamed", true),
+            ("VPN 名称", "renamed", true),
             ("网关地址", "https://VPN.example:443/", true),
             ("网关地址", "https://other.example", false),
         ] {
@@ -2008,7 +2139,7 @@ fn login_method_preview_is_scoped_to_one_page_and_never_starts_a_login(cx: &mut 
         assert!(!report.contains("internal-staff") && !report.contains("外部专用入口"));
         w.click("close-methods", cx);
         let reply = lookup(w, cx);
-        let mut config = client.view().config.clone();
+        let mut config = client.view().copy_config();
         config.profiles[0].gateway = "https://changed.example".into();
         client.apply_test_save(0, config);
         w.render_frame(cx);
@@ -2083,7 +2214,7 @@ fn gateway_certificate_requires_review_and_is_revocable_without_a_login(cx: &mut
         w.click("close-methods", cx);
         check(offered.clone(), w, cx);
         w.click("certificate-ack", cx);
-        client.apply_test_save(0, client.view().config.clone());
+        client.apply_test_save(0, client.view().copy_config());
         w.render_frame(cx);
         assert!(w.try_find("trust-certificate").is_none());
         check(offered.clone(), w, cx);
@@ -2098,7 +2229,7 @@ fn gateway_certificate_requires_review_and_is_revocable_without_a_login(cx: &mut
         assert!(!v.report().contains("AB:AB") && !v.report().contains("192.0.2.123"));
         assert!(w.find("certificate-details").visible());
         w.click("edit", cx);
-        w.click("项目名称", cx);
+        w.click("VPN 名称", cx);
         w.input("2", cx);
         let save_after_scroll = |w: &mut Window, cx: &mut App| {
             w.scroll(
@@ -2249,7 +2380,7 @@ fn certificate_dialog_continues_only_the_displayed_login_and_resets_each_time(
         assert!(rx.is_empty());
         w.click("continue-certificate", cx);
         check(&second, CertificateDecision::Remember);
-        let mut config = client.view().config.clone();
+        let mut config = client.view().copy_config();
         config.profiles[0].certificate = Some(second.2);
         client.apply_test_save(0, config);
         finish(a);
@@ -2279,7 +2410,7 @@ fn certificate_dialog_continues_only_the_displayed_login_and_resets_each_time(
         w.click("remember-certificate", cx);
         w.click("continue-certificate", cx);
         check(&other, CertificateDecision::Remember);
-        let mut config = client.view().config.clone();
+        let mut config = client.view().copy_config();
         config.profiles[1].certificate = Some(other.2);
         client.apply_test_save(1, config);
         finish(b);
@@ -2400,7 +2531,7 @@ fn expired_node_dialog_follows_the_live_session_and_is_revocable(cx: &mut TestAp
         w.click("continue-certificate", cx);
         check(c, CertificateDecision::Remember);
         client.test_node_question(None);
-        let mut config = client.view().config.clone();
+        let mut config = client.view().copy_config();
         cert.remember(&mut config.profiles[0].node_certificates);
         client.apply_test_save(0, config);
         state.phase = Phase::Offline;

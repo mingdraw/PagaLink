@@ -1351,15 +1351,16 @@ async fn t10_copy_interactive_slow_consumer_and_priority_control() {
         .await
         .unwrap();
     direct.resources().await.unwrap();
-    let mut raw = direct
+    let mut connection = direct
         .dial_tcp(Target::new(DB, 5432).unwrap())
         .await
-        .unwrap()
-        .stream;
+        .unwrap();
+    let raw = connection.stream();
     let mut hello = [0; b"A 10.0.0.8:5432\n".len()];
     raw.read_exact(&mut hello).await.unwrap();
     assert_eq!(&hello, b"A 10.0.0.8:5432\n");
     let baseline = verify_copy(raw).await;
+    drop(connection);
     direct.shutdown().await;
 
     let started = Instant::now();
