@@ -1,4 +1,7 @@
 /target/
+# Standalone tests of the vendored crate run outside the root workspace.
+/third_party/libreatrust-core/target/
+/third_party/libreatrust-core/Cargo.lock
 /dist/
 .DS_Store
 *.sqlite*
