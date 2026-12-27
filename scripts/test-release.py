@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ import zipfile
 from archives import expected_files, record
 from bundles import pack
 import release_assets as assets
-from release_notes import Release, REPO, notes, previous, summarize, validate
+from release_notes import Release, REPO, log_entries, notes, previous, summarize, validate
 from targets import TARGETS, Target
 
 
@@ -114,6 +115,62 @@ class Releases(unittest.TestCase):
         self.assertNotIn("![", body)
         self.assertNotIn("@someone", body)
         self.assertNotIn("只做测试", body)
+
+    def test_english_types_classify_translated_notes_and_plain_subjects(self):
+        body = summarize([
+            ("feat(tray): show online profiles", "Release-note: 可从托盘查看在线连接。"),
+            ("perf(dns): reuse cached records", "Release-note: 支持缓存命中时复用已有结果。"),
+            ("fix(atrust)!: restore routes after wake", "Release-note: 唤醒后能再次访问 aTrust 资源。"),
+            ("revert: restore the previous tray icon", ""),
+            ("feat: add connection history", "Release-note: fix: 重连后不会丢失历史记录。"),
+            ("chore(release): prepare v0.10.1", ""),
+            ("fix(core): retry only once", "Release-note: skip"),
+        ])
+        self.assertEqual(body, "### 新增功能\n\n- 可从托盘查看在线连接。\n\n"
+                         "### 体验与性能优化\n\n- 支持缓存命中时复用已有结果。\n\n"
+                         "### 问题修复\n\n- 唤醒后能再次访问 aTrust 资源。\n"
+                         "- restore the previous tray icon\n- 重连后不会丢失历史记录。")
+
+    def test_log_searches_releasable_commits_by_range_type_scope_and_text(self):
+        self.git("init", "-q")
+        self.commit("feat(tray): show the menu")
+        self.git("tag", self.app.tag)
+        change = self.commit("fix(atrust): restore routes after wake", "adapters/atrust/src/lib.rs",
+                             "Keep the old session alive.\n\nRelease-note: 唤醒后恢复路由。\nRelease-note: 保留原有连接。")
+        self.commit("fix(easyconnect): retry after wake", "adapters/easyconnect/src/lib.rs",
+                    "更新说明：唤醒后重试。")
+        self.commit("perf(atrust): reuse buffers")
+        self.commit("fix(atrust): skip a duplicate", body="Release-note: skip")
+        self.commit("chore(release): prepare v0.10.1")
+        self.git("tag", "v0.10.1")
+        self.commit("feat(tray): show connection status")
+
+        def query(**filters):
+            return list(log_entries("v0.10.0..v0.10.1", root=self.work, **filters))
+
+        self.assertEqual(len(query()), 3)
+        self.assertEqual(len(query(kind="fix")), 2)
+        self.assertEqual(len(query(scope="aTrust")), 2)
+        self.assertEqual(query(scope="trust"), [])
+        self.assertEqual(query(search="old session"), [])
+        self.assertEqual(query(search="WAKE"), query(search="唤醒"))
+        self.assertEqual(query(kind="fix", scope="atrust", search="连接"), [
+            f"{self.git('rev-parse', '--short', change)} fix(atrust): restore routes after wake\n"
+            "    唤醒后恢复路由。\n    保留原有连接。"])
+        self.assertEqual(list(log_entries("v0.10.1..HEAD", root=self.work, scope="atrust")), [])
+
+    def test_log_cli_keeps_release_outputs_separate_and_reports_bad_ranges(self):
+        script = Path(__file__).with_name("release_notes.py")
+        output = self.work / "untouched"
+        for args in (["--log", "--out", output], ["--log", "--github-output", output],
+                     [self.app.tag, "--scope", "atrust", "--out", output],
+                     ["--log", "nonexistent..invalid..range"]):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, script, *args], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertFalse(output.exists())
 
     @staticmethod
     def binary(target):

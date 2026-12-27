@@ -62,6 +62,12 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 - SQLite 保存配置与偏好。密码默认不保存。macOS 用钥匙串保护主密钥，密码和会话分项加密，Windows 用系统凭据库。更换身份、删除项目或移除凭据时撤销旧引用，防止迟到刷新写回。数据库变更覆盖迁移、失败回滚和旧版本保护。
 - 日志按 VPN 分目录、按 UTC 日滚动保留 7 天。日志、诊断、命令行和测试样例不得含真实账号、密码、验证码、Cookie、令牌、网关原文或客户网络信息。「检查路径」只读本机状态，「验证目标 TCP」仅连接用户指定的获准端口并随即关闭。
 
+## Git 提交与更新说明
+
+- 新提交采用英文 Conventional Commits。标题写成 `type(scope): imperative summary`，技术正文也用英文。一个提交聚焦一项改动。优先使用稳定的小写模块名，单个 VPN 用插件标识，例如 `fix(atrust): restore routes after reconnect`。跨模块可省略 scope。版本准备使用 `chore(release): prepare vX.Y.Z`。
+- 用户可见的功能、修复、性能优化和回退分别用 `feat`、`fix`、`perf`、`revert`。在提交末尾单独写 `Release-note: <中文用户说明>`，每项一行。内部维护用 `docs`、`test`、`ci`、`build`、`refactor`、`style` 或 `chore`，默认不进升级日志。其他无需展示的提交标记 `Release-note: skip`。
+- 按[提交约定与检索方法](docs/自动更新.md#从提交生成更新说明)检查更新记录。用 `python3 scripts/release_notes.py --log <上个版本标签>..HEAD` 检索待发布变更。发布前核对中文说明、插件范围和版本标签。
+
 ## 验证与交付
 
 按影响范围运行短测。跨模块改动对照 [工作流](.github/workflows/verify.yml) 在仓库根目录执行以下检查。纯文档改动核对链接、命令和实现一致性即可。

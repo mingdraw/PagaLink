@@ -16,6 +16,9 @@ TAG = re.compile(rf"(?:plugin-([a-z0-9]+)-)?v({NUMBER}\.{NUMBER}\.{NUMBER})")
 LABELS = {"atrust": "aTrust", "easyconnect": "EasyConnect", "anyconnect": "AnyConnect",
           "forticlient": "FortiClient", "tailscale": "Tailscale", "pagagateway": "PagaGateway"}
 VENDOR = {"atrust": "libreatrust-core", "easyconnect": "ec-compat", "tailscale": "tailscale-rs"}
+GROUPS = {"feat": "新增功能", "perf": "体验与性能优化", "fix": "问题修复", "revert": "问题修复"}
+INTERNAL = ("chore", "ci", "build", "docs", "test", "style", "refactor")
+HEADER = re.compile(r"^([a-z]+)(?:\(([^()]+)\))?!?[:：]\s*", re.I)
 
 
 def git(*args, cwd=ROOT):
@@ -77,16 +80,37 @@ def previous(spec, tags):
     return max(eligible)[1] if eligible else None
 
 
-def entry(subject, body):
-    # Allow the author to provide one concise user-facing sentence, or opt out.
+def git_commits(revision, paths=(), root=ROOT):
+    # NUL separates all three fields, including multiline and empty bodies.
+    fields = git("log", "--no-merges", "-z", "--format=%h%x00%s%x00%b", "--end-of-options",
+                 revision, "--", *paths, cwd=root).split("\0")
+    return zip(fields[::3], fields[1::3], fields[2::3])
+
+
+def commit_notes(subject, body):
+    subject = re.sub(r"^构建\s*\d+[\s:：·-]*", "", subject).strip()
+    header = HEADER.match(subject)
+    kind = header[1].lower() if header else ""
+    scope = (header[2] or "").lower() if header else ""
     explicit = re.findall(r"^(?:Release-note|更新说明)[:：][ \t]*([^\r\n]+)", body, re.I | re.M)
     if explicit:
-        return [s.strip() for s in explicit if s.strip().lower() not in {"skip", "none", "无"}]
-    subject = re.sub(r"^构建\s*\d+[\s:：·-]*", "", subject).strip()
-    if re.match(r"^(?:chore|ci|build|docs|test|style|refactor)(?:\([^)]*\))?!?[:：]|"
-                r"^(?:忽略|补充测试|更新文档|更新构建号|合并分支|Merge |Bump )", subject, re.I):
-        return []
-    return [subject] if subject else []
+        items = [s.strip() for s in explicit if s.strip().lower() not in {"", "skip", "none", "无"}]
+    elif kind in INTERNAL or re.match(r"^(?:忽略|补充测试|更新文档|更新构建号|合并分支|Merge |Bump )", subject, re.I):
+        items = []
+    else:
+        items = [subject] if subject else []
+    return kind, scope, items
+
+
+def log_entries(revision, *, kind="", scope="", search="", root=ROOT):
+    """Show the source commits before release-note deduplication and display limits."""
+    for sha, subject, body in git_commits(revision, root=root):
+        commit_type, area, items = commit_notes(subject, body)
+        if not items or (kind and kind.lower() != commit_type) or (scope and scope.lower() != area):
+            continue
+        details = "".join(f"\n    {item}" for item in items if not subject.endswith(item))
+        if search.casefold() in (subject + details).casefold():
+            yield f"{sha} {subject}{details}"
 
 
 def classify(text):
@@ -98,12 +122,18 @@ def classify(text):
 
 
 def summarize(commits):
-    groups = {"新增功能": [], "体验与性能优化": [], "问题修复": []}
+    groups = {group: [] for group in GROUPS.values()}
     seen = set()
     for subject, body in commits:
-        for text in entry(subject, body):
-            group = classify(text)
-            text = re.sub(r"^(?:feat|perf|fix|revert)(?:\([^)]*\))?!?[:：]\s*", "", text, flags=re.I)
+        kind, _, items = commit_notes(subject, body)
+        for text in items:
+            # A translated note inherits the subject type unless it specifies its own.
+            header = HEADER.match(text)
+            if header and header[1].lower() in GROUPS:
+                group = GROUPS[header[1].lower()]
+                text = text[header.end():]
+            else:
+                group = GROUPS.get(kind) or classify(text)
             text = " ".join(text.split())
             # A commit cannot inject a second heading, HTML, a ping or a remote image.
             text = text.replace("<", "＜").replace(">", "＞").replace("@", "＠").replace("[", "［")
@@ -153,9 +183,8 @@ def notes(spec, root=ROOT):
         if prior:
             run("merge-base", "--is-ancestor", prior, through)
     start = through or prior
-    commits = run("log", "--no-merges", "--format=%s%x00%b%x00", f"{start}..HEAD" if start else "HEAD",
-                  "--", *paths).split("\0")
-    auto = summarize((s.strip(), b.strip()) for s, b in zip(commits[::2], commits[1::2]))
+    commits = git_commits(f"{start}..HEAD" if start else "HEAD", paths, root)
+    auto = summarize((subject, body) for _, subject, body in commits)
     parts = []
     if spec.plugin:
         parts.append(f"适用于 PagaLink {spec.app}。仅更新 {LABELS.get(spec.plugin, spec.plugin)} "
@@ -176,12 +205,30 @@ def notes(spec, root=ROOT):
     return "\n\n".join(parts) + "\n"
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("tag", nargs="?", help="release tag matching the package version")
+    mode.add_argument("--log", nargs="?", const="HEAD", metavar="REV",
+                      help="list release-note commits in a Git range (default: HEAD history)")
+    parser.add_argument("--type", dest="kind", default="", help="filter --log by commit type, e.g. fix")
+    parser.add_argument("--scope", default="", help="filter --log by exact scope, e.g. atrust")
+    parser.add_argument("--search", default="", help="search --log subjects and release notes, ignoring case")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
+    if args.log is not None:
+        if args.out or args.github_output:
+            parser.error("--log is read-only and cannot be used with release outputs")
+        try:
+            for item in log_entries(args.log, kind=args.kind, scope=args.scope, search=args.search):
+                print(item)
+        except subprocess.CalledProcessError as error:
+            # Git has already written the invalid revision or repository error to stderr.
+            parser.exit(error.returncode)
+        return
+    if args.kind or args.scope or args.search:
+        parser.error("--type, --scope and --search require --log")
     spec = validate(args.tag)
     if args.github_output:
         if git("rev-parse", f"refs/tags/{spec.tag}^{{commit}}") != git("rev-parse", "HEAD"):
@@ -193,3 +240,7 @@ if __name__ == "__main__":
         args.out.write_text(body, encoding="utf-8", newline="\n")
     else:
         print(body, end="")
+
+
+if __name__ == "__main__":
+    main()
