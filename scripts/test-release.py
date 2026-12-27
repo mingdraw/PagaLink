@@ -1,6 +1,7 @@
 """Offline tests. All commits are confined to a disposable repository."""
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -136,6 +137,13 @@ class Releases(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         expected.verify_binary(exe)
+
+    def test_windows_release_uses_the_native_static_crt_build_for_plugins_too(self):
+        with patch.dict(os.environ, CARGO_TARGET_DIR=str(self.work)):
+            for arch, triple in [("amd64", "x86_64-pc-windows-msvc"), ("arm64", "aarch64-pc-windows-msvc")]:
+                self.assertEqual(Target("windows", arch).release_dir(), self.work / triple / "release")
+                for system in ("linux", "macos"):
+                    self.assertEqual(Target(system, arch).release_dir(), self.work / "release")
 
     def test_portable_baseline_is_exact_and_cannot_escape(self):
         for target in (t for t in TARGETS if not t.mac):

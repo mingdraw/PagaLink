@@ -10,7 +10,7 @@ PagaLink 是一款桌面 VPN 聚合客户端。多个 VPN 独立登录，macOS �
 | macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_arm64.dmg) | 打开 DMG，把 PagaLink 拖到「应用程序」 |
 | Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
-发布页附有 [SHA-256 校验文件](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt)和[含锁定依赖的源码](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/PagaLink-source.zip)。Linux 版在 Ubuntu 24.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
+发布页附有 [SHA-256 校验文件](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt)和[含锁定依赖的源码](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/PagaLink-source.zip)。Linux 版在 Ubuntu 22.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus、XKB 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
 
 ![PagaLink 连接概览](docs/连接概览.png)
 
@@ -224,7 +224,7 @@ python3 scripts/build-release.py --plugin tailscale
 python3 scripts/build-release.py --plugin pagagateway
 ```
 
-每条命令只构建所选插件，输出到 `target/release/`。已有本地运行包时，可以直接用下面的命令完成单插件构建、组装和校验。示例针对构建 38，换成实际底包目录和未使用的输出目录即可。
+每条命令只构建所选插件。macOS 和 Linux 默认输出到 `target/release/`，Windows 静态链接 C 运行库，输出到 `target/<架构>-pc-windows-msvc/release/`。执行 `python3 scripts/targets.py --release-dir` 可查看本机路径。已有本地运行包时，可以直接用下面的命令完成单插件构建、组装和校验。示例针对构建 38，换成实际底包目录和未使用的输出目录即可。
 
 ```sh
 python3 scripts/update-plugin.py atrust --from-dir dist/build-38 --out-dir dist/trial-atrust

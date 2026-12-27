@@ -12,20 +12,21 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Unsupported Windows architecture.' }
     & python scripts/verify-package.py --preflight
     if ($LASTEXITCODE -ne 0) { throw 'Unexpected files in the staging folder.' }
-    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     if ($DebugBuild) {
-        $profile = 'debug'
+        $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+        $binaries = Join-Path $target 'debug'
         & cargo build --locked -p pagalink-desktop -p pagalink-session
     } else {
-        $profile = 'release'
+        $binaries = & python scripts/targets.py --release-dir
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the Windows release directory.' }
         & python scripts/build-release.py
     }
     if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
     $root = Join-Path $PWD 'dist'
     $stage = Join-Path $root $folder
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Copy-Item -LiteralPath "$target/$profile/pagalink-desktop.exe" -Destination (Join-Path $stage 'PagaLink.exe') -Force
-    & python scripts/plugins.py "$target/$profile" $stage
+    Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-desktop.exe') -Destination (Join-Path $stage 'PagaLink.exe') -Force
+    & python scripts/plugins.py $binaries $stage
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage session plugins.' }
     & python scripts/notices.py (Join-Path $stage 'Resources')
     if ($LASTEXITCODE -ne 0) { throw 'Could not collect third-party notices.' }

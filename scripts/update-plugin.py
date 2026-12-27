@@ -1,6 +1,5 @@
 """Build one adapter from this checkout and verify a fresh copy of a local package."""
 import argparse
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,7 +41,7 @@ def update(plugin, base, output):
 
     subprocess.run([sys.executable, "scripts/build-release.py", "--plugin", plugin],
                    cwd=ROOT, check=True)
-    release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
+    release = target.release_dir()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".pagalink-", dir=output.parent) as tmp:
         pending = Path(tmp) / "pending"

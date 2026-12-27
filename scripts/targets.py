@@ -38,6 +38,18 @@ class Target:
         return ".exe" if self.os == "windows" else ""
 
     @property
+    def msvc(self):
+        if self.os != "windows":
+            raise ValueError("MSVC is only used for Windows builds")
+        return ("aarch64" if self.arch == "arm64" else "x86_64") + "-pc-windows-msvc"
+
+    def release_dir(self):
+        target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+        if self.os == "windows":
+            target /= self.msvc
+        return target / "release"
+
+    @property
     def executable(self):
         return "Contents/MacOS/PagaLink" if self.mac else "PagaLink" + self.suffix
 
@@ -93,4 +105,4 @@ def desktop_tag():
 
 
 if __name__ == "__main__":
-    print(native().root)
+    print(native().release_dir() if sys.argv[1:] == ["--release-dir"] else native().root)
