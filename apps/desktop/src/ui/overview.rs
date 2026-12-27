@@ -6,7 +6,7 @@ impl Dashboard {
         let view = self.client.view();
         let key = match profile {
             Some(id) => {
-                let Some(p) = view.config.profiles.iter().find(|p| p.id == id) else {
+                let Some(p) = view.profile(id) else {
                     self.error = Some("该 VPN 已删除，请打开日志目录查看之前的记录。".into());
                     return;
                 };
@@ -89,9 +89,8 @@ impl Dashboard {
             return;
         }
         if view.can_connect(id) {
-            self.awaiting_resume = (!view.saved.contains(&id)
-                && (view.resumable.contains(&id) || view.terminal_only.contains(&id)))
-            .then(|| (id, view.sessions.get(&id).map(|s| s.id), view.version));
+            self.awaiting_resume = (!view.saved.contains(&id))
+                .then(|| (id, view.sessions.get(&id).map(|s| s.id), view.version));
             self.send(Action::Start {
                 profile: id,
                 password: None,

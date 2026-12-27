@@ -290,15 +290,10 @@ impl Catalog {
         match self.listing {
             Listing::Online => {
                 for (profile, (id, owner)) in owners.iter().enumerate() {
-                    let Some(snapshot) = v
-                        .sessions
-                        .get(id)
-                        .filter(|s| s.phase == Phase::Ready)
-                        .and_then(|s| s.snapshot.as_ref())
-                    else {
+                    let Some(grants) = v.live_grants(*id) else {
                         continue;
                     };
-                    for (index, r) in snapshot.resources.iter().enumerate() {
+                    for (index, r) in grants.iter().enumerate() {
                         if matches(Span::grant(r), owner, source(r)) {
                             self.matches.push(Entry::Online(profile, index));
                         }
@@ -359,32 +354,20 @@ impl Catalog {
             )
             .flex_1(),
         );
-        for (id, name, page, enabled) in [
-            ("routes-first", "chevron-first", 0, self.page > 0),
-            (
-                "routes-prev",
-                "chevron-left",
-                self.page.saturating_sub(1),
-                self.page > 0,
-            ),
-            (
-                "routes-next",
-                "chevron-right",
-                self.page + 1,
-                self.page + 1 < pages,
-            ),
-            (
-                "routes-last",
-                "chevron-last",
-                pages.saturating_sub(1),
-                self.page + 1 < pages,
-            ),
+        let last = pages.saturating_sub(1);
+        let prev = self.page.saturating_sub(1);
+        let next = (self.page + 1).min(last);
+        for (id, name, page) in [
+            ("routes-first", "chevron-first", 0),
+            ("routes-prev", "chevron-left", prev),
+            ("routes-next", "chevron-right", next),
+            ("routes-last", "chevron-last", last),
         ] {
             if id == "routes-next" {
                 controls = controls
                     .child(title(format!("{} / {pages}", self.page + 1), 13., c.ink).px(px(7.)));
             }
-            if enabled {
+            if page != self.page {
                 controls =
                     controls.child(btn(cx, c, id, name, "", Style::Normal, move |d, _, _| {
                         d.catalog.page = page;
@@ -583,19 +566,15 @@ impl Dashboard {
             let Entry::Online(p, i) = entry else { continue };
             let profile = &v.config.profiles[p];
             let id = profile.id;
-            let Some(r) = v
-                .sessions
-                .get(&id)
-                .and_then(|s| s.snapshot.as_ref())
-                .and_then(|s| s.resources.get(i))
-            else {
+            let Some(r) = v.live_grants(id).and_then(|grants| grants.get(i)) else {
                 continue;
             };
             let is_ip = r.pattern.interval().is_some();
             let tint = if r.manual() { c.good } else { c.blue };
             let target = r.pattern.to_string();
-            let ports = Span::grant(r).ports();
-            let (status, color, link) = preferences::status(v, id, Span::grant(r), c);
+            let grant = Span::grant(r);
+            let ports = grant.ports();
+            let (status, color, link) = preferences::status(v, id, grant, c);
             // A source label such as "手动 IP" is meaningful only on the
             // online list. Drill into the address and ports of the clicked row.
             let link = link.map(|tab| {

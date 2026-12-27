@@ -152,8 +152,8 @@ impl Router {
         Ok(result)
     }
 
-    pub(crate) fn manual_routes(&self, id: Uuid) -> Vec<Resource> {
-        self.manual.get(&id).cloned().unwrap_or_default()
+    pub(crate) fn manual_routes(&self, id: Uuid) -> &[Resource] {
+        self.manual.get(&id).map_or(&[], Vec::as_slice)
     }
     // A saved preference can only rank eligible VPNs. An explicit assignment
     // or confirmed ownership, on the other hand, already claims the target.

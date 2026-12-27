@@ -3,8 +3,8 @@ use super::*;
 pub(super) struct PathCheck {
     session: SessionId,
     revision: u64,
-    pending: async_channel::Receiver<pagalink_contracts::Result<Duration>>,
-    result: Option<pagalink_contracts::Result<Duration>>,
+    pending: Receiver<Reply<Duration>>,
+    result: Option<Reply<Duration>>,
 }
 
 impl PathCheck {
@@ -264,17 +264,14 @@ impl Dashboard {
                 }
             }
         };
-        let mut cfg = self.client.view().copy_config();
-        let kind = self.rule_kind;
-        if kind == RuleKind::Manual
-            && !(pagalink_contracts::Resource {
-                pattern: pattern.clone(),
-                first: 1,
-                last: 1,
-                channel: Channel::Manual,
-            })
-            .manual()
-        {
+        let rule = Rule {
+            id: self.editing_rule.unwrap_or_else(Uuid::new_v4),
+            profile: id,
+            kind: self.rule_kind,
+            port,
+            pattern,
+        };
+        if rule.kind == RuleKind::Manual && !rule.manual_resource().is_some_and(|r| r.manual()) {
             self.invalid(
                 0,
                 "请输入具体的内网 IPv4 或网段，例如 10.0.0.0/24。域名请使用「域名或 IP 绑定」。",
@@ -283,6 +280,8 @@ impl Dashboard {
             );
             return;
         }
+        let view = self.client.view();
+        let mut cfg = view.copy_config();
         if let Some(key) = self.editing_rule {
             if !cfg.rules.iter().any(|r| r.id == key && r.profile == id) {
                 self.error = Some("路由已移除，请返回 VPN 详情。".into());
@@ -290,26 +289,20 @@ impl Dashboard {
             }
             cfg.rules.retain(|r| r.id != key);
         }
-        if cfg
-            .rules
-            .iter()
-            .any(|r| r.profile == id && r.pattern == pattern && r.port == port && r.kind == kind)
-        {
+        if cfg.rules.iter().any(|r| {
+            r.profile == id && r.pattern == rule.pattern && r.port == port && r.kind == rule.kind
+        }) {
             self.invalid(0, "已存在相同规则，请修改目标或端口", w, cx);
             return;
         }
-        cfg.rules.push(Rule {
-            id: self.editing_rule.unwrap_or_else(Uuid::new_v4),
-            profile: id,
-            kind,
-            port,
-            pattern,
-        });
-        if matches!(Router::compile(&cfg), Err(Fault::RouteAmbiguous)) {
-            self.invalid(0, "其他 VPN 已绑定该目标，请修改目标或端口", w, cx);
-            return;
+        cfg.rules.push(rule);
+        match self.queue_save(view.version, cfg, Page::Details(id)) {
+            Ok(()) => {}
+            Err(Fault::RouteAmbiguous) => {
+                self.invalid(0, "其他 VPN 已绑定该目标，请修改目标或端口", w, cx)
+            }
+            Err(err) => self.error = Some(err.to_string()),
         }
-        self.save(cfg, Page::Details(id));
     }
 
     pub(super) fn submit_diagnose(&mut self, w: &mut Window, cx: &mut Ui) {
@@ -375,30 +368,14 @@ impl Dashboard {
                     move |s, w, cx| s.go(Page::Rule(id), w, cx),
                 )))
             })
-            .child(
-                content.child(
-                    row()
-                        .justify_end()
-                        .child(btn(
-                            cx,
-                            c,
-                            "back-map",
-                            "",
-                            "取消",
-                            Style::Normal,
-                            move |s, w, cx| s.go(back, w, cx),
-                        ))
-                        .child(btn(
-                            cx,
-                            c,
-                            "save-map",
-                            "check",
-                            "保存",
-                            Style::Primary,
-                            move |s, w, cx| s.submit_mapping(profile, edit, w, cx),
-                        )),
-                ),
-            )
+            .child(content.child(form_actions(
+                cx,
+                c,
+                back,
+                "back-map",
+                ("save-map", "check", "保存"),
+                move |s, w, cx| s.submit_mapping(profile, edit, w, cx),
+            )))
     }
 
     fn tunnel_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
@@ -641,18 +618,9 @@ impl Dashboard {
     }
 
     pub(super) fn rule(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        let alias = v
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map_or("", |p| &p.alias);
-        let protocol = v
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.protocol);
+        let profile = v.profile(id);
+        let alias = profile.map_or("", |p| &p.alias);
+        let protocol = profile.map(|p| p.protocol);
         let manual_ip = protocol.is_some_and(|p| p.plugin().capabilities.manual_ip);
         let mut kinds = row().flex_wrap();
         for (flag, name) in [
@@ -715,67 +683,31 @@ impl Dashboard {
                         "规则只决定归属。实际访问仍需通过所选 VPN 的资源授权。",
                         c,
                     ))
-                    .child(
-                        row()
-                            .justify_end()
-                            .child(btn(
-                                cx,
-                                c,
-                                "cancel-rule",
-                                "",
-                                "取消",
-                                Style::Normal,
-                                move |s, w, cx| s.go(Page::Details(id), w, cx),
-                            ))
-                            .child(btn(
-                                cx,
-                                c,
-                                "save-rule",
-                                "check",
-                                "保存规则",
-                                Style::Primary,
-                                move |s, w, cx| s.submit_rule(id, w, cx),
-                            )),
-                    ),
+                    .child(form_actions(
+                        cx, c, Page::Details(id), "cancel-rule", ("save-rule", "check", "保存规则"),
+                        move |s, w, cx| s.submit_rule(id, w, cx),
+                    )),
             )
     }
 
     pub(super) fn diagnose(&mut self, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        let mut options = row().flex_wrap().child(btn(
-            cx,
-            c,
-            "auto",
-            "",
-            "统一路由",
-            if self.bound.is_none() {
+        let profiles = v
+            .config
+            .profiles
+            .iter()
+            .map(|p| (Some(p.id), format!("pick{}", p.id), p.alias.clone()));
+        let scopes = std::iter::once((None, "auto".into(), "统一路由".into())).chain(profiles);
+        let options = row().flex_wrap().children(scopes.map(|(bound, id, label)| {
+            let style = if self.bound == bound {
                 Style::On
             } else {
                 Style::Normal
-            },
-            |s, _, _| {
-                s.bound = None;
+            };
+            btn(cx, c, id, "", label, style, move |s, _, _| {
+                s.bound = bound;
                 s.path_check = None;
-            },
-        ));
-        for p in &v.config.profiles {
-            let id = p.id;
-            options = options.child(btn(
-                cx,
-                c,
-                format!("pick{id}"),
-                "",
-                p.alias.clone(),
-                if self.bound == Some(id) {
-                    Style::On
-                } else {
-                    Style::Normal
-                },
-                move |s, _, _| {
-                    s.bound = Some(id);
-                    s.path_check = None;
-                },
-            ));
-        }
+            })
+        }));
         let mut panel = col()
             .child(header(
                 "路由诊断",
@@ -972,11 +904,7 @@ impl Dashboard {
         }
         if let Some(q) = self.path_check.as_mut() {
             if q.result.is_none() {
-                q.result = match q.pending.try_recv() {
-                    Ok(r) => Some(r),
-                    Err(async_channel::TryRecvError::Empty) => None,
-                    Err(async_channel::TryRecvError::Closed) => Some(Err(Fault::Cancelled)),
-                };
+                q.result = poll_reply(&q.pending);
             }
             let (message, color) = match q.result {
                 None => ("正在通过 VPN 验证目标 TCP…".to_string(), c.blue),
@@ -1021,18 +949,13 @@ impl Dashboard {
                     s.invalid(0, "目标已更改，请重新检查路径", w, cx);
                     return;
                 }
-                let (reply, pending) = async_channel::bounded(1);
-                let result = s
-                    .client
-                    .send(Action::CheckPath {
-                        bound,
-                        session,
-                        revision,
-                        target: target.clone(),
-                        reply,
-                    })
-                    .err()
-                    .map(Err);
+                let (pending, result) = s.request(|reply| Action::CheckPath {
+                    bound,
+                    session,
+                    revision,
+                    target: target.clone(),
+                    reply,
+                });
                 s.path_check = Some(PathCheck {
                     session,
                     revision,

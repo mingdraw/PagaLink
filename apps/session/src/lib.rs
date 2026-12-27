@@ -157,12 +157,7 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     }
     let (profile, routes) = match first {
         Message::Init(profile) => (profile, vec![]),
-        Message::InitWithRoutes(profile, routes)
-            if routes.len() <= MAX_RESOURCES
-                && routes
-                    .iter()
-                    .all(|r| profile.protocol.plugin().accepts_route(r)) =>
-        {
+        Message::InitWithRoutes(profile, routes) if valid_routes(profile.protocol, &routes) => {
             (profile, routes)
         }
         _ => return Err(Fault::Protocol),
@@ -344,6 +339,10 @@ async fn login(
     }
 }
 
+fn valid_routes(protocol: Protocol, routes: &[Resource]) -> bool {
+    routes.len() <= MAX_RESOURCES && routes.iter().all(|r| protocol.plugin().accepts_route(r))
+}
+
 async fn work(
     tunnel: &Arc<dyn Tunnel>,
     mux: &Mux,
@@ -437,8 +436,7 @@ async fn work(
                     refresh_epoch = epoch;
                     refresh_requested = true;
                 }
-                Message::UpdateRoutes{epoch,routes} if epoch > refresh_epoch && routes.len() <= MAX_RESOURCES
-                    && routes.iter().all(|r| protocol.plugin().accepts_route(r)) => {
+                Message::UpdateRoutes{epoch,routes} if epoch > refresh_epoch && valid_routes(protocol, &routes) => {
                     tunnel.set_manual_routes(routes)?;
                     refresh_epoch = epoch;
                     refresh_requested = true;

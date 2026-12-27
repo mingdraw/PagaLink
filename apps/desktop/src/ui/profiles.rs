@@ -204,7 +204,7 @@ impl Dashboard {
         window: &Window,
         cx: &mut Ui,
     ) -> Div {
-        let old = v.config.profiles.iter().find(|p| Some(p.id) == id);
+        let old = id.and_then(|id| v.profile(id));
         let same_identity = self.same_idle_identity(old, cx);
         // Wrap whole groups so a narrow editor never leaves one long label alone.
         let radios =
@@ -276,30 +276,19 @@ impl Dashboard {
             ));
         }
         let back = id.map_or(Page::Home, Page::Details);
-        let actions = row()
-            .justify_end()
-            .child(btn(
-                cx,
-                c,
-                "cancel-edit",
-                "",
-                "取消",
-                Style::Normal,
-                move |s, w, cx| s.go(back, w, cx),
-            ))
-            .child(btn(
-                cx,
-                c,
-                "save-edit",
-                "check",
-                if self.review_identity.is_some() {
-                    "确认保留归属并保存"
-                } else {
-                    "保存连接"
-                },
-                Style::Primary,
-                move |s, w, cx| s.submit_profile(id, w, cx),
-            ));
+        let label = if self.review_identity.is_some() {
+            "确认保留归属并保存"
+        } else {
+            "保存连接"
+        };
+        let actions = form_actions(
+            cx,
+            c,
+            back,
+            "cancel-edit",
+            ("save-edit", "check", label),
+            move |s, w, cx| s.submit_profile(id, w, cx),
+        );
         col()
             .child(header(
                 if id.is_some() {
@@ -379,9 +368,8 @@ impl Dashboard {
             return Ok(());
         }
         profile.gateway = profile.address()?.to_string();
-        if self.idle_enabled
-            && self.same_idle_identity(config.profiles.iter().find(|p| p.id == id), cx)
-        {
+        let old = config.profiles.iter_mut().find(|p| p.id == id);
+        if self.idle_enabled && self.same_idle_identity(old.as_deref(), cx) {
             let Ok(target) = Target::parse(self.value(3, cx).trim(), None) else {
                 self.invalid(
                     3,
@@ -417,9 +405,8 @@ impl Dashboard {
         if profile.protocol == Protocol::ATrust {
             // Keep the same draft ID across the second click on the confirmation.
             profile.device_id = Some(
-                config
-                    .profiles
-                    .iter()
+                old.as_deref()
+                    .into_iter()
                     .chain(self.review_identity.iter())
                     .find(|p| {
                         p.id == id
@@ -430,7 +417,7 @@ impl Dashboard {
                     .unwrap_or_else(Uuid::new_v4),
             );
         }
-        if let Some(p) = config.profiles.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = old {
             if !profile.protocol.uses_key() && profile.protocol == p.protocol {
                 profile.username.clone_from(&p.username);
             }
@@ -438,24 +425,23 @@ impl Dashboard {
                 && p.realm == profile.realm
                 && p.protocol == profile.protocol
                 && p.address() == profile.address();
-            if !p.same_identity(&profile) {
-                if !profile.protocol.uses_key() {
-                    profile.username.clear();
-                }
-            } else {
+            let same_identity = p.same_identity(&profile);
+            if same_identity {
                 // A local-only setting must not rewrite an equivalent portal
                 // or device identity and inadvertently tear down the session.
                 profile.gateway.clone_from(&p.gateway);
                 profile.device_id = p.device_id;
                 profile.auto_connect = p.auto_connect;
                 profile.node_certificates.clone_from(&p.node_certificates);
+            } else if !profile.protocol.uses_key() {
+                profile.username.clear();
             }
             profile.certificate = p
                 .certificate
                 .as_ref()
                 .filter(|cert| cert.applies_to(&profile))
                 .cloned();
-            if !p.same_identity(&profile) && self.review_identity.as_ref() != Some(&profile) {
+            if !same_identity && self.review_identity.as_ref() != Some(&profile) {
                 let count = config.rules.iter().filter(|r| r.profile == id).count();
                 if count > 0 {
                     self.review_identity = Some(profile);
@@ -492,7 +478,7 @@ impl Dashboard {
         let realm = self
             .realm
             .as_ref()
-            .and_then(|r| r.choice.as_ref())
+            .and_then(realm::RealmFlow::choice)
             .map(|r| r.domain.clone());
         let pass = self.value(1, cx);
         if pass.is_empty() {
@@ -535,7 +521,7 @@ impl Dashboard {
     }
 
     pub(super) fn login(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        let Some(p) = v.config.profiles.iter().find(|p| p.id == id) else {
+        let Some(p) = v.profile(id) else {
             return col();
         };
         if self.fields.is_empty() {
@@ -548,7 +534,7 @@ impl Dashboard {
         let suffix = self
             .realm
             .as_ref()
-            .and_then(|r| r.choice.as_ref())
+            .and_then(realm::RealmFlow::choice)
             .map_or(p.realm.as_str(), |r| r.domain.as_str());
         let email_with_domain = p.protocol == Protocol::ATrust
             && !suffix.is_empty()
@@ -660,40 +646,14 @@ impl Dashboard {
                             "加密保存会话和网关的终端识别信息。下次先恢复会话，网关要求验证时再提示。"
                         }, c))
                     })
-                    .child(
-                        row()
-                            .justify_end()
-                            .child(btn(
-                                cx,
-                                c,
-                                "cancel-login",
-                                "",
-                                "取消",
-                                Style::Normal,
-                                move |s, w, cx| {
-                                    s.queue.clear();
-                                    s.go(Page::Details(id), w, cx);
-                                },
-                            ))
-                            .child(btn(
-                                cx,
-                                c,
-                                "login",
-                                "power",
-                                "登录并连接",
-                                Style::Primary,
-                                move |s, w, cx| s.submit_login(id, w, cx),
-                            )),
-                    ),
+                    .child(form_actions(
+                        cx, c, Page::Details(id), "cancel-login", ("login", "power", "登录并连接"),
+                        move |s, w, cx| s.submit_login(id, w, cx),
+                    )),
             )
     }
     pub(super) fn delete(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        let name = v
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map_or("", |p| &p.alias);
+        let name = v.profile(id).map_or("", |p| &p.alias);
         col()
             .child(header("删除连接", format!("确认删除「{name}」？"), c))
             .child(
@@ -704,34 +664,23 @@ impl Dashboard {
                         c.ink,
                     ))
                     .child(
-                        row()
-                            .justify_end()
-                            .child(btn(
-                                cx,
-                                c,
-                                "cancel-delete",
-                                "",
-                                "取消",
-                                Style::Normal,
-                                move |s, w, cx| s.go(Page::Details(id), w, cx),
-                            ))
-                            .child(btn(
-                                cx,
-                                c,
-                                "delete",
-                                "trash",
-                                "确认删除",
-                                Style::Danger,
-                                move |s, _, _| {
-                                    let mut config = s.client.view().copy_config();
-                                    config.profiles.retain(|p| p.id != id);
-                                    config.idle_targets.remove(&id);
-                                    config.entries.retain(|e| e.kind.profile() != Some(id));
-                                    config.rules.retain(|r| r.profile != id);
-                                    s.selected.remove(&id);
-                                    s.save(config, Page::Home);
-                                },
-                            )),
+                        cancel_row(cx, c, "cancel-delete", Page::Details(id)).child(btn(
+                            cx,
+                            c,
+                            "delete",
+                            "trash",
+                            "确认删除",
+                            Style::Danger,
+                            move |s, _, _| {
+                                let mut config = s.client.view().copy_config();
+                                config.profiles.retain(|p| p.id != id);
+                                config.idle_targets.remove(&id);
+                                config.entries.retain(|e| e.kind.profile() != Some(id));
+                                config.rules.retain(|r| r.profile != id);
+                                s.selected.remove(&id);
+                                s.save(config, Page::Home);
+                            },
+                        )),
                     ),
             )
     }
@@ -743,7 +692,7 @@ impl Dashboard {
         w: &mut Window,
         cx: &mut Ui,
     ) -> Div {
-        let Some(p) = v.config.profiles.iter().find(|p| p.id == id) else {
+        let Some(p) = v.profile(id) else {
             return col();
         };
         let state = v.sessions.get(&id);
@@ -1082,7 +1031,50 @@ impl Dashboard {
         let published = state
             .filter(|s| s.phase == Phase::Ready)
             .and_then(|s| s.snapshot.as_ref().map(|r| (s.id, r)));
+        let mut published_total = 0;
+        let mut overlaps = 0;
+        let mut local_ranges = std::collections::BTreeSet::new();
+        let mut dns = 0;
+        let mut has_manual_ip = false;
+        let mut has_manual_dns = false;
+        let mut matched_total = 0;
+        let mut shown = Vec::new();
+        let mut query = String::new();
         if let Some((key, snapshot)) = published {
+            query = self.value(0, cx).trim().to_ascii_lowercase();
+            let search_ports = query.bytes().any(|b| b.is_ascii_digit() || b == b'-');
+            for r in snapshot.resources.iter() {
+                if r.manual() {
+                    has_manual_ip |= r.channel == Channel::Manual;
+                    has_manual_dns |= r.channel == Channel::ManualDns;
+                    continue;
+                }
+                published_total += 1;
+                if v.local.overlaps(p.protocol, &r.pattern) {
+                    overlaps += 1;
+                    for range in v.local.intersections(p.protocol, &r.pattern) {
+                        if local_ranges.len() >= 3 {
+                            break;
+                        }
+                        local_ranges.insert(range);
+                    }
+                }
+                if r.pattern.interval().is_none() {
+                    dns += 1;
+                }
+                if query.is_empty()
+                    || pattern_contains(&r.pattern, &query)
+                    || match (r.first, r.last) {
+                        (1, u16::MAX) => "*".contains(&query) || "全部".contains(&query),
+                        _ => search_ports && r.ports().contains(&query),
+                    }
+                {
+                    matched_total += 1;
+                    if shown.len() < 100 {
+                        shown.push(r);
+                    }
+                }
+            }
             let (source, last) = match p.protocol {
                 Protocol::Tailscale => ("网络路由", "最近同步"),
                 Protocol::PagaGateway => ("验证目标", "最近检查"),
@@ -1091,8 +1083,7 @@ impl Dashboard {
             top = top
                 .child(badge(
                     format!(
-                        "{source} {} 项 · {last} {}",
-                        snapshot.resources.iter().filter(|r| !r.manual()).count(),
+                        "{source} {published_total} 项 · {last} {}",
                         sync_time(state.and_then(|s| s.synced_at))
                     ),
                     c.blue,
@@ -1124,10 +1115,11 @@ impl Dashboard {
             .rules
             .iter()
             .filter(|r| r.profile == id && !matches!(r.kind, RuleKind::Preferred { .. }));
-        let mappings = v.config.entries.iter().filter(|e| {
-            matches!(e.kind,
-            EntryKind::Forward { profile, .. } if profile == id)
-        });
+        let mappings = v
+            .config
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::Forward { profile, .. } if profile == id));
         let manual_count = saved.clone().count() + mappings.clone().count();
         if manual_count > 0 {
             grants = grants.child(line(c)).child(title(
@@ -1135,64 +1127,12 @@ impl Dashboard {
                 13.,
                 c.sub,
             ));
-            for rule in saved {
-                grants = grants.child(self.pinned_rule(rule, c, cx));
-            }
-            for entry in mappings {
-                grants = grants.child(self.entry_row(entry, v, c, cx));
-            }
+            grants = grants
+                .children(saved.map(|r| self.pinned_rule(r, c, cx)))
+                .children(mappings.map(|e| self.entry_row(e, v, c, cx)));
         }
         grants = grants.child(line(c));
-        if let Some((_, snapshot)) = published {
-            let query = self.value(0, cx).trim().to_ascii_lowercase();
-            let mut published_total = 0usize;
-            let mut overlaps = 0usize;
-            let mut local_ranges = std::collections::BTreeSet::new();
-            let mut dns = 0usize;
-            let mut has_manual_ec = false;
-            let mut has_manual_dns = false;
-            let mut matched_total = 0usize;
-            let mut shown = Vec::with_capacity(100);
-            for r in snapshot.resources.iter() {
-                if r.manual() {
-                    if r.channel == Channel::Manual {
-                        has_manual_ec = true;
-                    } else if r.channel == Channel::ManualDns {
-                        has_manual_dns = true;
-                    }
-                    continue;
-                }
-                published_total += 1;
-                if v.local.overlaps(p.protocol, &r.pattern) {
-                    overlaps += 1;
-                    for range in v.local.intersections(p.protocol, &r.pattern) {
-                        if local_ranges.len() >= 3 {
-                            break;
-                        }
-                        local_ranges.insert(range);
-                    }
-                }
-                if r.pattern.interval().is_none() {
-                    dns += 1;
-                }
-                let hit = if query.is_empty() {
-                    true
-                } else {
-                    pattern_contains(&r.pattern, &query)
-                        || if r.first == 1 && r.last == u16::MAX {
-                            "*".contains(&query) || "全部".contains(&query)
-                        } else {
-                            query.bytes().any(|b| b.is_ascii_digit() || b == b'-')
-                                && r.ports().contains(&query)
-                        }
-                };
-                if hit {
-                    matched_total += 1;
-                    if shown.len() < 100 {
-                        shown.push(r);
-                    }
-                }
-            }
+        if published.is_some() {
             let has_published = published_total > 0;
             let manual_dns = has_manual_dns
                 || v.config.rules.iter().any(|r| {
@@ -1200,42 +1140,18 @@ impl Dashboard {
                         && r.kind == RuleKind::Explicit
                         && r.pattern.interval().is_none()
                 });
-            grants = if p.protocol == Protocol::Tailscale {
-                grants.child(subtitle(
-                    if !has_published {
-                        "暂未获取到可用节点。请在控制服务中确认设备授权和访问策略。"
-                    } else {
-                        "节点地址和可用名称来自当前网络。实际访问受对端状态和访问策略限制。"
-                    },
-                    c,
-                ))
-            } else if p.protocol == Protocol::PagaGateway {
-                grants.child(subtitle("连接时已验证目标。刷新仅检查中转服务，实际访问由远端 Client 逐次授权。可通过域名绑定、手动 IP 路由或 TCP 映射添加其他目标。",c))
-            } else if !has_published {
-                let hint = if !p.protocol.plugin().capabilities.manual_ip {
-                    "网关暂无可用资源。请尝试刷新，或联系管理员确认应用与接入节点授权。"
-                } else if has_manual_ec {
-                    "网关未下发资源，当前使用手动路由。可在「添加路由」中指定内网域名。"
-                } else {
-                    "网关未下发资源。可在「添加路由」中配置获准的 IP 网段和内网域名。"
-                };
-                grants.child(subtitle(hint, c))
-            } else if dns > 0 {
-                grants.child(subtitle(
-                    format!("已从网关同步 {dns} 项域名规则，使用此 VPN 解析。"),
-                    c,
-                ))
-            } else if manual_dns {
-                grants.child(subtitle(
-                    "网关未下发域名规则。已保留手动配置，解析和访问仍需网关支持。",
-                    c,
-                ))
-            } else {
-                grants.child(subtitle(
-                    "网关未下发域名规则。如需内网 DNS，可在「添加路由」中填写域名。",
-                    c,
-                ))
+            let hint: SharedString = match p.protocol {
+                Protocol::Tailscale if !has_published => "暂未获取到可用节点。请在控制服务中确认设备授权和访问策略。".into(),
+                Protocol::Tailscale => "节点地址和可用名称来自当前网络。实际访问受对端状态和访问策略限制。".into(),
+                Protocol::PagaGateway => "连接时已验证目标。刷新仅检查中转服务，实际访问由远端 Client 逐次授权。可通过域名绑定、手动 IP 路由或 TCP 映射添加其他目标。".into(),
+                _ if !has_published && !p.protocol.plugin().capabilities.manual_ip => "网关暂无可用资源。请尝试刷新，或联系管理员确认应用与接入节点授权。".into(),
+                _ if !has_published && has_manual_ip => "网关未下发资源，当前使用手动路由。可在「添加路由」中指定内网域名。".into(),
+                _ if !has_published => "网关未下发资源。可在「添加路由」中配置获准的 IP 网段和内网域名。".into(),
+                _ if dns > 0 => format!("已从网关同步 {dns} 项域名规则，使用此 VPN 解析。").into(),
+                _ if manual_dns => "网关未下发域名规则。已保留手动配置，解析和访问仍需网关支持。".into(),
+                _ => "网关未下发域名规则。如需内网 DNS，可在「添加路由」中填写域名。".into(),
             };
+            grants = grants.child(subtitle(hint, c));
             if overlaps > 0 {
                 let mut ranges = local_ranges
                     .iter()

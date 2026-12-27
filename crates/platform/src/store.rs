@@ -2,7 +2,7 @@ use crate::{Passwords, SystemVault, Vault};
 use pagalink_contracts::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -69,6 +69,15 @@ pub(crate) fn store_error(_: rusqlite::Error) -> Fault {
     Fault::Storage
 }
 
+fn credential_rows(db: &Connection, sql: &str) -> Result<Vec<(String, String)>> {
+    db.prepare(sql)
+        .map_err(store_error)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(store_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(store_error)
+}
+
 pub struct Store {
     db: Connection,
     passwords: Passwords,
@@ -122,12 +131,7 @@ impl Store {
         let vault = create(&path)?;
         let references = |sql: &str| -> Result<Passwords> {
             let mut refs = HashMap::new();
-            let mut q = db.prepare(sql).map_err(store_error)?;
-            let data = q
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(store_error)?;
-            for row in data {
-                let (id, key) = row.map_err(store_error)?;
+            for (id, key) in credential_rows(&db, sql)? {
                 refs.insert(
                     Uuid::parse_str(&id).map_err(|_| Fault::Storage)?,
                     Uuid::parse_str(&key).map_err(|_| Fault::Storage)?,
@@ -189,21 +193,12 @@ impl Store {
         {
             return Ok(());
         }
-        let pending = self
-            .db
-            .prepare("SELECT id,credential FROM retired_credentials")
-            .map_err(store_error)?
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(store_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(store_error)?;
+        let pending = credential_rows(&self.db, "SELECT id,credential FROM retired_credentials")?;
         let mut blocked = false;
         for (id, key) in pending {
             let profile = Uuid::parse_str(&id).map_err(|_| Fault::Storage)?;
             let credential = Uuid::parse_str(&key).map_err(|_| Fault::Storage)?;
-            if self.passwords.refs.read().unwrap().get(&profile) == Some(&credential)
+            if self.password_key(profile) == Some(credential)
                 || Self::session_key(&self.db, profile)? == Some(credential)
             {
                 return Err(Fault::Storage);
@@ -355,26 +350,23 @@ impl Store {
                 return Err(Fault::Stale);
             }
         }
-        let mut surviving = self.passwords.refs.read().unwrap().clone();
-        let mut sessions = self.sessions.refs.read().unwrap().clone();
-        let mut retired = Vec::new();
-        for old in &previous.profiles {
-            if confirmed != Some(old.id)
-                && !next.profiles.iter().any(|p| p.same_login(old))
-                && let Some(key) = surviving.remove(&old.id)
-            {
-                retired.push((old.id, key));
-            }
-        }
+        // A login change also revokes the session. Disabling automatic login
+        // alone leaves the password intact.
+        let passwords = self.passwords.refs.read().unwrap();
+        let mut retired = HashSet::new();
+        let mut expired = Vec::new();
         let tx = self.db.transaction().map_err(store_error)?;
         for old in &previous.profiles {
-            if !next
+            let mut matching = next
                 .profiles
                 .iter()
-                .any(|p| p.auto_connect && p.same_login(old))
-            {
+                .filter(|p| p.same_login(old))
+                .peekable();
+            let keep_password = confirmed == Some(old.id) || matching.peek().is_some();
+            if !matching.any(|p| p.auto_connect) {
                 Self::retire_session(&tx, old.id)?;
-                sessions.remove(&old.id);
+                let retire_password = !keep_password && retired.insert(old.id);
+                expired.push((old.id, retire_password));
             }
         }
         // Prevent older versions from silently dropping security-sensitive options.
@@ -423,7 +415,10 @@ impl Store {
                         profile: p.clone(),
                         idle_target: next.idle_targets.get(&p.id).cloned(),
                     })?,
-                    surviving.get(&p.id).map(Uuid::to_string)
+                    passwords
+                        .get(&p.id)
+                        .filter(|_| !retired.contains(&p.id))
+                        .map(Uuid::to_string)
                 ],
             )
             .map_err(store_error)?;
@@ -458,15 +453,22 @@ impl Store {
             ],
         )
         .map_err(store_error)?;
-        for (id, key) in retired {
-            Self::retire(&tx, id, key)?;
+        for &(id, retire_password) in &expired {
+            if retire_password && let Some(&key) = passwords.get(&id) {
+                Self::retire(&tx, id, key)?;
+            }
         }
+        drop(passwords);
         {
             let mut refs = self.passwords.refs.write().unwrap();
             let mut session_refs = self.sessions.refs.write().unwrap();
             tx.commit().map_err(store_error)?;
-            *refs = surviving;
-            *session_refs = sessions;
+            for (id, _) in expired {
+                session_refs.remove(&id);
+            }
+            for id in retired {
+                refs.remove(&id);
+            }
         }
         self.retry_cleanup();
         Ok(())
@@ -481,7 +483,7 @@ impl Store {
         {
             return Err(Fault::InvalidProfile);
         }
-        let old = self.passwords.refs.read().unwrap().get(&id).copied();
+        let old = self.password_key(id);
         let key = old.unwrap_or_else(Uuid::new_v4);
         self.passwords.vault.write(id, key, password)?;
         if old.is_none() {
@@ -498,6 +500,9 @@ impl Store {
             self.passwords.refs.write().unwrap().insert(id, key);
         }
         Ok(())
+    }
+    fn password_key(&self, id: Uuid) -> Option<Uuid> {
+        self.passwords.refs.read().unwrap().get(&id).copied()
     }
     fn session_key(db: &Connection, id: Uuid) -> Result<Option<Uuid>> {
         db.query_row(
@@ -611,25 +616,16 @@ impl Store {
         Ok(())
     }
     pub fn forget_session(&mut self, id: Uuid) -> Result<()> {
-        let tx = self.db.transaction().map_err(store_error)?;
-        Self::retire_session(&tx, id)?;
-        {
-            let mut refs = self.sessions.refs.write().unwrap();
-            tx.commit().map_err(store_error)?;
-            refs.remove(&id);
-        }
-        self.retry_cleanup();
-        Ok(())
+        self.remove_login(id, None, false)
     }
     pub fn forget(&mut self, id: Uuid) -> Result<()> {
-        self.remove_login(id, false)
+        self.remove_login(id, self.password_key(id), false)
     }
     pub fn forget_password(&mut self, id: Uuid) -> Result<()> {
         let keep_terminal = self.is_terminal_only(id)?;
-        self.remove_login(id, keep_terminal)
+        self.remove_login(id, self.password_key(id), keep_terminal)
     }
-    fn remove_login(&mut self, id: Uuid, keep_terminal: bool) -> Result<()> {
-        let key = self.passwords.refs.read().unwrap().get(&id).copied();
+    fn remove_login(&mut self, id: Uuid, key: Option<Uuid>, keep_terminal: bool) -> Result<()> {
         let tx = self.db.transaction().map_err(store_error)?;
         if !keep_terminal {
             Self::retire_session(&tx, id)?;
@@ -651,7 +647,9 @@ impl Store {
             let mut refs = self.passwords.refs.write().unwrap();
             let mut session_refs = self.sessions.refs.write().unwrap();
             tx.commit().map_err(store_error)?;
-            refs.remove(&id);
+            if key.is_some() {
+                refs.remove(&id);
+            }
             if !keep_terminal {
                 session_refs.remove(&id);
             }

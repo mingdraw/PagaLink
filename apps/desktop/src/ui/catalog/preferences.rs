@@ -11,11 +11,7 @@ pub(super) fn status(
     let mut overlap = None;
     for item in &v.conflicts.items {
         let range = Span::conflict(item);
-        if item.first <= grant.last
-            && grant.first <= item.last
-            && item.owners.contains(&id)
-            && range.overlaps(grant)
-        {
+        if item.owners.contains(&id) && range.overlaps(grant) {
             if item.selected.is_none() {
                 return (
                     if range.covers(grant) {
@@ -124,23 +120,11 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
 
 pub(super) fn saved_row(rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
     let span = Span::preferred(rule).expect("catalog indexes only validated preferences");
-    let alias = v
-        .config
-        .profiles
-        .iter()
-        .find(|p| p.id == rule.profile)
-        .map_or("", |p| &p.alias);
-    let routes = v
-        .sessions
-        .get(&rule.profile)
-        .filter(|s| s.phase == Phase::Ready)
-        .and_then(|s| s.snapshot.as_ref());
-    let (label, color) = match routes {
+    let alias = v.profile(rule.profile).map_or("", |p| &p.alias);
+    let (label, color) = match v.live_grants(rule.profile) {
         None => ("等待上线", c.sub),
-        Some(s) if s.resources.iter().any(|r| Span::grant(r).covers(span)) => ("生效中", c.good),
-        Some(s) if s.resources.iter().any(|r| Span::grant(r).overlaps(span)) => {
-            ("部分匹配", c.warn)
-        }
+        Some(s) if s.iter().any(|r| Span::grant(r).covers(span)) => ("生效中", c.good),
+        Some(s) if s.iter().any(|r| Span::grant(r).overlaps(span)) => ("部分匹配", c.warn),
         Some(_) => ("无匹配路由", c.sub),
     };
     let key = rule.id;

@@ -1,16 +1,13 @@
 //! Only the requesting details page owns the result. Changing pages drops
 //! the receiver and cancels any in-flight read. Nothing goes to the log.
 use super::*;
-use async_channel::{Receiver, TryRecvError};
 use pagalink_contracts::wire::{GatewayInfo, LoginRealm};
-
-type Response = pagalink_contracts::Result<GatewayInfo>;
 
 pub(super) struct LoginCheck {
     profile: Uuid,
     version: u64,
-    pending: Receiver<Response>,
-    result: Option<Response>,
+    pending: Receiver<Reply<GatewayInfo>>,
+    result: Option<Reply<GatewayInfo>>,
     verified: bool,
 }
 
@@ -52,11 +49,7 @@ impl Dashboard {
         }
         if let Some(check) = &mut self.login_check {
             if check.result.is_none() {
-                check.result = match check.pending.try_recv() {
-                    Ok(answer) => Some(answer),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Closed) => Some(Err(Fault::Cancelled)),
-                };
+                check.result = poll_reply(&check.pending);
             }
             let label = if check.result.is_none() {
                 "取消查询"
@@ -85,17 +78,12 @@ impl Dashboard {
             },
             Style::Link,
             move |s, _, _| {
-                let (reply, pending) = async_channel::bounded(1);
-                let result = s
-                    .client
-                    .send(Action::CheckGateway {
-                        profile: id,
-                        version,
-                        approved: None,
-                        reply,
-                    })
-                    .err()
-                    .map(Err);
+                let (pending, result) = s.request(|reply| Action::CheckGateway {
+                    profile: id,
+                    version,
+                    approved: None,
+                    reply,
+                });
                 s.login_check = Some(LoginCheck {
                     profile: id,
                     version,

@@ -1,9 +1,11 @@
 use crate::backend::{Action, Client, View};
+use async_channel::{Receiver, Sender, TryRecvError};
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder as _,
     *,
 };
+use pagalink_contracts::Result as Reply;
 use pagalink_contracts::{
     wire::{ChallengeKind, SessionId, now},
     *,
@@ -391,6 +393,29 @@ fn btn(
     .into_any_element()
 }
 
+fn cancel_row(cx: &mut Ui, c: Colors, id: &'static str, back: Page) -> Div {
+    row().justify_end().child(btn(
+        cx,
+        c,
+        id,
+        "",
+        "取消",
+        Style::Normal,
+        move |s, w, cx| s.go(back, w, cx),
+    ))
+}
+
+fn form_actions(
+    cx: &mut Ui,
+    c: Colors,
+    back: Page,
+    cancel: &'static str,
+    (id, icon, label): (&'static str, &'static str, &'static str),
+    submit: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
+) -> Div {
+    cancel_row(cx, c, cancel, back).child(btn(cx, c, id, icon, label, Style::Primary, submit))
+}
+
 fn segments<T: Copy + Eq + 'static>(
     c: Colors,
     cx: &mut Ui,
@@ -406,6 +431,14 @@ fn segments<T: Copy + Eq + 'static>(
         }));
     }
     group
+}
+
+fn poll_reply<T>(pending: &Receiver<Reply<T>>) -> Option<Reply<T>> {
+    match pending.try_recv() {
+        Ok(value) => Some(value),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Closed) => Some(Err(Fault::Cancelled)),
+    }
 }
 
 fn on_enter(
@@ -542,6 +575,13 @@ impl Dashboard {
             self.error = Some(e.to_string());
         }
     }
+    fn request<T>(
+        &self,
+        action: impl FnOnce(Sender<Reply<T>>) -> Action,
+    ) -> (Receiver<Reply<T>>, Option<Reply<T>>) {
+        let (reply, pending) = async_channel::bounded(1);
+        (pending, self.client.send(action(reply)).err().map(Err))
+    }
     fn copy(&mut self, value: String, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         self.toast = Some((Instant::now(), "已复制到剪贴板".into()));
@@ -550,17 +590,17 @@ impl Dashboard {
         self.save_at(self.client.view().version, config, next)
     }
     fn save_at(&mut self, version: u64, config: Settings, next: Page) {
-        if let Err(e) = Router::compile(&config) {
+        if let Err(e) = self.queue_save(version, config, next) {
             self.error = Some(e.to_string());
-            return;
         }
-        if self.pending.is_some() {
-            return;
+    }
+    fn queue_save(&mut self, version: u64, config: Settings, next: Page) -> Reply<()> {
+        Router::compile(&config)?;
+        if self.pending.is_none() {
+            self.client.send(Action::Save(version, config))?;
+            self.pending = Some((version, next));
         }
-        match self.client.send(Action::Save(version, config)) {
-            Ok(()) => self.pending = Some((version, next)),
-            Err(err) => self.error = Some(err.to_string()),
-        }
+        Ok(())
     }
     fn bind_enter(
         &mut self,
@@ -604,10 +644,9 @@ impl Dashboard {
     ) {
         use crate::tray::Destination;
         let view = self.client.view();
-        let exists = |id| view.config.profiles.iter().any(|p| p.id == id);
         match destination {
             Destination::Main => return,
-            Destination::Page(Page::Details(id)) if !exists(id) => return,
+            Destination::Page(Page::Details(id)) if view.profile(id).is_none() => return,
             Destination::Page(page) => {
                 if self.page != page {
                     self.go(page, w, cx);
@@ -615,7 +654,7 @@ impl Dashboard {
             }
             Destination::Connect(id, version) => {
                 if view.version != version
-                    || !exists(id)
+                    || view.profile(id).is_none()
                     || self.page == Page::Login(id)
                     || view.phase(id).active()
                 {
@@ -660,13 +699,12 @@ impl Dashboard {
         self.bound = None;
         let view = self.client.view();
         let config = &view.config;
-        let profile = |id: Uuid| config.profiles.iter().find(|p| p.id == id);
         match page {
             Page::Plugins if !view.plugins.reading && view.plugins.read_at.is_none() => {
                 self.send(Action::ReadPluginVersions);
             }
             Page::Edit(id) => {
-                let old = id.and_then(profile);
+                let old = id.and_then(|id| view.profile(id));
                 self.protocol = old.map_or(Protocol::ATrust, |p| p.protocol);
                 let options = old.map(|p| &p.options);
                 (self.headscale, self.accept_routes) = match options {
@@ -725,7 +763,7 @@ impl Dashboard {
             }
             Page::Login(id) => {
                 self.login_version = view.version;
-                let current = profile(id);
+                let current = view.profile(id);
                 self.login_profile = current.cloned();
                 self.remember = view.saved.contains(&id)
                     && current.is_none_or(|p| p.protocol != Protocol::Tailscale);
@@ -739,7 +777,7 @@ impl Dashboard {
                     if p.protocol.plugin().capabilities.probe == GatewayProbe::LoginMethods {
                         self.begin_realms(id, None);
                     } else {
-                        self.login_fields(p, window, cx);
+                        self.login_fields(window, cx);
                     }
                 }
             }
@@ -878,21 +916,19 @@ impl Dashboard {
                     .child(brand(32.))
                     .child(title("PagaLink", 20., c.ink).font_weight(FontWeight::BOLD)),
             );
+        let nav_button = |cx: &mut Ui, id: &'static str, name, label: &'static str, page| {
+            let style = Style::Nav(self.page == page);
+            btn(cx, c, id, name, label, style, move |s, w, cx| {
+                s.go(page, w, cx)
+            })
+        };
         for (name, label, page) in [
             ("layout-dashboard", "连接概览", Page::Home),
             ("route", "统一路由", Page::Rules),
             ("activity", "路由诊断", Page::Diagnose),
             ("blocks", "插件管理", Page::Plugins),
         ] {
-            let item = btn(
-                cx,
-                c,
-                name,
-                name,
-                label,
-                Style::Nav(self.page == page),
-                move |s, w, cx| s.go(page, w, cx),
-            );
+            let item = nav_button(cx, name, name, label, page);
             if page == Page::Rules && unresolved > 0 {
                 nav = nav.child(
                     div().relative().w_full().child(item).child(
@@ -929,24 +965,14 @@ impl Dashboard {
                     )),
             )
             .child(list)
-            .child(btn(
-                cx,
-                c,
-                "new",
-                "plus",
-                "添加连接",
-                Style::Nav(self.page == Page::Edit(None)),
-                |s, w, cx| s.go(Page::Edit(None), w, cx),
-            ))
+            .child(nav_button(cx, "new", "plus", "添加连接", Page::Edit(None)))
             .child(line(c).my(px(7.)))
-            .child(btn(
+            .child(nav_button(
                 cx,
-                c,
                 "prefs",
                 "settings",
                 "设置与日志",
-                Style::Nav(self.page == Page::Preferences),
-                |s, w, cx| s.go(Page::Preferences, w, cx),
+                Page::Preferences,
             ))
     }
 }
@@ -959,9 +985,8 @@ impl Render for Dashboard {
                 .appearance
                 .is_dark(crate::desktop::is_system_dark(window.appearance())),
         );
-        self.selected.retain(|id| {
-            !view.phase(*id).active() && view.config.profiles.iter().any(|p| p.id == *id)
-        });
+        self.selected
+            .retain(|id| !view.phase(*id).active() && view.profile(*id).is_some());
         if let Some((version, next)) = self.pending
             && view.version > version
         {

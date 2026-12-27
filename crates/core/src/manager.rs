@@ -133,7 +133,6 @@ struct Slot {
     /// Valid for this connection only, unless the controller separately saves it.
     confirmed_profile: Option<Profile>,
     nodes: nodes::Reviews,
-    manual_routes: Vec<Resource>,
     routes_dirty: bool,
     pending_resume: Option<Secret>,
     saved_session: Option<SessionUpdate>,
@@ -154,7 +153,6 @@ impl Slot {
             lifecycle: id.boot,
             confirmed_profile: None,
             nodes: nodes::Reviews::default(),
-            manual_routes: vec![],
             routes_dirty: false,
             pending_resume: None,
             saved_session: None,
@@ -206,7 +204,7 @@ impl Slot {
             m.close();
         }
     }
-    fn request_refresh(&mut self) -> Result<()> {
+    fn request_refresh(&mut self, routes: &[Resource]) -> Result<()> {
         self.status.phase = Phase::Preparing;
         self.idle.pause();
         self.nodes.cancel_pending();
@@ -215,7 +213,7 @@ impl Slot {
             if std::mem::take(&mut self.routes_dirty) {
                 Message::UpdateRoutes {
                     epoch: self.refresh_epoch,
-                    routes: self.manual_routes.clone(),
+                    routes: routes.to_vec(),
                 }
             } else {
                 Message::Refresh(self.refresh_epoch)
@@ -282,7 +280,7 @@ impl State {
                 .resources
                 .allows_if(target, |r| !matches!(r.pattern, Pattern::Network(_)))
     }
-    fn selection(&self, bound: Option<Uuid>, target: &Target) -> (Decision, Vec<Uuid>) {
+    fn candidates(&self, bound: Option<Uuid>, target: &Target) -> (Vec<Uuid>, bool) {
         let mut owners = vec![];
         let mut skipped = false;
         for (&id, slot) in &self.sessions {
@@ -300,12 +298,7 @@ impl State {
                 owners.push(id);
             }
         }
-        owners.sort_unstable();
-        let mut decision = self.router.decide_live(bound, target, owners.clone());
-        if skipped && decision.owners.is_empty() && !self.claimed(target) {
-            decision.source = Some(Source::LocalNetwork);
-        }
-        (decision, owners)
+        (owners, skipped)
     }
     // A session being revalidated can still own the target. Its traffic
     // must not leak through a LAN exception belonging to another session.
@@ -319,12 +312,12 @@ impl State {
     }
 
     fn network_changed(&mut self) {
-        for slot in self.sessions.values_mut() {
+        for (&id, slot) in &mut self.sessions {
             // During login the child cannot consume Refresh yet. Discard its
             // first publication and start a new read once it enters work().
             match slot.status.phase {
                 Phase::Ready | Phase::Preparing if slot.status.snapshot.is_some() => {
-                    let _ = slot.request_refresh();
+                    let _ = slot.request_refresh(self.router.manual_routes(id));
                 }
                 Phase::Starting | Phase::Authenticating | Phase::Waiting | Phase::Preparing => {
                     slot.refresh_after_login = true;
@@ -432,22 +425,25 @@ impl Engine {
         let router = Router::compile(config)?;
         let profiles: HashMap<_, _> = config.profiles.iter().map(|p| (p.id, p.clone())).collect();
         let mut state = self.state.lock().unwrap();
-        if state.sessions.iter().any(|(id, s)| {
-            s.status.phase.active()
-                && profiles.get(id) != state.profiles.get(id)
-                && !state
-                    .profiles
-                    .get(id)
-                    .zip(profiles.get(id))
-                    .is_some_and(|(old, next)| s.nodes.permits_save(old, next))
-                && !profiles
-                    .get(id)
-                    .is_some_and(|p| s.confirmed_profile.as_ref() == Some(p))
-        }) {
-            return Err(Fault::Busy);
+        let State {
+            sessions,
+            profiles: previous,
+            idle_targets,
+            router: old_router,
+            ..
+        } = &mut *state;
+        for (id, slot) in sessions.iter().filter(|(_, s)| s.status.phase.active()) {
+            let (old, next) = (previous.get(id), profiles.get(id));
+            if old != next
+                && !old
+                    .zip(next)
+                    .is_some_and(|(a, b)| slot.nodes.permits_save(a, b))
+                && next.is_none_or(|p| slot.confirmed_profile.as_ref() != Some(p))
+            {
+                return Err(Fault::Busy);
+            }
         }
-        let previous = std::mem::take(&mut state.profiles);
-        state.sessions.retain(|id, slot| {
+        sessions.retain(|id, slot| {
             previous
                 .get(id)
                 .zip(profiles.get(id))
@@ -455,37 +451,35 @@ impl Engine {
                     old.same_login(next) || slot.confirmed_profile.as_ref() == Some(next)
                 })
         });
-        let old_targets = std::mem::replace(&mut state.idle_targets, config.idle_targets.clone());
-        for (id, slot) in state.sessions.iter_mut() {
-            if old_targets.get(id) != config.idle_targets.get(id) {
+        for (id, slot) in sessions {
+            if idle_targets.get(id) != config.idle_targets.get(id) {
                 slot.idle = idle::Timer::default();
                 slot.sync_idle(config.idle_targets.get(id));
             }
             let routes = router.manual_routes(*id);
-            if routes != slot.manual_routes {
-                slot.manual_routes = routes;
-                if slot.status.phase.active() {
-                    slot.routes_dirty = true;
-                    if let Some(snapshot) = &slot.status.snapshot {
-                        if let Some(m) = &slot.mux {
-                            let manual: HashSet<_> = slot.manual_routes.iter().collect();
-                            m.retain(|t| {
-                                snapshot
-                                    .resources
-                                    .allows_if(t, |r| !r.manual() || manual.contains(r))
-                            });
-                        }
-                        if slot.request_refresh().is_err() {
-                            slot.cancel.cancel();
-                        }
-                    } else {
-                        slot.refresh_after_login = true;
-                    }
-                }
+            if !slot.status.phase.active() || routes == old_router.manual_routes(*id) {
+                continue;
+            }
+            slot.routes_dirty = true;
+            let Some(snapshot) = &slot.status.snapshot else {
+                slot.refresh_after_login = true;
+                continue;
+            };
+            if let Some(m) = &slot.mux {
+                let manual: HashSet<_> = routes.iter().collect();
+                m.retain(|t| {
+                    snapshot
+                        .resources
+                        .allows_if(t, |r| !r.manual() || manual.contains(r))
+                });
+            }
+            if slot.request_refresh(routes).is_err() {
+                slot.cancel.cancel();
             }
         }
-        state.profiles = profiles;
-        state.router = router;
+        idle_targets.clone_from(&config.idle_targets);
+        *previous = profiles;
+        *old_router = router;
         drop(state);
         self.notify_change();
         Ok(())
@@ -536,7 +530,14 @@ impl Engine {
     }
     pub fn diagnose(&self, bound: Option<Uuid>, target: &Target) -> Diagnosis {
         let state = self.state.lock().unwrap();
-        let (decision, advertised_by) = state.selection(bound, target);
+        // Only diagnostics need a sorted copy of all candidates before ranking.
+        let (mut advertised_by, skipped) = state.candidates(bound, target);
+        let mut decision = state
+            .router
+            .decide_live(bound, target, advertised_by.clone());
+        if skipped && decision.owners.is_empty() && !state.claimed(target) {
+            decision.source = Some(Source::LocalNetwork);
+        }
         if state.controller_late(SystemTime::now()) {
             return Diagnosis {
                 decision,
@@ -545,17 +546,13 @@ impl Engine {
                 recent_tcp: None,
             };
         }
-        let authorization = decision.owner().and_then(|id| {
-            state
-                .sessions
-                .get(&id)
-                .ok_or(Fault::ProfileOffline)?
-                .authorize(target)
-        });
-        let recent_tcp = decision
+        advertised_by.sort_unstable();
+        let owner = decision
             .owner()
+            .and_then(|id| state.sessions.get(&id).ok_or(Fault::ProfileOffline));
+        let authorization = owner.and_then(|s| s.authorize(target));
+        let recent_tcp = owner
             .ok()
-            .and_then(|id| state.sessions.get(&id))
             .and_then(|s| s.tcp_history.get(target, bound.is_none()));
         Diagnosis {
             decision,
@@ -565,16 +562,17 @@ impl Engine {
         }
     }
     fn scoped<T>(&self, id: SessionId, action: impl FnOnce(&mut Slot) -> Result<T>) -> Result<T> {
-        self.scoped_with_idle(id, |slot, _| action(slot))
+        self.with_policy(id, |slot, _, _| action(slot))
     }
-    fn scoped_with_idle<T>(
+    fn with_policy<T>(
         &self,
         id: SessionId,
-        action: impl FnOnce(&mut Slot, Option<&IdleTarget>) -> Result<T>,
+        action: impl FnOnce(&mut Slot, &[Resource], Option<&IdleTarget>) -> Result<T>,
     ) -> Result<T> {
         let mut state = self.state.lock().unwrap();
         let State {
             sessions,
+            router,
             idle_targets,
             ..
         } = &mut *state;
@@ -582,7 +580,11 @@ impl Engine {
             .get_mut(&id.profile)
             .filter(|s| s.status.id == id && !s.cancel.is_cancelled())
             .ok_or(Fault::Stale)?;
-        action(slot, idle_targets.get(&id.profile))
+        action(
+            slot,
+            router.manual_routes(id.profile),
+            idle_targets.get(&id.profile),
+        )
     }
     pub fn answer(&self, id: SessionId, challenge: Uuid, value: Secret) -> Result<()> {
         self.scoped(id, |s| {
@@ -753,11 +755,11 @@ impl Engine {
             .map_err(|_| Fault::Timeout)?
     }
     pub fn refresh(&self, id: SessionId) -> Result<()> {
-        self.scoped(id, |s| {
+        self.with_policy(id, |s, routes, _| {
             if s.status.phase != Phase::Ready {
                 return Err(Fault::ProfileOffline);
             }
-            s.request_refresh()
+            s.request_refresh(routes)
         })?;
         self.notify_change();
         Ok(())
@@ -957,7 +959,8 @@ impl Engine {
             let decision = if bound.is_some() {
                 state.router.decide(bound, &target)
             } else {
-                state.selection(None, &target).0
+                let (owners, _) = state.candidates(None, &target);
+                state.router.decide_live(None, &target, owners)
             };
             if decision.owners.is_empty() {
                 if resume.is_some() {
@@ -1137,12 +1140,10 @@ impl Engine {
             {
                 return Err(Fault::Authentication);
             }
-            let manual_routes = st.router.manual_routes(profile);
             st.sessions.insert(
                 profile,
                 Slot {
                     confirmed_profile: approved.map(|_| cfg.clone()),
-                    manual_routes,
                     pending_resume: resume,
                     allow_save: cfg.auto_connect && cfg.protocol.plugin().capabilities.resume,
                     ..Slot::new(id, cancel.clone(), rx)
@@ -1232,11 +1233,11 @@ impl Engine {
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
         let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
-        let init = self.scoped(id, |s| {
-            Ok(if s.manual_routes.is_empty() {
+        let init = self.with_policy(id, |_, routes, _| {
+            Ok(if routes.is_empty() {
                 Message::Init(cfg.clone())
             } else {
-                Message::InitWithRoutes(cfg.clone(), s.manual_routes.clone())
+                Message::InitWithRoutes(cfg.clone(), routes.to_vec())
             })
         })?;
         let initialized = tokio::select! {
@@ -1375,7 +1376,7 @@ impl Engine {
                 return Err(Fault::Protocol);
             }
         }
-        self.scoped_with_idle(id, |s, idle| {
+        self.with_policy(id, |s, routes, idle| {
             match msg {
                 Message::DerpRetry(retry)
                     if matches!(s.status.phase, Phase::Ready | Phase::Preparing) =>
@@ -1449,11 +1450,10 @@ impl Engine {
                     if !matches!(s.status.phase, Phase::Preparing | Phase::Ready) {
                         return Err(Fault::Protocol);
                     }
-                    if s.refresh_after_login {
-                        s.refresh_after_login = false;
-                        return s.request_refresh();
+                    if std::mem::take(&mut s.refresh_after_login) {
+                        return s.request_refresh(routes);
                     }
-                    let manual: HashSet<_> = s.manual_routes.iter().collect();
+                    let manual: HashSet<_> = routes.iter().collect();
                     if snapshot.resources.iter().any(|r| {
                         matches!(r.channel, Channel::Manual | Channel::ManualDns)
                             && !manual.contains(r)
@@ -1519,14 +1519,14 @@ impl Engine {
             st.shutting_down = true;
             st.sessions.keys().copied().collect::<Vec<_>>()
         };
-        let mut tasks = tokio::task::JoinSet::new();
-        for id in ids {
-            let engine = self.clone();
-            tasks.spawn(async move {
-                engine.disconnect(id).await;
-            });
+        // Revoke every session before waiting for any plugin to exit.
+        let pending: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| self.begin_disconnect(id))
+            .collect();
+        for mut done in pending {
+            let _ = done.wait_for(|v| *v).await;
         }
-        while tasks.join_next().await.is_some() {}
     }
 }
 
