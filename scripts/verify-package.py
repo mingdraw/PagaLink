@@ -171,14 +171,20 @@ def verify_source():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--app-only", action="store_true")
+    parser.add_argument("--source-only", action="store_true")
     parser.add_argument("--stage-dir", type=Path, help="verify a separate local component build")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--pack", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="launch the verified macOS application using a temporary profile")
     args = parser.parse_args()
+    if args.source_only:
+        if args.app_only or args.stage_dir or args.pack or args.preflight or args.smoke:
+            parser.error("--source-only cannot be combined with app checks")
+        verify_source()
+        return
     if args.stage_dir:
-        if not args.app_only or args.pack or args.preflight:
-            parser.error("--stage-dir requires --app-only without --pack or --preflight")
+        if not args.app_only or args.preflight:
+            parser.error("--stage-dir requires --app-only without --preflight")
     if args.preflight:
         mac = sys.platform == "darwin"
         validate_stage(DIST / ("PagaLink.app" if mac else "PagaLink-Windows-x64"), mac, complete=False)

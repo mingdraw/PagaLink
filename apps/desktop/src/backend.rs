@@ -1,4 +1,5 @@
 //! Single owner of persistent settings and listeners. UI and tray only exchange commands and snapshots.
+use crate::update;
 use async_channel::{Receiver, Sender};
 use pagalink_contracts::{wire::*, *};
 use pagalink_core::{
@@ -130,6 +131,7 @@ pub enum Action {
     RetryPorts,
     RetryTunnel,
     ReadPluginVersions,
+    Update(update::Command),
     TunnelService(pagalink_tun::ServiceAction),
     VerifyDemo([SessionId; 2]),
 }
@@ -168,6 +170,7 @@ pub struct View {
     pub config: Arc<Settings>,
     pub version: u64,
     pub plugins: Arc<PluginInventory>,
+    pub update: update::Status,
     pub sessions: HashMap<Uuid, ProfileStatus>,
     pub local: LocalNetworks,
     pub node_question: Option<pagalink_core::NodeQuestion>,
@@ -612,6 +615,10 @@ impl Client {
     pub fn test_plugins(&self, plugins: Arc<PluginInventory>) {
         Arc::make_mut(&mut self.data.write().unwrap()).plugins = plugins;
     }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_update(&self, update: update::Status) {
+        Arc::make_mut(&mut self.data.write().unwrap()).update = update;
+    }
     pub fn view(&self) -> Arc<View> {
         self.data.read().unwrap().clone()
     }
@@ -722,8 +729,10 @@ impl Backend {
             .with_password_source(Arc::new(move |id| passwords.get(id)));
         let (sender, rx) = async_channel::bounded(64);
         let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let updater = update::Controller::new(store.check_updates_on_startup()?);
         let view = View {
             config: config.into(),
+            update: updater.status.clone(),
             log_root: directory.join("logs"),
             temporary: temporary.is_some(),
             ..Default::default()
@@ -744,6 +753,7 @@ impl Backend {
             .map_err(|_| Fault::ProcessLost)?;
         let mut worker = Worker {
             store,
+            updater,
             logs: logs::Journal::default(),
             view,
             engine,
@@ -862,6 +872,7 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
 
 struct Worker {
     store: Store,
+    updater: update::Controller,
     logs: logs::Journal,
     view: View,
     engine: Engine,
@@ -879,6 +890,11 @@ struct Worker {
     sequence: u64,
 }
 impl Worker {
+    fn can_install(&self) -> bool {
+        self.service_jobs.is_empty()
+            && self.login_checks.is_empty()
+            && !self.engine.statuses().values().any(|s| s.phase.active())
+    }
     async fn sample_network(&self, previous: &mut Option<Network>) -> Result<()> {
         let sample = tokio::task::spawn_blocking(Network::read)
             .await
@@ -918,6 +934,9 @@ impl Worker {
             self.view.service = pagalink_tun::ServiceState::Unavailable;
         }
         self.bind().await;
+        if !self.view.temporary && std::env::var("PAGALINK_ROLLED_BACK").as_deref() == Ok("1") {
+            self.notice("更新未完成，已重新打开原版本。请前往发布页手动更新。");
+        }
         self.warn_vault_cleanup();
         self.engine.controller_tick();
         self.publish();
@@ -925,6 +944,15 @@ impl Worker {
             let action = tokio::select! {
                 biased;
                 cmd=rx.recv()=>match cmd {Err(_)=>break,Ok(a)=>Some(a)},
+                event=self.updater.next()=>{
+                    let allowed = !rx.is_closed() && self.can_install();
+                    if self.updater.finish(event,allowed) {
+                        rx.close();
+                        break;
+                    }
+                    self.publish();
+                    continue;
+                }
                 Some(result)=self.plugin_jobs.join_next()=>{
                     let plugins = Arc::make_mut(&mut self.view.plugins);
                     if let Ok((id, version)) = result {
@@ -1052,6 +1080,7 @@ impl Worker {
         self.engine.shutdown().await;
         self.remember.clear();
         self.publish();
+        self.updater.shutdown();
     }
     async fn bind(&mut self) {
         if let Err(err) = self
@@ -1147,6 +1176,16 @@ impl Worker {
     }
     async fn handle(&mut self, cmd: Action) -> Result<()> {
         match cmd {
+            Action::Update(command) => {
+                if self.view.temporary {
+                    return Ok(());
+                }
+                if let update::Command::Automatic(enabled) = command {
+                    self.store.set_check_updates_on_startup(enabled)?;
+                }
+                let allowed = !matches!(command, update::Command::Install(_)) || self.can_install();
+                self.updater.handle(command, allowed);
+            }
             Action::Save(version, mut config) => {
                 retain_profile_order(&self.view.config, &mut config);
                 self.save_settings(version, config).await?;
@@ -1585,6 +1624,7 @@ impl Worker {
         Ok(())
     }
     fn publish(&mut self) {
+        self.view.update = self.updater.status.clone();
         let sessions = self.engine.statuses();
         self.view.node_question = self.engine.node_question();
         let previous = self.data.read().unwrap().clone();

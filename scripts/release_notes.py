@@ -1,0 +1,189 @@
+"""Build the GitHub release body from the relevant Git history. No network or LLM."""
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import tomllib
+
+from plugins import PLUGINS, ROOT
+
+REPO = "https://github.com/mingdraw/PagaLink"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+TAG = re.compile(rf"(?:plugin-([a-z0-9]+)-)?v({NUMBER}\.{NUMBER}\.{NUMBER})")
+LABELS = {"atrust": "aTrust", "easyconnect": "EasyConnect", "anyconnect": "AnyConnect",
+          "forticlient": "FortiClient", "tailscale": "Tailscale", "pagagateway": "PagaGateway"}
+VENDOR = {"atrust": "libreatrust-core", "easyconnect": "ec-compat", "tailscale": "tailscale-rs"}
+
+
+def git(*args, cwd=ROOT):
+    return subprocess.check_output(["git", *args], cwd=cwd, encoding="utf-8").strip()
+
+
+def numbers(version):
+    return tuple(map(int, version.split(".")))
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    plugin: str | None
+    version: str
+    app: str
+
+    @property
+    def base(self):
+        return f"v{self.app}"
+
+    @property
+    def title(self):
+        if self.plugin:
+            return f"{LABELS.get(self.plugin, self.plugin)} {self.version} · PagaLink {self.app}"
+        return f"PagaLink {self.version}"
+
+    def asset(self, platform):
+        suffix = f"-{self.base}-{self.plugin}-v{self.version}" if self.plugin else ""
+        return f"PagaLink{suffix}-{platform}.zip"
+
+
+def validate(tag, root=ROOT):
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError("expected vX.Y.Z or plugin-<id>-vX.Y.Z")
+    plugin, version = match.groups()
+    app = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    plist = plistlib.loads((root / "packaging/macos/Info.plist").read_bytes())
+    if plist["CFBundleShortVersionString"] != app or not TAG.fullmatch("v" + app):
+        raise ValueError("Cargo and macOS must have the same stable version")
+    expected = app
+    if plugin:
+        if plugin not in PLUGINS or plugin == "demo":
+            raise ValueError("unregistered or test plugin")
+        manifest = root / "adapters" / plugin / "Cargo.toml"
+        expected = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+    if version != expected:
+        raise ValueError(f"tag {tag} does not match package version {expected}")
+    return Release(tag, plugin, version, app)
+
+
+def previous(spec, tags):
+    eligible = []
+    for name in tags:
+        match = TAG.fullmatch(name)
+        if match and match[1] == spec.plugin and numbers(match[2]) < numbers(spec.version):
+            eligible.append((numbers(match[2]), name))
+    return max(eligible)[1] if eligible else None
+
+
+def entry(subject, body):
+    # Allow the author to provide one concise user-facing sentence, or opt out.
+    explicit = re.findall(r"^(?:Release-note|更新说明)[:：][ \t]*([^\r\n]+)", body, re.I | re.M)
+    if explicit:
+        return [s.strip() for s in explicit if s.strip().lower() not in {"skip", "none", "无"}]
+    subject = re.sub(r"^构建\s*\d+[\s:：·-]*", "", subject).strip()
+    if re.match(r"^(?:chore|ci|build|docs|test|style|refactor)(?:\([^)]*\))?!?[:：]|"
+                r"^(?:忽略|补充测试|更新文档|更新构建号|合并分支|Merge |Bump )", subject, re.I):
+        return []
+    return [subject] if subject else []
+
+
+def classify(text):
+    if re.match(r"^(?:fix|revert)\b", text, re.I) or re.search("修复|解决|修正|纠正", text):
+        return "问题修复"
+    if re.match(r"^feat\b", text, re.I) or re.search("新增|支持|增加|接入", text):
+        return "新增功能"
+    return "体验与性能优化"
+
+
+def summarize(commits):
+    groups = {"新增功能": [], "体验与性能优化": [], "问题修复": []}
+    seen = set()
+    for subject, body in commits:
+        for text in entry(subject, body):
+            group = classify(text)
+            text = re.sub(r"^(?:feat|perf|fix|revert)(?:\([^)]*\))?!?[:：]\s*", "", text, flags=re.I)
+            text = " ".join(text.split())
+            # A commit cannot inject a second heading, HTML, a ping or a remote image.
+            text = text.replace("<", "＜").replace(">", "＞").replace("@", "＠").replace("[", "［")
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            groups[group].append(text[:177] + "…" if len(text) > 180 else text)
+    sections = []
+    for group, items in groups.items():
+        if items:
+            rows = [f"- {s}" for s in items[:24]]
+            if len(items) > 24:
+                rows.append(f"- 另有 {len(items) - 24} 项{group}，请查看完整提交记录。")
+            sections.append(f"### {group}\n\n" + "\n".join(rows))
+    return "\n\n".join(sections)
+
+
+def curated(tag, text):
+    sections = re.split(r"^## (.+?)\s*$", text, flags=re.M)
+    for title, section in zip(sections[1::2], sections[2::2]):
+        if title == tag:
+            mark = re.search(r"<!-- through: ([0-9a-f]{40}) -->", section)
+            if not mark:
+                raise ValueError("a curated release needs a through commit")
+            return section.replace(mark[0], "").strip(), mark[1]
+    return "", None
+
+
+def notes(spec, root=ROOT):
+    def run(*args):
+        return git(*args, cwd=root)
+    tags = run("tag", "--merged", "HEAD").splitlines()
+    prior = previous(spec, tags)
+    paths = []
+    if spec.plugin:
+        if spec.base not in tags:
+            raise ValueError(f"plugin needs the reachable desktop tag {spec.base}")
+        if not prior or prior not in run("tag", "--contains", spec.base).splitlines():
+            prior = spec.base
+        paths = [f"adapters/{spec.plugin}", "apps/session", "crates/transport",
+                 "crates/contracts", "crates/gateway-tls", "crates/vpn-net", "crates/underlay"]
+        if spec.plugin in VENDOR:
+            paths.append("third_party/" + VENDOR[spec.plugin])
+    selected, through = curated(spec.tag, (root / "CHANGELOG.md").read_text(encoding="utf-8"))
+    if through:
+        run("merge-base", "--is-ancestor", through, "HEAD")
+        if prior:
+            run("merge-base", "--is-ancestor", prior, through)
+    start = through or prior
+    commits = run("log", "--no-merges", "--format=%s%x00%b%x00", f"{start}..HEAD" if start else "HEAD",
+                  "--", *paths).split("\0")
+    auto = summarize((s.strip(), b.strip()) for s, b in zip(commits[::2], commits[1::2]))
+    parts = []
+    if spec.plugin:
+        parts.append(f"适用于 PagaLink {spec.app}。仅更新 {LABELS.get(spec.plugin, spec.plugin)} "
+                     f"至 {spec.version}。请退出原应用后打开新副本，保留原副本以便回退。")
+    parts.extend(p for p in (selected, auto) if p)
+    if not selected and not auto:
+        parts.append("本次发布未单独列出用户可见的变化，详见提交记录。")
+    history = f"compare/{prior}...{spec.tag}" if prior else f"commits/{spec.tag}"
+    parts.extend(["<!-- pagalink:details -->", f"[查看提交记录]({REPO}/{history})"])
+    if spec.plugin:
+        parts.append(f"[主程序和其他插件的对应源码]({REPO}/releases/download/{spec.base}/PagaLink-source.zip)")
+    parts.append("下载对应平台的 ZIP 文件。源码和 SHA256SUMS 随版本提供。macOS 包为本地临时签名，未经公证。")
+    return "\n\n".join(parts) + "\n"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--github-output", type=Path)
+    args = parser.parse_args()
+    spec = validate(args.tag)
+    if args.github_output:
+        if git("rev-parse", f"refs/tags/{spec.tag}^{{commit}}") != git("rev-parse", "HEAD"):
+            raise ValueError("release tag does not point to this checkout")
+        with args.github_output.open("a", encoding="utf-8") as output:
+            print(f"plugin={spec.plugin or ''}\ntitle={spec.title}\nbase={spec.base}", file=output)
+    body = notes(spec)
+    if args.out:
+        args.out.write_text(body, encoding="utf-8", newline="\n")
+    else:
+        print(body, end="")

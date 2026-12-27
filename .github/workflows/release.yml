@@ -1,0 +1,143 @@
+name: PagaLink releases
+on:
+  push:
+    tags: ['v*', 'plugin-*-v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'mingdraw/PagaLink'
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.plan.outputs.plugin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/test-release.py
+      - run: python scripts/test-plugin-update.py
+      - id: plan
+        run: python scripts/release_notes.py "$GITHUB_REF_NAME" --out notes.md --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
+          if-no-files-found: error
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Use tested Rust components
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup override set 1.100.1
+          rustc -vV
+      - if: needs.plan.outputs.plugin == ''
+        run: cargo fmt --all -- --check
+      - if: needs.plan.outputs.plugin == ''
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: needs.plan.outputs.plugin == ''
+        run: cargo test --locked --workspace
+      - if: needs.plan.outputs.plugin == ''
+        run: python scripts/test-update-watcher.py
+      - if: needs.plan.outputs.plugin == '' && runner.os == 'macOS'
+        run: bash scripts/package-macos.sh release
+      - if: needs.plan.outputs.plugin == '' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - if: needs.plan.outputs.plugin == ''
+        run: python scripts/verify-package.py --app-only --pack
+      - if: needs.plan.outputs.plugin == ''
+        name: Verify the native desktop can stage the actual release and cancel the handoff
+        env:
+          PAGALINK_UPDATE_TEST_DIR: ${{ github.workspace }}/dist
+        run: cargo test --locked -p pagalink-desktop update::install::tests::packaged_update_preflight -- --ignored --exact
+      - if: needs.plan.outputs.plugin != ''
+        name: Fetch and verify matching desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python scripts/release_assets.py fetch-base "$GITHUB_REF_NAME"
+      - if: needs.plan.outputs.plugin != ''
+        name: Test adapter, build one plugin and check the original desktop
+        env:
+          PLUGIN: ${{ needs.plan.outputs.plugin }}
+        shell: bash
+        run: |
+          cargo test --locked -p "pagalink-$PLUGIN"
+          python scripts/release_assets.py build-plugin "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ runner.os }}
+          path: ${{ needs.plan.outputs.plugin == '' && 'dist/PagaLink-*.zip' || 'dist/plugin/PagaLink-*.zip' }}
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify corresponding source and locked dependencies
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          cargo fetch --locked
+          python scripts/package-source.py
+          python scripts/verify-package.py --source-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-source
+          path: dist/PagaLink-source.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [plan, build, source]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: assets
+      - name: Verify GitHub digests before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_assets.py publish "$GITHUB_REF_NAME" --out assets --notes notes.md

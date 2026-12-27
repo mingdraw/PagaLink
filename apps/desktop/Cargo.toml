@@ -13,7 +13,7 @@ pagalink-contracts.workspace = true
 pagalink-core.workspace = true
 pagalink-platform.workspace = true
 pagalink-tun.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 async-channel.workspace = true
 tempfile = "3"
 
@@ -23,6 +23,9 @@ image-codec = { package = "image", version = "0.25", default-features = false, f
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+semver = "1"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 zeroize.workspace = true
 time = { version = "0.3", default-features = false }
 jiff = "1"

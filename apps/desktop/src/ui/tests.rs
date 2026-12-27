@@ -1472,6 +1472,45 @@ fn http_origin_round_trips_without_adding_an_explicit_default_port(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn update_prompt_download_and_restart_are_separate_actions(cx: &mut TestAppContext) {
+    use crate::update::{Command, Phase as UpdatePhase, Status};
+    mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
+        let mut status = Status::preview();
+        client.test_update(status.clone());
+        w.render_frame(cx);
+        w.click("view-update", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::Dismiss))
+        ));
+        assert!(rx.is_empty());
+        w.click("auto-update", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::Automatic(false)))
+        ));
+        w.click("check-update", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Update(Command::Check))));
+        w.click("download-update", cx);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::Update(Command::Download(tag))) if tag=="v0.1.1")
+        );
+        status.phase = UpdatePhase::Downloading(57);
+        client.test_update(status.clone());
+        w.render_frame(cx);
+        assert!(w.try_find("install-update").is_none());
+        w.click("cancel-update", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Update(Command::Cancel))));
+        status.phase = UpdatePhase::Ready;
+        client.test_update(status);
+        w.render_frame(cx);
+        w.click("install-update", cx);
+        assert!(matches!(rx.try_recv(),Ok(Action::Update(Command::Install(tag))) if tag=="v0.1.1"));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn minimum_window_selection_diagnosis_and_preferences(cx: &mut TestAppContext) {
     let mut cfg = Settings::default();
     let [_, id] = crate::desktop::demo(&mut cfg);

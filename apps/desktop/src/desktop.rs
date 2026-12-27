@@ -109,6 +109,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     // The remaining views use disconnected, synthetic clients. They have no
     // command receiver, access to the user's store or ability to log in.
     let detached = |cfg| Client::for_test(cfg).0;
+    let update = detached(Settings::default());
+    update.test_update(crate::update::Status::preview());
+    capture("update-banner", Page::Home, Some(update), w, cx);
+    capture("update", Page::Preferences, None, w, cx);
     capture(
         "welcome",
         Page::Home,
@@ -770,7 +774,14 @@ async fn wait_signal(
 pub fn run() -> pagalink_contracts::Result<()> {
     let launched = Instant::now();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args == ["--check-plugins"] {
+    if args.first().is_some_and(|s| s == "--check-update")
+        && args != ["--check-update", concat!("v", env!("CARGO_PKG_VERSION"))]
+    {
+        return Err(Fault::InvalidProfile);
+    }
+    if args == ["--check-plugins"]
+        || args == ["--check-update", concat!("v", env!("CARGO_PKG_VERSION"))]
+    {
         // Used by the packager, including when replacing just one component.
         // Do not open the user's store, take the app lock or start the UI.
         let engine = pagalink_core::Engine::new(&Settings::default())?;
@@ -908,6 +919,9 @@ pub fn run() -> pagalink_contracts::Result<()> {
         })
         .detach();
         show(cx, client.clone(), opening.clone(), Destination::Main);
+        if smoke.is_none() {
+            let _ = client.send(Action::Update(crate::update::Command::Startup));
+        }
         let updates = client.updates();
         cx.spawn(async move |cx| {
             let start = Instant::now();
@@ -1122,6 +1136,10 @@ fn show(
         let ok = opened.is_ok();
         if !ok {
             cx.update(|cx| cx.quit());
+        } else if std::env::var_os("PAGALINK_UPDATE_LAUNCH").is_some() {
+            cx.background_executor()
+                .spawn(async { crate::update::confirm_launch() })
+                .detach();
         }
     })
     .detach();

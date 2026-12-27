@@ -25,6 +25,8 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: python scripts/test-plugin-update.py
+      - run: python scripts/test-release.py
+      - run: python scripts/test-update-watcher.py
       - if: runner.os == 'macOS'
         run: bash scripts/package-macos.sh
       - if: runner.os == 'Windows'

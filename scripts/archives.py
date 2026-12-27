@@ -5,19 +5,9 @@ import os
 import stat
 import zipfile
 from pathlib import PurePosixPath
-from plugins import PLUGINS
+from plugins import PLUGINS, ROOT
 
-NOTICES = (
-    "LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/ec-compat/LICENSE",
-    "third_party/ec-compat/PAGALINK.md", "third_party/ec-compat/NOTICE.md",
-    "third_party/ec-compat/PROVENANCE.md", "third_party/ec-compat/THIRD_PARTY_NOTICES.md",
-    "third_party/ec-compat/LICENSES/GPL-3.0-only.txt",
-    "third_party/ec-compat/LICENSES/AGPL-3.0-only.txt",
-    "third_party/ec-compat/LICENSES/BSD-3-Clause-GeiserX-tailscale-rs.txt",
-    "third_party/libreatrust-core/LICENSE.txt", "third_party/libreatrust-core/PAGALINK.md",
-    "third_party/tailscale-rs/LICENSE", "third_party/tailscale-rs/PAGALINK.md",
-    "third_party/notices/README.md",
-)
+NOTICES = tuple((ROOT / "packaging/notices.txt").read_text(encoding="utf-8").splitlines())
 VENDOR_NOTICES = {
     "atrust": "third_party/libreatrust-core/",
     "easyconnect": "third_party/ec-compat/",

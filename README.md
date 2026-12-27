@@ -2,7 +2,7 @@
 
 PagaLink 是一款桌面 VPN 聚合客户端。多个 VPN 独立登录，macOS 通过一张虚拟网卡接收流量。应用按域名、IP 和端口选择在线 VPN，再用该 VPN 的解析规则和隧道访问目标。多个 VPN 同时使用 `db.corp.test:5432` 或相同私网网段时，可以指定首选 VPN。
 
-**0.1.0 开发版**。支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。macOS Apple Silicon 已有本地应用包。Windows x64 待实机编译和验证。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
+**[PagaLink 0.1.0](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.0)** 支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。发布页提供 macOS Apple Silicon 和 Windows x64 应用包、对应源码及 SHA-256 校验文件。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
 
 ![PagaLink 连接概览](docs/连接概览.png)
 
@@ -149,7 +149,15 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 - 在「连接概览 → VPN 连接」或左侧「我的 VPN」中，拖动名称或六点手柄到目标行。两个列表和托盘使用同一顺序，重启后保留。排序不会改变首选 VPN 或切换已建立的连接。
 - 托盘菜单显示网络入口状态和在线数量。展开某个 VPN 可以查看详情、连接、去验证、取消连接或断开。也可以直接打开「统一路由」「路由诊断」和「设置与日志」。
 - 托盘可用时，关闭窗口会保留连接。macOS 上点击红色关闭按钮或按 ⌘W 会收进菜单栏并隐藏程序坞图标。点击黄色最小化按钮仍保留图标。从菜单栏选择「显示 PagaLink」可恢复窗口和图标。
-- 要结束全部会话并退出，请在托盘或「设置与日志」选择「退出 PagaLink」。macOS 更新时请先按 ⌘Q 完全退出旧版，再打开新版应用，核对「设置与日志」中的构建号。
+- 要结束全部会话并退出，请在托盘或「设置与日志」选择「退出 PagaLink」。macOS 手动更换应用时请先按 ⌘Q 完全退出旧版，再打开新版应用，核对「设置与日志」中的构建号。
+
+### 应用更新
+
+在「设置与日志 → 应用更新」查看当前版本、检查新版本或打开 [GitHub 发布页](https://github.com/mingdraw/PagaLink/releases)。默认每次启动检查一次正式版，可随时关闭，关闭后仍能手动检查。检查只请求公开的发布信息，不上传 VPN 配置、凭据或日志。
+
+发现新版本时可以先查看更新说明，选「稍后」继续使用。点击「下载更新」后可查看进度或取消。下载和检查不会断开 VPN。完成工作并断开全部 VPN 后，点击「重启并安装」。客户端会先验证安装包和插件，再关闭入口、替换应用并重新打开。macOS 网卡组件仍需按提示手动更新。
+
+自动安装适用于可写目录中的完整 `PagaLink.app` 或 `PagaLink-Windows-x64`。请把个人文件放在应用目录外。若提示额外文件、签名异常或插件将降级，自动安装会停止。版本选择、回退和发布方法见[自动更新与发布](docs/自动更新.md)。
 
 ## 统一路由和域名解析
 
@@ -164,7 +172,7 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 
 首次使用时虚拟网卡处于停用状态。请运行完整的 `PagaLink.app`，在「连接概览」手动[安装组件](docs/安装网卡组件.png)。之前已启用的配置会显示「安装并启用」。组件按需运行，应用保存启停设置和接管范围。停用虚拟网卡或退出应用会撤下虚拟网卡、临时路由和分域 DNS。手动启用的固定 TCP 映射独立工作。
 
-开发版按本次签名和当前 Mac 用户核对组件。更换构建或用户后，若提示不匹配，请点「更新组件」。要卸载，先停用虚拟网卡，再点「卸载组件」。安装、更新和卸载需要管理员授权。
+应用按本次签名和当前 Mac 用户核对组件。更换构建或用户后，若提示不匹配，请点「更新组件」。要卸载，先停用虚拟网卡，再点「卸载组件」。安装、更新和卸载需要管理员授权。
 
 | 接管范围 | 流量处理 |
 | --- | --- |
@@ -195,6 +203,8 @@ cargo fmt --all -- --check
 直接运行 `target/debug/pagalink-desktop` 或 Windows 对应的 .exe 即可。主程序和各个 `pagalink-session-<类型>` 插件放在同一目录，Windows 文件名带 `.exe`。运行 `target/debug/pagalink-desktop --check-plugins` 可离线核对真实 VPN 插件版本和通信兼容性。此命令不打开配置库或连接网关。桌面端在其他系统上未开放。
 
 ### 单独更新 VPN 插件
+
+维护者可以用独立的 Git 标签生成[单插件更新副本](docs/自动更新.md#单独发布一个插件)。使用者无需安装 Git，退出原应用后打开副本即可。插件管理页的「重新读取」只核对本机文件。
 
 每种类型有独立的可执行程序和版本。可选 `atrust`、`easyconnect`、`forticlient`、`anyconnect`、`tailscale`、`pagagateway`。Headscale 属于 `tailscale`。协议库升级且接口兼容时，只需构建相应插件。模拟测试使用独立的 `pagalink-session-demo`。
 
@@ -246,7 +256,7 @@ target/debug/pagalink-desktop --render-check --small
 
 在 `isolation` 和 `soak` 命令前设置 `PAGALINK_TEST_APP=1` 可直接测试运行包内的会话进程。此时长测采样使用 `python3 scripts/measure-macos.py --soak-app-sample`。在长测命令前加 `PAGALINK_SOAK_CHANGES=1` 可模拟连续的网络变化通知。
 
-开发脚本默认只生成可运行的应用和随附许可文件。旧的 ZIP 和 SHA256SUMS 不随本机构建更新。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 脚本需要在 Windows 上运行。源码和发布归档工具留在 `scripts` 下供以后单独使用。
+开发脚本默认只生成可运行的应用和随附许可文件。旧的 ZIP 和 SHA256SUMS 不随本机构建更新。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 脚本需要在 Windows 上运行。[发布工作流](.github/workflows/release.yml)在推送版本标签后构建两个平台的 ZIP、对应源码和校验文件。
 
 ## 本机数据与回滚
 

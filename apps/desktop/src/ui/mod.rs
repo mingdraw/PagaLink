@@ -31,6 +31,7 @@ mod routes;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod updates;
 mod validation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1066,6 +1067,9 @@ impl Render for Dashboard {
             .filter(|item| item.selected.is_none())
             .count();
         let mut main = col().min_w_0().flex_1().h_full().gap_0();
+        if let Some(banner) = self.update_banner(&view, c, cx) {
+            main = main.child(banner);
+        }
         if matches!(self.page, Page::Home | Page::Details(_)) && unresolved > 0 {
             main = main.child(
                 row()

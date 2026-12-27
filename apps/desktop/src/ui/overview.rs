@@ -454,7 +454,11 @@ impl Dashboard {
         let mut panel = col().child(
             row()
                 .justify_between()
-                .child(header("设置与日志", "管理本机访问、登录凭据和诊断日志", c))
+                .child(header(
+                    "设置与日志",
+                    "管理应用更新、本机访问、登录凭据和诊断日志",
+                    c,
+                ))
                 .child(btn(
                     cx,
                     c,
@@ -547,7 +551,7 @@ impl Dashboard {
                         },
                     )),
             );
-        panel = panel.child(prefs);
+        panel = panel.child(self.update_card(v, c, cx)).child(prefs);
         let mut creds = card(c).child(title("登录凭据", 16., c.ink)).child(subtitle(
             if cfg!(target_os = "macos") {
                 "各 VPN 的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"

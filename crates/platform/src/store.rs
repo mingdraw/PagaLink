@@ -221,6 +221,30 @@ impl Store {
         }
         if blocked { Err(Fault::Vault) } else { Ok(()) }
     }
+    // This desktop preference is independent of connection revisions. Changing
+    // it must not invalidate a login, rebind a port or rewrite VPN settings.
+    pub fn check_updates_on_startup(&self) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT check_updates FROM preferences WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(store_error)
+    }
+    pub fn set_check_updates_on_startup(&self, enabled: bool) -> Result<()> {
+        match self
+            .db
+            .execute(
+                "UPDATE preferences SET check_updates=?1 WHERE id=1",
+                [enabled],
+            )
+            .map_err(store_error)?
+        {
+            1 => Ok(()),
+            _ => Err(Fault::Storage),
+        }
+    }
     pub fn load(&self) -> Result<Settings> {
         let mut profiles = Vec::new();
         let mut idle_targets = HashMap::new();
@@ -679,6 +703,16 @@ fn migrate(db: &mut Connection) -> Result<()> {
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
         }
+        if !db
+            .prepare("SELECT * FROM preferences LIMIT 0")
+            .map_err(store_error)?
+            .column_names()
+            .any(|name| name == "check_updates")
+        {
+            db.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1));"
+            ).map_err(store_error)?;
+        }
         return Ok(());
     }
     let tx = db.transaction().map_err(store_error)?;
@@ -689,8 +723,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
         CREATE TABLE rules(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES profiles ON DELETE CASCADE,value TEXT NOT NULL);
         CREATE TABLE preferences(id INTEGER PRIMARY KEY CHECK(id=1),dark INTEGER NOT NULL,forbid_forward INTEGER NOT NULL,
             tunnel_enabled INTEGER NOT NULL DEFAULT 0,tunnel_all INTEGER NOT NULL DEFAULT 0,
-            appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark')));
-        INSERT INTO preferences VALUES(1,0,0,0,0,'auto');").map_err(store_error)?;
+            appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark')),
+            check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1)));
+        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1);").map_err(store_error)?;
     tx.pragma_update(None, "user_version", BASE_VERSION)
         .map_err(store_error)?;
     tx.commit().map_err(store_error)
@@ -789,6 +824,37 @@ mod tests {
         assert!(!db.has_session(id) && !db.passwords().has(id));
         assert_eq!(db.load().unwrap().profiles[0].terminal_id(), id);
         assert_eq!(keychain.0.read().unwrap().len(), 1);
+    }
+    #[test]
+    fn startup_update_preference_survives_migration_and_vpn_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let db = open();
+        assert!(db.check_updates_on_startup().unwrap());
+        db.db
+            .execute_batch("ALTER TABLE preferences DROP COLUMN check_updates;")
+            .unwrap();
+        drop(db);
+        let mut db = open();
+        assert!(db.check_updates_on_startup().unwrap());
+        db.set_check_updates_on_startup(false).unwrap();
+        db.save(&Settings::default()).unwrap();
+        assert!(
+            db.db
+                .execute("UPDATE preferences SET check_updates=2", [])
+                .is_err()
+        );
+        drop(db);
+        let db = open();
+        assert!(!db.check_updates_on_startup().unwrap());
+        assert_eq!(
+            db.db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            BASE_VERSION
+        );
+        db.set_check_updates_on_startup(true).unwrap();
+        assert!(db.check_updates_on_startup().unwrap());
     }
     #[test]
     fn appearance_preference_migrates_and_round_trips() {
