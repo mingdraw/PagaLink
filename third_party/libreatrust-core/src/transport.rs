@@ -41,7 +41,9 @@ struct TcpTunnelCommand(Vec<u8>, flume::Sender<AtrResult<usize>>);
 
 mod io;
 mod nodes;
+mod stream;
 mod udp;
+pub use stream::TcpStreamReader;
 use udp::PacketSink;
 pub use udp::UdpTunnel;
 
@@ -50,6 +52,9 @@ pub use udp::UdpTunnel;
 const TCP_WINDOW: usize = 512 * 1024;
 const MIN_CHARGE: usize = 1024;
 const IO_BATCH: usize = 32;
+// A large frame should not buy the same scheduler time as 32 small ones.
+// End a busy TCP turn at the first frame boundary past one IPC window.
+const TCP_BATCH_BYTES: usize = 128 * 1024;
 
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -177,12 +182,7 @@ impl TcpTunnel {
         Self::start(client, host, port, runtime).map(Self::into_split)
     }
 
-    fn start(
-        client: &AtrClient,
-        host: &str,
-        port: u16,
-        runtime: &tokio::runtime::Handle,
-    ) -> AtrResult<Self> {
+    fn handshake(client: &AtrClient, host: &str, port: u16) -> AtrResult<TlsStream> {
         let hit = match client.route_tcp(host, port) {
             RouteDecision::Managed(hit) => hit,
             RouteDecision::Direct => {
@@ -208,7 +208,16 @@ impl TcpTunnel {
             .lock()
             .unwrap()
             .insert(hit.node_group_id, node);
+        Ok(stream)
+    }
 
+    fn start(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        runtime: &tokio::runtime::Handle,
+    ) -> AtrResult<Self> {
+        let stream = Self::handshake(client, host, port)?;
         let queued = Arc::new(AtomicUsize::new(0));
         let (incoming_tx, incoming_rx) = flume::bounded(TCP_WINDOW / MIN_CHARGE + 1);
         let (write_tx, write_rx) = flume::bounded(IO_BATCH);
@@ -337,19 +346,31 @@ impl Drop for TcpTunnel {
     }
 }
 
+// Both TCP APIs must keep processing replies when the peer has stopped
+// reading. Neither may read past its own receive window while doing so.
+trait TcpSink: Sync {
+    fn paused(&self) -> bool;
+    fn resume(&self) -> &tokio::sync::Notify;
+    fn receive(&self, frame: &[u8]) -> AtrResult<()>;
+}
+
 struct TcpInbox {
     incoming: flume::Sender<AtrResult<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
     resume: Arc<tokio::sync::Notify>,
 }
 
-impl TcpInbox {
+impl TcpSink for TcpInbox {
     fn paused(&self) -> bool {
         self.queued.load(Ordering::Acquire) >= TCP_WINDOW
     }
 
-    fn deliver(&self, frame: Option<Vec<u8>>) -> AtrResult<()> {
-        if let Some(data) = frame
+    fn resume(&self) -> &tokio::sync::Notify {
+        &self.resume
+    }
+
+    fn receive(&self, frame: &[u8]) -> AtrResult<()> {
+        if let Some(data) = read_tcp_frame(frame)?
             && !data.is_empty()
         {
             self.queued
@@ -398,7 +419,7 @@ async fn run_tcp_tunnel_worker(
                     let _ = ack.try_send(result.clone().map(|_| data.len()));
                     result?;
                 }
-                frame = io.next(read_tcp_frame), if !paused => inbox.deliver(frame?)?,
+                result = io.next(|frame| inbox.receive(frame)), if !paused => result?,
             }
         }
         tokio::task::yield_now().await;
@@ -1319,12 +1340,17 @@ fn write_tcp_payload<W: Write>(stream: &mut W, data: &[u8]) -> AtrResult<usize> 
     Ok(data.len())
 }
 
-// Frames::next has already split exactly one complete frame. Only application
-// payload needs an owned buffer. Extensions and status never enter the stream.
+// The chunk API transfers ownership of a complete payload to its caller.
 fn read_tcp_frame(frame: &[u8]) -> AtrResult<Option<Vec<u8>>> {
+    Ok(tcp_payload(frame)?.map(<[u8]>::to_vec))
+}
+
+// Both receivers validate the same native frames. Stream consumers can
+// copy directly from the frame accumulator without allocating a packet.
+fn tcp_payload(frame: &[u8]) -> AtrResult<Option<&[u8]>> {
     match frame {
         [1, 0, hi, lo, data @ ..] if usize::from(u16::from_be_bytes([*hi, *lo])) == data.len() => {
-            return Ok(Some(data.to_vec()));
+            return Ok(Some(data));
         }
         [1, 0, ..] => return Err(TcpFailure::InvalidResponse.into()),
         [1, 1, 0x30, 0x30] => return Err(TcpFailure::Closed.into()),

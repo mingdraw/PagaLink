@@ -43,7 +43,7 @@ impl Session {
         })
     }
 
-    async fn flush(&mut self, inbox: Option<&TcpInbox>) -> AtrResult<()> {
+    async fn flush(&mut self, inbox: Option<&dyn TcpSink>) -> AtrResult<()> {
         while self.tls.wants_write() {
             match self.tls.write_tls(&mut Ready(&self.socket)) {
                 Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
@@ -63,11 +63,11 @@ impl Session {
         self.send_inner(bytes, None).await
     }
 
-    pub(super) async fn send_tcp(&mut self, bytes: &[u8], inbox: &TcpInbox) -> AtrResult<()> {
+    pub(super) async fn send_tcp(&mut self, bytes: &[u8], inbox: &dyn TcpSink) -> AtrResult<()> {
         self.send_inner(bytes, Some(inbox)).await
     }
 
-    async fn send_inner(&mut self, mut bytes: &[u8], inbox: Option<&TcpInbox>) -> AtrResult<()> {
+    async fn send_inner(&mut self, mut bytes: &[u8], inbox: Option<&dyn TcpSink>) -> AtrResult<()> {
         timeout(self.timeout, async {
             while !bytes.is_empty() {
                 let n = self.tls.writer().write(bytes)?;
@@ -86,16 +86,21 @@ impl Session {
     // The peer may be waiting for its response to be consumed before it
     // reads more of the request. Use the same receive window and deadlines
     // while blocked, and return regularly to retry the outstanding write.
-    async fn backpressure(&mut self, inbox: &TcpInbox) -> AtrResult<()> {
+    async fn backpressure(&mut self, inbox: &dyn TcpSink) -> AtrResult<()> {
+        let mut bytes = 0;
         for _ in 0..IO_BATCH {
             if inbox.paused() {
                 tokio::select! {
                     r = self.socket.writable() => return Ok(r?),
-                    _ = inbox.resume.notified() => continue,
+                    _ = inbox.resume().notified() => continue,
                 }
             }
             if let Some(frame) = self.frames.next(&mut self.tls.reader())? {
-                inbox.deliver(read_tcp_frame(frame)?)?;
+                inbox.receive(frame)?;
+                bytes += frame.len();
+                if bytes >= TCP_BATCH_BYTES {
+                    break;
+                }
                 continue;
             }
             tokio::select! {

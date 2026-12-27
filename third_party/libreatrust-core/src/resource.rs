@@ -2,6 +2,7 @@ use crate::error::{AtrError, AtrResult};
 use crate::types::{ProtocolKind, RouteDecision, RouteHit};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, hash_map::Entry};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -318,15 +319,43 @@ fn node_endpoint(address: &str, service_host: &str) -> Option<String> {
     Some(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
-/// Sorted start addresses and prefix maxima allow skipping disjoint ranges.
-/// Keep the original index to preserve first-match priority for overlaps.
-#[derive(Debug, Default)]
-pub(crate) struct Ipv4Routes {
-    ranges: Vec<(Ipv4Addr, Ipv4Addr, usize)>,
-    nodes: std::collections::HashSet<(Ipv4Addr, u16)>,
+// Store locations, not a second copy of the application IDs and node groups.
+// An ordinary lowercase primary key can be borrowed from the lookup itself.
+#[derive(Debug)]
+enum DomainEntry {
+    Primary(Option<Box<str>>),
+    Additional(usize),
 }
 
-impl Ipv4Routes {
+// Most names have only one rule. Keep it inline and allocate a list only
+// for multiple app/port entries or spellings sharing the same lookup key.
+#[derive(Debug)]
+struct DomainRules {
+    first: DomainEntry,
+    rest: Vec<DomainEntry>,
+}
+
+const INDEX_FROM: usize = 32;
+
+fn lower(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|c| c.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Built together with the immutable snapshot and shared by its dial clones.
+/// Sorted start addresses and prefix maxima allow skipping disjoint IP ranges.
+#[derive(Debug, Default)]
+pub(crate) struct RouteIndex {
+    ranges: Vec<(Ipv4Addr, Ipv4Addr, usize)>,
+    nodes: std::collections::HashSet<(Ipv4Addr, u16)>,
+    domains: HashMap<Box<str>, DomainRules>,
+    dns: HashMap<Box<str>, Ipv4Addr>,
+}
+
+impl RouteIndex {
     pub fn new(snapshot: &ResourceSnapshot) -> Self {
         let mut ranges: Vec<_> = snapshot
             .ip_resources
@@ -349,7 +378,108 @@ impl Ipv4Routes {
                 Some((host.parse().ok()?, port))
             })
             .collect();
-        Self { ranges, nodes }
+        let mut index = Self {
+            ranges,
+            nodes,
+            ..Self::default()
+        };
+        // For short lists keep the existing linear matcher. Longer lists
+        // only need the exact name and its label-boundary suffixes per dial.
+        if snapshot.domain_resources.len() + snapshot.additional_domains.len() >= INDEX_FROM {
+            index.domains.reserve(snapshot.domain_resources.len());
+            let key = |name: &str| {
+                let stripped = strip_wildcards(name);
+                stripped
+                    .trim_matches('.')
+                    .to_ascii_lowercase()
+                    .into_boxed_str()
+            };
+            for name in snapshot.domain_resources.keys() {
+                let bare = key(name);
+                let original = (bare.as_ref() != name).then(|| name.as_str().into());
+                index.add_domain(bare, DomainEntry::Primary(original));
+            }
+            for (i, (name, _)) in snapshot.additional_domains.iter().enumerate() {
+                index.add_domain(key(name), DomainEntry::Additional(i));
+            }
+        }
+        if snapshot.dns_resource.len() >= INDEX_FROM {
+            index.dns.reserve(snapshot.dns_resource.len());
+            for (name, &ip) in &snapshot.dns_resource {
+                // Preserve the first original entry for case or trailing-dot ties.
+                index
+                    .dns
+                    .entry(
+                        name.trim_end_matches('.')
+                            .to_ascii_lowercase()
+                            .into_boxed_str(),
+                    )
+                    .or_insert(ip);
+            }
+        }
+        index
+    }
+
+    fn add_domain(&mut self, name: Box<str>, entry: DomainEntry) {
+        match self.domains.entry(name) {
+            Entry::Vacant(slot) => {
+                slot.insert(DomainRules {
+                    first: entry,
+                    rest: Vec::new(),
+                });
+            }
+            Entry::Occupied(mut slot) => slot.get_mut().rest.push(entry),
+        }
+    }
+
+    pub fn static_dns(&self, snapshot: &ResourceSnapshot, host: &str) -> Option<Ipv4Addr> {
+        let host = host.trim_end_matches('.');
+        if self.dns.is_empty() {
+            return snapshot
+                .dns_resource
+                .iter()
+                .find(|(name, _)| name.trim_end_matches('.').eq_ignore_ascii_case(host))
+                .map(|(_, ip)| *ip);
+        }
+        self.dns.get(lower(host).as_ref()).copied()
+    }
+
+    pub fn route_name(
+        &self,
+        snapshot: &ResourceSnapshot,
+        host: &str,
+        port: u16,
+        protocol: ProtocolKind,
+    ) -> RouteDecision {
+        if self.domains.is_empty() {
+            return route(snapshot, host, port, protocol);
+        }
+        route_with(snapshot, host, port, protocol, || {
+            let normalized = lower(host.trim_end_matches('.'));
+            let mut suffix = normalized.as_ref();
+            loop {
+                if let Some(entries) = self.domains.get(suffix) {
+                    let candidates = std::iter::once(&entries.first).chain(&entries.rest).map(
+                        |entry| match entry {
+                            DomainEntry::Primary(key) => snapshot
+                                .domain_resources
+                                .get_key_value(key.as_deref().unwrap_or(suffix))
+                                .expect("index belongs to this snapshot"),
+                            DomainEntry::Additional(i) => {
+                                let (name, resource) = &snapshot.additional_domains[*i];
+                                (name, resource)
+                            }
+                        },
+                    );
+                    // The existing matcher rechecks the original name, protocol
+                    // and port. A shorter suffix cannot outrank a valid hit.
+                    if let Some(hit) = select_domain(candidates, host, Some(port), protocol) {
+                        return Some(hit);
+                    }
+                }
+                suffix = suffix.split_once('.')?.1;
+            }
+        })
     }
 
     pub fn lookup<'a>(
@@ -384,6 +514,18 @@ pub(crate) fn route(
     port: u16,
     protocol: ProtocolKind,
 ) -> RouteDecision {
+    route_with(snapshot, host, port, protocol, || {
+        match_domain(snapshot, host, port, protocol)
+    })
+}
+
+fn route_with(
+    snapshot: &ResourceSnapshot,
+    host: &str,
+    port: u16,
+    protocol: ProtocolKind,
+    domain: impl FnOnce() -> Option<RouteHit>,
+) -> RouteDecision {
     if is_node_endpoint(snapshot, host, port) {
         return RouteDecision::Direct;
     }
@@ -400,7 +542,7 @@ pub(crate) fn route(
         return RouteDecision::Direct;
     }
 
-    if let Some(hit) = match_domain(snapshot, host, port, protocol) {
+    if let Some(hit) = domain() {
         return RouteDecision::Managed(hit);
     }
     RouteDecision::Direct
@@ -455,13 +597,30 @@ fn match_domain_ports(
     port: Option<u16>,
     protocol: ProtocolKind,
 ) -> Option<RouteHit> {
-    let host = host.trim_end_matches('.');
-    let mut best = None;
-    for (domain, resource) in snapshot
+    let candidates = snapshot
         .domain_resources
         .iter()
-        .chain(snapshot.additional_domains.iter().map(|(d, r)| (d, r)))
-    {
+        .chain(snapshot.additional_domains.iter().map(|(d, r)| (d, r)));
+    select_domain(candidates, host, port, protocol)
+}
+
+fn strip_wildcards(name: &str) -> Cow<'_, str> {
+    if name.contains('*') {
+        Cow::Owned(name.replace('*', ""))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn select_domain<'a>(
+    candidates: impl Iterator<Item = (&'a String, &'a DomainResource)>,
+    host: &str,
+    port: Option<u16>,
+    protocol: ProtocolKind,
+) -> Option<RouteHit> {
+    let host = host.trim_end_matches('.');
+    let mut best = None;
+    for (domain, resource) in candidates {
         if !protocol_matches(&resource.protocol, protocol)
             || !port.is_none_or(|port| {
                 ports_match(resource.port_min, resource.port_max, port, protocol)
@@ -473,14 +632,8 @@ fn match_domain_ports(
         // Parsed rules have already had '*' removed. Borrow their bytes on
         // the hot path, including mixed-case names, instead of allocating
         // normalized strings and a dotted suffix for every candidate.
-        let stripped;
-        let domain = if domain.contains('*') {
-            stripped = domain.replace('*', "");
-            stripped.as_str()
-        } else {
-            domain.as_str()
-        }
-        .trim_end_matches('.');
+        let stripped = strip_wildcards(domain);
+        let domain = stripped.trim_end_matches('.');
         let bare_domain = domain.trim_start_matches('.');
         let matched = host.eq_ignore_ascii_case(bare_domain)
             || host.len().checked_sub(domain.len()).is_some_and(|offset| {

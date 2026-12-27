@@ -10,7 +10,6 @@ use libreatrust_core::{
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::{Adapter, Dial, Prompts, Tcp, Tunnel, blocking};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncReadExt;
 
 pub struct ATrust;
 struct Session {
@@ -243,12 +242,14 @@ fn resources(snapshot: &atr::ResourceSnapshot) -> Result<Vec<Resource>> {
         .iter()
         .chain(snapshot.additional_domains.iter().map(|(d, r)| (d, r)))
     {
+        let wildcard;
         let name = if name.starts_with('.') {
-            format!("*{name}")
+            wildcard = format!("*{name}");
+            &wildcard
         } else {
-            name.clone()
+            name
         };
-        if let Ok(pattern) = Pattern::parse(&name) {
+        if let Ok(pattern) = Pattern::parse(name) {
             push(
                 pattern,
                 r.port_min,
@@ -267,7 +268,7 @@ fn resources(snapshot: &atr::ResourceSnapshot) -> Result<Vec<Resource>> {
             &r.node_group_id,
         );
     }
-    rules.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
+    // Sort once, after DNS selectors and manual rules have been applied.
     Ok(rules)
 }
 
@@ -318,7 +319,7 @@ fn load(auth: &mut AuthSession, client: &mut AtrClient) -> Result<Vec<Resource>>
     // Only consider groups with a WAN endpoint, just as resources() does.
     // Preserve the gateway's order for ties and never try a different app
     // after a node has evaluated the requested destination.
-    snapshot.ip_resources.sort_by_key(|rule| {
+    snapshot.ip_resources.sort_by_cached_key(|rule| {
         (
             !snapshot.best_nodes.contains_key(&rule.node_group_id),
             u32::from(rule.ip_max).saturating_sub(u32::from(rule.ip_min)),
@@ -690,38 +691,17 @@ impl Session {
         // The SDK itself selects the app and verifies its published node group
         // before connecting. Keep that lookup on the blocking worker, once.
         let runtime = tokio::runtime::Handle::current();
-        let tunnel = blocking(move || {
-            atr::TcpTunnel::connect_on(&client, &target.host, target.port, &runtime)
+        let (writer, upload) = tokio_util::io::simplex::new(4 * CHUNK);
+        let reader = blocking(move || {
+            atr::TcpTunnel::connect_stream_on(&client, &target.host, target.port, &runtime, upload)
                 .map_err(classify)
         })
         .await?;
         if !self.state.lock().unwrap().grants.same_instance(&grants) {
             return Err(Fault::Stale);
         }
-        Ok(managed(tunnel, required))
+        Ok(Tcp::new(tokio::io::join(reader, writer), required).drain_on_read_error())
     }
-}
-
-fn managed((reader, tunnel): (atr::TcpReader, atr::TcpSender), required: Vec<Target>) -> Tcp {
-    let (wr, mut rd) = tokio_util::io::simplex::new(4 * CHUNK);
-    let stream = tokio::io::join(reader, wr);
-    Tcp::new(stream, required)
-        .drain_on_read_error()
-        .with_driver(async move {
-            loop {
-                // Leave room for the native length header in four TLS records.
-                const PAYLOAD: usize = 64 * 1024 - 4;
-                let mut buf = Vec::with_capacity(PAYLOAD);
-                let Ok(n) = (&mut rd).take(PAYLOAD as u64).read_buf(&mut buf).await else {
-                    break;
-                };
-                // The worker also reports a failed send to the reader after
-                // any complete frames. Close this writer without replaying.
-                if n == 0 || !matches!(tunnel.send_chunk(buf).await, Ok(sent) if sent == n) {
-                    break;
-                }
-            }
-        })
 }
 
 #[cfg(test)]

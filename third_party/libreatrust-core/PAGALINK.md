@@ -31,3 +31,5 @@
 - 2026-12-26，PagaLink contributors 在 `src/resource.rs` 复用解析出的主机名，应用资源按域名一次查表写入。DNS 保留原始名称，同域多应用仍按原顺序保留独立端口与节点组。`src/auth.rs` 简化认证方式的单项回退及资源返回码判断，沿用原有选择和拒绝条件。
 - 2026-12-26，PagaLink contributors 在 `src/transport.rs` 撤回依据握手耗时设置 macOS `SO_RCVBUF` 的改动。并发传输时保留系统的自动窗口调节，插件内部队列的字节上限和背压规则保持不变。下载期间复用等待上传命令的异步任务，收到命令后才重新注册。
 - 2026-12-26，PagaLink contributors 在 `src/types.rs` 和 `src/auth.rs` 恢复登录时申请终端授信的参数。库默认关闭，由 aTrust 插件在提交密码、图形或短信答案时启用。申请与本地 Cookie 留存独立，不改变取码、验证和终端审批流程。
+- 2026-12-26，PagaLink contributors 在 `src/transport/stream.rs`、`src/transport.rs`、`src/transport/io.rs` 和 `src/lib.rs` 增加托管 TCP 字节流接口。该接口复用原握手和帧校验，用一个任务处理双向 TLS，按帧计入有界接收队列，在连续收发和写入受阻时限制每轮处理量。保留原有分帧接口。
+- 2026-12-26，PagaLink contributors 在 `src/resource.rs` 和 `src/client.rs` 将应用域名及静态 DNS 索引绑定到不可变资源快照。域名候选仍按原规则匹配协议、端口和应用优先级，静态记录按完整名称查询。

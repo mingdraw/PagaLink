@@ -88,31 +88,84 @@ fn resolvers(client: &AtrClient) -> Vec<(String, bool, bool)> {
 }
 
 pub fn selectors(client: &AtrClient, rules: &[Resource], grants: &mut Vec<Resource>) -> Result<()> {
+    append_selectors(client, rules, grants)?;
+    // Also stabilize snapshots without IP grants, where there is no DNS work.
+    grants.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
+    Ok(())
+}
+
+fn append_selectors(
+    client: &AtrClient,
+    rules: &[Resource],
+    grants: &mut Vec<Resource>,
+) -> Result<()> {
     if !grants.iter().any(|r| r.pattern.interval().is_some()) {
         return Ok(());
     }
     let Some(resource) = client.resource() else {
         return Ok(());
     };
-    let can_query = !resolvers(client).is_empty();
+    let can_query =
+        (!resource.dns_filters.is_empty() || !rules.is_empty()) && !resolvers(client).is_empty();
+    if resource.dns_resource.is_empty() && !can_query {
+        return Ok(());
+    }
+    if !resource.dns_resource.is_empty() || (can_query && !resource.dns_filters.is_empty()) {
+        append_gateway_names(resource, can_query, grants)?;
+    }
+    if rules.is_empty() {
+        return Ok(());
+    }
+    // Only index names in the manual list. One existing range must cover
+    // the whole rule. Combining disjoint grants would change its meaning.
+    let mut ranges: HashMap<_, Vec<(u16, u16)>> =
+        rules.iter().map(|r| (&r.pattern, Vec::new())).collect();
+    for grant in grants.iter() {
+        if let Some(ports) = ranges.get_mut(&grant.pattern) {
+            ports.push((grant.first, grant.last));
+        }
+    }
+    for rule in rules {
+        let ports = ranges.entry(&rule.pattern).or_default();
+        if !ports
+            .iter()
+            .any(|&(start, end)| start <= rule.first && end >= rule.last)
+            && (can_query
+                || matches!(&rule.pattern, Pattern::Exact(host) if client.static_dns_ip(host).is_some_and(packet::usable)))
+        {
+            if grants.len() >= MAX_RESOURCES {
+                return Err(Fault::Protocol);
+            }
+            ports.push((rule.first, rule.last));
+            grants.push(rule.clone());
+        }
+    }
+    Ok(())
+}
+
+fn append_gateway_names(
+    resource: &libreatrust_core::ResourceSnapshot,
+    can_query: bool,
+    grants: &mut Vec<Resource>,
+) -> Result<()> {
     // Do not turn a named, port-specific application into a catch-all rule
     // merely because its address list also contains a static A record.
-    let native: HashSet<_> = grants
-        .iter()
-        .filter(|r| r.channel == Channel::NativeTcp && r.pattern.interval().is_none())
-        .map(|r| r.pattern.clone())
-        .collect();
-    let full_names: HashSet<_> = grants
-        .iter()
-        .filter(|r| r.first == 1 && r.last == u16::MAX)
-        .map(|r| r.pattern.clone())
-        .collect();
+    let mut native = HashSet::new();
+    if !resource.dns_resource.is_empty() {
+        for grant in grants.iter() {
+            if grant.channel == Channel::NativeTcp
+                && let Pattern::Exact(host) = &grant.pattern
+            {
+                native.insert(host.as_str());
+            }
+        }
+    }
     let mut names = HashSet::new();
     for (host, ip) in &resource.dns_resource {
         if packet::usable(*ip)
             && let Ok(host) = normalize(host)
             && host.parse::<Ipv4Addr>().is_err()
-            && !native.contains(&Pattern::Exact(host.clone()))
+            && !native.contains(host.as_str())
         {
             names.insert(Pattern::Exact(host));
             if names.len() > MAX_RESOURCES {
@@ -130,10 +183,20 @@ pub fn selectors(client: &AtrClient, rules: &[Resource], grants: &mut Vec<Resour
             }
         }
     }
-    for pattern in names {
-        if full_names.contains(&pattern) {
-            continue;
+    // Preserve the limit above, then remove already-covered names in place.
+    // A large list of native IP ranges need not be indexed a second time.
+    for grant in grants.iter() {
+        if names.is_empty() {
+            break;
         }
+        if grant.first == 1
+            && grant.last == u16::MAX
+            && matches!(grant.pattern, Pattern::Exact(_) | Pattern::Subdomains(_))
+        {
+            names.remove(&grant.pattern);
+        }
+    }
+    for pattern in names {
         if grants.len() >= MAX_RESOURCES {
             return Err(Fault::Protocol);
         }
@@ -144,20 +207,6 @@ pub fn selectors(client: &AtrClient, rules: &[Resource], grants: &mut Vec<Resour
             channel: Channel::GatewayDns,
         });
     }
-    for rule in rules {
-        let has_static = matches!(&rule.pattern,Pattern::Exact(host) if client.static_dns_ip(host).is_some_and(packet::usable));
-        if (can_query || has_static)
-            && !grants
-                .iter()
-                .any(|g| g.pattern == rule.pattern && g.first <= rule.first && g.last >= rule.last)
-        {
-            if grants.len() >= MAX_RESOURCES {
-                return Err(Fault::Protocol);
-            }
-            grants.push(rule.clone());
-        }
-    }
-    grants.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
     Ok(())
 }
 

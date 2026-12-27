@@ -1,5 +1,5 @@
 use crate::error::{AtrError, AtrResult};
-use crate::resource::{Ipv4Routes, ResourceSnapshot, domain_managed, ip_managed_for_tcp, route};
+use crate::resource::{ResourceSnapshot, RouteIndex, domain_managed, ip_managed_for_tcp};
 use crate::sign::calc_request_sig;
 use crate::types::{ClientConfig, CookieRecord, ProtocolKind, RouteDecision, SessionMaterial};
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ pub struct AtrClient {
     pub node_reviews: Option<NodeReviews>,
     pub(crate) udp_pool: Arc<std::sync::Mutex<std::sync::Weak<crate::L3Tunnel>>>,
     pub(crate) tcp_nodes: Arc<Mutex<HashMap<String, TcpNode>>>,
-    routes: Arc<Ipv4Routes>,
+    routes: Arc<RouteIndex>,
     session: Option<Arc<SessionMaterial>>,
     resource: Option<Arc<ResourceSnapshot>>,
     resource_bytes: Option<Arc<[u8]>>,
@@ -74,7 +74,7 @@ impl AtrClient {
     pub fn set_resource(&mut self, resource: ResourceSnapshot) {
         self.udp_pool = Arc::default();
         self.tcp_nodes = Arc::default();
-        self.routes = Arc::new(Ipv4Routes::new(&resource));
+        self.routes = Arc::new(RouteIndex::new(&resource));
         self.resource = Some(Arc::new(resource));
     }
 
@@ -119,13 +119,7 @@ impl AtrClient {
 
     /// The server-provided static address for `host`, if any.
     pub fn static_dns_ip(&self, host: &str) -> Option<Ipv4Addr> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.resource
-            .as_ref()?
-            .dns_resource
-            .iter()
-            .find(|(name, _)| name.trim_end_matches('.').eq_ignore_ascii_case(&host))
-            .map(|(_, ip)| *ip)
+        self.routes.static_dns(self.resource()?, host)
     }
 
     pub fn ipv4_resource(
@@ -149,7 +143,7 @@ impl AtrClient {
                 });
         }
         if let Some(resource) = self.resource.as_ref() {
-            route(resource, host, port, protocol)
+            self.routes.route_name(resource, host, port, protocol)
         } else {
             RouteDecision::Direct
         }
@@ -223,7 +217,7 @@ impl AtrClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::{DomainResource, ResourceSnapshot};
+    use crate::resource::{DomainResource, ResourceSnapshot, route};
 
     #[test]
     fn prefers_managed_route() {
