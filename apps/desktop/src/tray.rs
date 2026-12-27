@@ -5,12 +5,21 @@ use crate::{
 use gpui_kit::{SvgRenderer, SvgSize, size};
 use image_codec::RgbaImage;
 use pagalink_contracts::{Phase, Uuid, wire::SessionId};
+#[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
+use std::sync::{Arc, atomic::AtomicBool};
+#[cfg(not(target_os = "linux"))]
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::Tray;
+
+#[cfg(not(target_os = "linux"))]
 pub struct Tray {
     icon: TrayIcon,
     events: async_channel::Receiver<MenuEvent>,
@@ -33,7 +42,7 @@ enum Command {
     Exit,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Vpn {
     id: Uuid,
     name: String,
@@ -58,7 +67,7 @@ impl Vpn {
 }
 
 // A statistics-only update must not rebuild an open native menu.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct MenuState {
     version: u64,
     entrance: String,
@@ -91,6 +100,7 @@ impl MenuState {
         format!("VPN 在线  {online} / {}", self.vpns.len())
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn menu(&self) -> Option<(Menu, HashMap<MenuId, Command>)> {
         let menu = Menu::new();
         let mut commands = HashMap::new();
@@ -176,7 +186,43 @@ pub(crate) fn render_symbol(renderer: &SvgRenderer) -> Option<RgbaImage> {
     Some(pixels)
 }
 
+fn dispatch(
+    command: Command,
+    client: &Client,
+    view: &View,
+    show: &mut Option<Destination>,
+) -> bool {
+    match command {
+        Command::Show(destination) => *show = Some(destination),
+        Command::Stop(session) => {
+            if view
+                .sessions
+                .get(&session.profile)
+                .is_some_and(|s| s.id == session && s.phase.active())
+                && client.send(Action::Stop(session.profile)).is_err()
+            {
+                *show = Some(Destination::Main);
+            }
+        }
+        Command::StopAll => {
+            if client.send(Action::StopAll).is_err() {
+                *show = Some(Destination::Main);
+            }
+        }
+        Command::Exit => {
+            client.quit();
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
 impl Tray {
+    pub fn availability(&self) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(true))
+    }
+
     pub fn new(client: &Client, renderer: &SvgRenderer) -> Option<Self> {
         let state = MenuState::read(&client.view());
         let (menu, commands) = state.menu()?;
@@ -208,27 +254,8 @@ impl Tray {
             let Some(&command) = self.commands.get(&event.id) else {
                 continue;
             };
-            match command {
-                Command::Show(destination) => show = Some(destination),
-                Command::Stop(session) => {
-                    if view
-                        .sessions
-                        .get(&session.profile)
-                        .is_some_and(|s| s.id == session && s.phase.active())
-                        && client.send(Action::Stop(session.profile)).is_err()
-                    {
-                        show = Some(Destination::Main);
-                    }
-                }
-                Command::StopAll => {
-                    if client.send(Action::StopAll).is_err() {
-                        show = Some(Destination::Main);
-                    }
-                }
-                Command::Exit => {
-                    client.quit();
-                    return None;
-                }
+            if !dispatch(command, client, view, &mut show) {
+                return None;
             }
         }
         let state = MenuState::read(view);

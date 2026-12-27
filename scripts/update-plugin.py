@@ -9,6 +9,7 @@ import tempfile
 from archives import read_dependencies, validate_stage
 from notices import shipping_packages, update_notices
 from plugins import PLUGINS, ROOT, stage
+from targets import native
 
 
 def verify_update(base, updated, plugin):
@@ -26,12 +27,11 @@ def verify_update(base, updated, plugin):
 
 
 def update(plugin, base, output):
-    mac = sys.platform == "darwin"
-    if not mac and sys.platform != "win32":
-        raise RuntimeError("run on the package's target OS")
-    name = "PagaLink.app" if mac else "PagaLink-Windows-x64"
+    target = native()
+    mac = target.mac
+    name = target.root
     source = base / name
-    validate_stage(source, mac)
+    validate_stage(source, target)
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(source.resolve()):
         raise ValueError("choose an unused output folder outside the source application")
     if mac:
@@ -48,7 +48,7 @@ def update(plugin, base, output):
         pending = Path(tmp) / "pending"
         app = pending / name
         shutil.copytree(source, app, symlinks=True)
-        validate_stage(app, mac)
+        validate_stage(app, target)
         contents = app / "Contents" if mac else app
         stage(plugin, release, contents / "MacOS" if mac else app)
         update_notices(contents / "Resources", plugin)

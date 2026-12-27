@@ -33,8 +33,9 @@ def stage(plugin, source, destination):
     if src.is_symlink() or not src.is_file() or dst.is_symlink():
         raise ValueError(f"expected a regular plugin file for {plugin}")
     shutil.copyfile(src, dst)
-    if sys.platform == "darwin":
+    if sys.platform != "win32":
         dst.chmod(0o755)
+    if sys.platform == "darwin":
         subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", dst], check=True)
 
 

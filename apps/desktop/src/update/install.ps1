@@ -4,8 +4,10 @@ Set-StrictMode -Version Latest
 $work = $env:PAGALINK_UPDATE_WORK
 $parentId = [int]$env:PAGALINK_UPDATE_PARENT
 if ([IO.Path]::GetFileName($work) -notmatch '^\.pagalink-update-[a-zA-Z0-9_-]+\.noindex$') { exit 1 }
-$target = Join-Path ([IO.Path]::GetDirectoryName($work)) 'PagaLink-Windows-x64'
-$new = Join-Path $work 'PagaLink-Windows-x64'
+$root = $env:PAGALINK_UPDATE_ROOT
+if ($root -cnotin @('PagaLink-Windows-x64', 'PagaLink-Windows-arm64')) { exit 1 }
+$target = Join-Path ([IO.Path]::GetDirectoryName($work)) $root
+$new = Join-Path $work $root
 $old = Join-Path $work 'previous'
 $exe = Join-Path $target 'PagaLink.exe'
 $ready = Join-Path $work 'ready'
@@ -16,7 +18,7 @@ $parent = Get-Process -Id $parentId -ErrorAction Stop
 [IO.File]::WriteAllText($ready, '')
 if ([Console]::ReadLine() -ne 'install') { exit 0 }
 if (!$parent.WaitForExit(60000)) { exit 1 }
-Remove-Item Env:PAGALINK_UPDATE_WORK,Env:PAGALINK_UPDATE_PARENT
+Remove-Item Env:PAGALINK_UPDATE_WORK,Env:PAGALINK_UPDATE_PARENT,Env:PAGALINK_UPDATE_ROOT
 try {
     [IO.Directory]::Move($target, $old)
     [IO.Directory]::Move($new, $target)

@@ -1,0 +1,214 @@
+//! StatusNotifierItem runs on a private D-Bus loop. GPUI never waits for a
+//! shell extension, and may only hide its last window while a host is present.
+use super::*;
+use ksni::{
+    MenuItem, TrayMethods,
+    menu::{StandardItem, SubMenu},
+};
+use std::sync::atomic::Ordering;
+use tokio::sync::watch;
+
+pub struct Tray {
+    events: async_channel::Receiver<Command>,
+    state: watch::Sender<MenuState>,
+    online: Arc<AtomicBool>,
+}
+
+struct Indicator {
+    events: async_channel::Sender<Command>,
+    wake: async_channel::Sender<()>,
+    online: Arc<AtomicBool>,
+    state: MenuState,
+    icon: ksni::Icon,
+}
+
+impl Indicator {
+    fn send(&self, command: Command) {
+        let _ = self.events.try_send(command);
+        let _ = self.wake.try_send(());
+    }
+
+    fn offline(&self) {
+        if self.online.swap(false, Ordering::AcqRel) {
+            self.send(Command::Show(Destination::Main));
+        }
+    }
+
+    fn item(label: &str, command: Option<Command>) -> MenuItem<Self> {
+        StandardItem {
+            label: label.replace('_', "__"),
+            enabled: command.is_some(),
+            activate: Box::new(move |tray: &mut Self| {
+                if let Some(cmd) = command {
+                    tray.send(cmd);
+                }
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl Drop for Indicator {
+    fn drop(&mut self) {
+        self.offline();
+    }
+}
+
+impl ksni::Tray for Indicator {
+    fn id(&self) -> String {
+        "pagalink".into()
+    }
+
+    fn title(&self) -> String {
+        "PagaLink".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        vec![self.icon.clone()]
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(Command::Show(Destination::Main));
+    }
+
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        self.offline();
+        true
+    }
+
+    fn watcher_online(&self) {
+        self.online.store(true, Ordering::Release);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let page = |p| Some(Command::Show(Destination::Page(p)));
+        let mut items = vec![
+            Self::item("显示 PagaLink", Some(Command::Show(Destination::Main))),
+            Self::item(&self.state.entrance, None),
+            MenuItem::Separator,
+            Self::item(&self.state.summary(), None),
+        ];
+        for vpn in &self.state.vpns {
+            let detail = if vpn.phase == Phase::Waiting {
+                "去验证"
+            } else {
+                "查看详情"
+            };
+            let mut submenu = vec![Self::item(
+                &format!("{}  ·  {detail}", vpn.protocol),
+                page(Page::Details(vpn.id)),
+            )];
+            if let Some((label, command)) = vpn.action(self.state.version) {
+                submenu.push(Self::item(label, Some(command)));
+            }
+            items.push(
+                SubMenu {
+                    label: format!("{}  ·  {}", vpn.name.replace('_', "__"), vpn.label),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if self.state.vpns.is_empty() {
+            items.push(Self::item("添加 VPN…", page(Page::Edit(None))));
+        } else {
+            let can_stop = self
+                .state
+                .vpns
+                .iter()
+                .any(|vpn| vpn.phase.active() && vpn.phase != Phase::Stopping);
+            items.push(Self::item(
+                "断开全部连接",
+                can_stop.then_some(Command::StopAll),
+            ));
+        }
+        items.extend([
+            MenuItem::Separator,
+            Self::item("统一路由", page(Page::Rules)),
+            Self::item("路由诊断", page(Page::Diagnose)),
+            Self::item("设置与日志", page(Page::Preferences)),
+            MenuItem::Separator,
+            Self::item("退出 PagaLink", Some(Command::Exit)),
+        ]);
+        items
+    }
+}
+
+impl Tray {
+    pub fn new(client: &Client, renderer: &SvgRenderer) -> Option<Self> {
+        let pixels = render_symbol(renderer)?;
+        let (width, height) = pixels.dimensions();
+        let mut data = pixels.into_raw();
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.rotate_right(1); // RGBA to network-order ARGB
+        }
+        let (tx, events) = async_channel::bounded(16);
+        let online = Arc::new(AtomicBool::new(false));
+        let (state, mut updates) = watch::channel(MenuState::read(&client.view()));
+        let service = Indicator {
+            events: tx,
+            wake: client.wake_sender(),
+            online: online.clone(),
+            state: updates.borrow().clone(),
+            icon: ksni::Icon {
+                width: width as i32,
+                height: height as i32,
+                data,
+            },
+        };
+        let ready = online.clone();
+        std::thread::Builder::new()
+            .name("pagalink-tray".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    let Ok(handle) = service.spawn().await else {
+                        return;
+                    };
+                    ready.store(true, Ordering::Release);
+                    while updates.changed().await.is_ok() {
+                        let state = updates.borrow_and_update().clone();
+                        if handle.update(|tray| tray.state = state).await.is_none() {
+                            break;
+                        }
+                    }
+                    handle.shutdown().await;
+                });
+            })
+            .ok()?;
+        Some(Self {
+            events,
+            state,
+            online,
+        })
+    }
+
+    pub fn availability(&self) -> Arc<AtomicBool> {
+        self.online.clone()
+    }
+
+    pub fn poll(&mut self, client: &Client, view: &View) -> Option<Destination> {
+        let mut show = None;
+        while let Ok(command) = self.events.try_recv() {
+            if !dispatch(command, client, view, &mut show) {
+                return None;
+            }
+        }
+        let next = MenuState::read(view);
+        self.state.send_if_modified(|state| {
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+        show
+    }
+}

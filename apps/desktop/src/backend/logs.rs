@@ -119,7 +119,7 @@ fn append(root: &Path, profile: Folder, at: OffsetDateTime, line: &str) -> io::R
     }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options

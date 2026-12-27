@@ -25,7 +25,10 @@ pub fn plugin_dir() -> std::path::PathBuf {
             };
             dir.join("PagaLink.app/Contents/MacOS")
         }
+        "windows" if cfg!(target_arch = "aarch64") => dist.join("PagaLink-Windows-arm64"),
         "windows" => dist.join("PagaLink-Windows-x64"),
+        "linux" if cfg!(target_arch = "aarch64") => dist.join("PagaLink-Linux-arm64"),
+        "linux" => dist.join("PagaLink-Linux-amd64"),
         _ => panic!("no staged desktop application for this platform"),
     };
     assert!(dir.is_dir(), "build the application first");

@@ -50,15 +50,24 @@ pub enum Check {
     Unpublished,
 }
 
-pub fn asset_name() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Ok("PagaLink-macOS-arm64.zip"),
-        ("windows", "x86_64") => Ok("PagaLink-Windows-x64.zip"),
-        _ => Err("该平台暂无自动安装包，请查看发布页。"),
-    }
+pub const HOST: (&str, &str) = (std::env::consts::OS, std::env::consts::ARCH);
+
+pub fn asset_name(tag: &str, (os, cpu): (&str, &str)) -> Result<String> {
+    let arch = match cpu {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return Err("该架构暂无自动安装包，请查看发布页。"),
+    };
+    let ext = match os {
+        "macos" => "dmg",
+        "windows" => "zip",
+        "linux" => "tar.gz",
+        _ => return Err("该平台暂无自动安装包，请查看发布页。"),
+    };
+    Ok(format!("pagalink_{tag}_{os}_{arch}.{ext}"))
 }
 
-fn parse(bytes: &[u8], installed: &str, name: &str) -> Result<Check> {
+fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
     let meta: Metadata = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let tag = meta.tag_name;
     let version = Version::parse(tag.strip_prefix('v').ok_or(INVALID)?).map_err(|_| INVALID)?;
@@ -68,6 +77,7 @@ fn parse(bytes: &[u8], installed: &str, name: &str) -> Result<Check> {
     if version <= Version::parse(installed).map_err(|_| INVALID)? {
         return Ok(Check::Current);
     }
+    let name = asset_name(&tag, host)?;
     let mut matching = meta.assets.into_iter().filter(|a| a.name == name);
     let asset = matching
         .next()
@@ -172,7 +182,6 @@ fn client(download: bool) -> Result<Client> {
 }
 
 pub async fn check() -> Result<Check> {
-    let name = asset_name()?;
     let mut response = client(false)?
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
@@ -195,7 +204,7 @@ pub async fn check() -> Result<Check> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse(&bytes, env!("CARGO_PKG_VERSION"), name)
+    parse(&bytes, env!("CARGO_PKG_VERSION"), HOST)
 }
 
 pub async fn download(release: &Release, progress: watch::Sender<u8>) -> Result<File> {
@@ -283,7 +292,8 @@ mod tests {
             assert!(err.is_builder());
         }
     }
-    const ASSET: &str = "PagaLink-macOS-arm64.zip";
+    const ASSET: &str = "pagalink_v0.10.0_macos_arm64.dmg";
+    const MAC_ARM: (&str, &str) = ("macos", "aarch64");
     fn fixture() -> Value {
         json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,"body":"## 优化\n- 提高稳定性\n<!-- pagalink:details -->\nignore",
             "assets":[{"name":ASSET,"state":"uploaded","size":3,
@@ -291,7 +301,35 @@ mod tests {
             "browser_download_url":format!("{RELEASES}/download/v0.10.0/{ASSET}")}]})
     }
     fn read(value: &Value) -> Result<Check> {
-        parse(value.to_string().as_bytes(), "0.9.99", ASSET)
+        parse(value.to_string().as_bytes(), "0.9.99", MAC_ARM)
+    }
+    #[test]
+    fn selects_only_the_exact_tag_and_native_package() {
+        let mut data = fixture();
+        let mut assets = vec![];
+        let mut cases = vec![];
+        for (os, ext) in [("macos", "dmg"), ("windows", "zip"), ("linux", "tar.gz")] {
+            for (cpu, arch) in [("aarch64", "arm64"), ("x86_64", "amd64")] {
+                let name = format!("pagalink_v0.10.0_{os}_{arch}.{ext}");
+                let url = format!("{RELEASES}/download/v0.10.0/{name}");
+                let mut asset = data["assets"][0].clone();
+                asset["name"] = json!(name);
+                asset["browser_download_url"] = json!(url);
+                assets.push(asset);
+                cases.push(((os, cpu), url));
+            }
+        }
+        data["assets"] = Value::Array(assets);
+        let bytes = serde_json::to_vec(&data).unwrap();
+        for (host, url) in cases {
+            let Check::Available(release) = parse(&bytes, "0.1.0", host).unwrap() else {
+                panic!()
+            };
+            assert_eq!(release.url, url);
+        }
+        assert!(parse(&bytes, "0.1.0", ("linux", "x86")).is_err());
+        data["tag_name"] = json!("v0.10.1");
+        assert!(read(&data).is_err());
     }
     #[test]
     fn stable_versions_and_integrity() {
@@ -305,7 +343,7 @@ mod tests {
         assert!(verify(&r, 3, Sha256::new_with_prefix(b"bad")).is_err());
         for installed in ["0.10.0", "1.0.0"] {
             assert!(matches!(
-                parse(data.to_string().as_bytes(), installed, ASSET),
+                parse(data.to_string().as_bytes(), installed, MAC_ARM),
                 Ok(Check::Current)
             ));
         }
@@ -340,7 +378,7 @@ mod tests {
             ("size", json!(0)),
             ("size", json!(MAX_ARCHIVE + 1)),
             ("state", json!("open")),
-            ("name", json!("PagaLink-Windows-x64.zip")),
+            ("name", json!("pagalink_v0.10.0_windows_amd64.zip")),
             (
                 "browser_download_url",
                 json!("https://github.com/other/PagaLink/releases"),

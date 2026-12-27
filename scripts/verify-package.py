@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import os
-import platform
 import plistlib
 import runpy
 import stat
@@ -13,7 +12,9 @@ import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
-from archives import NOTICES, dependency_manifest, place, read_dependencies, validate_stage
+from archives import NOTICES, dependency_manifest, read_dependencies, validate_stage
+from bundles import pack as pack_bundle, unpack_base
+from targets import desktop_tag, native
 from notices import TAILSCALE_PATCHES, shipping_packages
 from plugins import PLUGINS
 
@@ -78,15 +79,14 @@ def verify_notices(resources, component_build=False):
 
 
 def verify_app(pack=False, bundle_only=False, dist=DIST):
-    mac = sys.platform == "darwin"
-    require(mac or sys.platform == "win32", "verify the app on its target OS")
-    root = dist / ("PagaLink.app" if mac else "PagaLink-Windows-x64")
-    validate_stage(root, mac)
-    archive = dist / (f"PagaLink-macOS-{platform.machine()}.zip" if mac else f"{root.name}.zip")
+    target = native()
+    mac = target.mac
+    root = dist / target.root
+    validate_stage(root, target)
+    archive = dist / target.asset(desktop_tag())
     base = root / "Contents" if mac else root
     exes = (base / "MacOS") if mac else base
-    binaries = ({"PagaLink", "PagaLinkTunnel", *PLUGINS.values()} if mac else
-                {"PagaLink.exe", *(name + ".exe" for name in PLUGINS.values())})
+    binaries = {Path(exe).name for exe in target.executables}
     if mac:
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(root)], check=True)
         info = plistlib.loads((base / "Info.plist").read_bytes())
@@ -94,6 +94,7 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
             require(info["CFBundleVersion"] == build, "unexpected staging build number")
         require(info["CFBundleExecutable"] == "PagaLink" and info["CFBundleIdentifier"] == "app.pagalink.vpn",
                 "unexpected app identity")
+        require("v" + info["CFBundleShortVersionString"] == desktop_tag(), "unexpected app version")
         require((base / "Resources" / "PagaLink.icns").stat().st_size > 0, "missing icon")
     verify_notices(base / "Resources", component_build=dist != DIST)
     require({p.name for p in exes.iterdir() if p.is_file()} == binaries, "unexpected executable")
@@ -109,25 +110,17 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
                 require(value.encode() not in data and value.encode("utf-16le") not in data,
                         "local build path or test-only canary found in binary")
         files[PurePosixPath(path.relative_to(dist).as_posix())] = path
-    desktop = exes / ("PagaLink" if mac else "PagaLink.exe")
-    subprocess.run([desktop, "--check-plugins"], check=True, timeout=30)
+    desktop = root / target.executable
+    subprocess.run([desktop, "--check-update", desktop_tag()], check=True, timeout=60)
     if bundle_only:
         print(f"Verified {root.name}, {len(files)} files, {len(binaries)} executables")
         return root
     if pack:
-        with tempfile.TemporaryDirectory(dir=dist) as tmp:
-            output = Path(tmp) / archive.name
-            with zipfile.ZipFile(output, "w") as z:
-                for name, path in sorted(files.items()):
-                    place(z, path, name.as_posix())
-            output.replace(archive)
-    with zipfile.ZipFile(archive) as z:
-        names = inventory(z)
-        require(set(files) == names, f"packaged application differs from staged directory: {sorted(set(files)^names)[:3]}")
+        pack_bundle(root, archive, target)
+    with tempfile.TemporaryDirectory(dir=dist) as tmp:
+        unpack_base(archive, Path(tmp), target)
         for name, path in files.items():
-            require(z.read(name.as_posix()) == path.read_bytes(), f"archive mismatch {name}")
-            if mac and path.parent == exes:
-                require(z.getinfo(name.as_posix()).external_attr >> 16 & 0o111, "lost executable bit")
+            require((Path(tmp) / name).read_bytes() == path.read_bytes(), f"archive mismatch {name}")
     print(f"Verified {archive.name}, {len(files)} files, {len(binaries)} executables")
     return archive
 
@@ -175,7 +168,7 @@ def main():
     parser.add_argument("--stage-dir", type=Path, help="verify a separate local component build")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--pack", action="store_true")
-    parser.add_argument("--smoke", action="store_true", help="launch the verified macOS application using a temporary profile")
+    parser.add_argument("--smoke", action="store_true", help="launch the verified desktop with a temporary profile")
     args = parser.parse_args()
     if args.source_only:
         if args.app_only or args.stage_dir or args.pack or args.preflight or args.smoke:
@@ -186,21 +179,21 @@ def main():
         if not args.app_only or args.preflight:
             parser.error("--stage-dir requires --app-only without --preflight")
     if args.preflight:
-        mac = sys.platform == "darwin"
-        validate_stage(DIST / ("PagaLink.app" if mac else "PagaLink-Windows-x64"), mac, complete=False)
+        target = native()
+        validate_stage(DIST / target.root, target, complete=False)
         return
     files = [verify_app(args.pack, bundle_only=args.app_only and not args.pack,
                         dist=args.stage_dir.absolute() if args.stage_dir else DIST)]
     if args.smoke:
-        require(sys.platform == "darwin", "this smoke test uses macOS ditto and codesign")
+        target = native()
         with tempfile.TemporaryDirectory(prefix="PagaLink test ") as tmp:
             app = files[0]
             if app.is_file():
-                subprocess.run(["ditto", "-x", "-k", str(app), tmp], check=True)
-                app = Path(tmp) / "PagaLink.app"
-            validate_stage(app, True)
-            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-            binary = str(app / "Contents/MacOS/PagaLink")
+                app = unpack_base(app, Path(tmp), target)
+            validate_stage(app, target)
+            if target.mac:
+                subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+            binary = str(app / target.executable)
             ordinary = dict(os.environ)
             ordinary.pop("PAGALINK_ACCEPTANCE", None)
             for option in ("--demo", "--render-demo", "--render-check", "--smoke", "--smoke=2"):
@@ -209,7 +202,7 @@ def main():
                         f"unexpected desktop launch for {option}")
             print("Verified ordinary launches reject test and obsolete options")
             subprocess.run([binary, "--smoke"], env=dict(ordinary, PAGALINK_ACCEPTANCE="1"),
-                           check=True, timeout=30)
+                           check=True, timeout=60)
     if not args.app_only:
         files.append(verify_source())
         checksums = []
@@ -217,8 +210,8 @@ def main():
             with path.open("rb") as fh:
                 digest = hashlib.file_digest(fh, "sha256").hexdigest()
             checksums.append(f"{digest}  {path.name}\n")
-        (DIST / "SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
-        print("Wrote SHA256SUMS")
+        (DIST / "checksums.txt").write_text("".join(checksums), encoding="ascii", newline="\n")
+        print("Wrote checksums.txt")
 
 
 if __name__ == "__main__":

@@ -60,20 +60,19 @@ def dependency_manifest(data):
     return manifest["package"], files
 
 
-def expected_files(mac):
+def expected_files(target):
     resources = {"Resources/" + path for path in (*NOTICES, "licenses.zip", "dependencies.tsv")}
-    if mac:
-        return {"Contents/" + name for name in resources | {
-            "Resources/PagaLink.icns", "_CodeSignature/CodeResources", "Info.plist",
-            "MacOS/PagaLink", "MacOS/PagaLinkTunnel",
-            *("MacOS/" + name for name in PLUGINS.values()),
-        }}
-    return resources | {"PagaLink.exe", *(name + ".exe" for name in PLUGINS.values())}
+    if target.mac:
+        resources = {"Contents/" + name for name in resources | {
+            "Resources/PagaLink.icns", "_CodeSignature/CodeResources", "Info.plist"}}
+    elif target.os == "linux":
+        resources.add("Resources/PagaLink.png")
+    return resources | target.executables
 
 
-def validate_stage(root, mac, complete=True):
+def validate_stage(root, target, complete=True):
     """Reject even a known filename at an unexpected location, before copying."""
-    allowed = expected_files(mac)
+    allowed = expected_files(target)
     if root.is_symlink() or root.parent.is_symlink():
         raise ValueError("untrusted staging directory")
     found = set()
@@ -88,3 +87,6 @@ def validate_stage(root, mac, complete=True):
         found.add(name)
     if complete and found != allowed:
         raise ValueError(f"missing package files: {sorted(allowed-found)}")
+    if complete:
+        for name in target.executables:
+            target.verify_binary(root / name)

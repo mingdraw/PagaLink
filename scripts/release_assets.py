@@ -3,18 +3,15 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import platform
 import re
-import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-import zipfile
 
-from archives import expected_files, validate_stage
+from bundles import unpack_base
 from plugins import PLUGINS, ROOT
 from release_notes import REPO, TAG, git, numbers, validate
+from targets import TARGETS, native
 
 SLUG = "mingdraw/PagaLink"
 API = f"repos/{SLUG}/releases"
@@ -44,39 +41,11 @@ def verify_asset(metadata, path):
         raise ValueError(f"unverified asset {path.name}")
 
 
-def unpack_base(archive, dest, mac):
-    name = "PagaLink.app" if mac else "PagaLink-Windows-x64"
-    allowed = {f"{name}/{path}" for path in expected_files(mac)}
-    with zipfile.ZipFile(archive) as z:
-        if len(z.infolist()) != len(allowed) or set(z.namelist()) != allowed:
-            raise ValueError("unexpected baseline file list")
-        remaining = 1024**3
-        for member in z.infolist():
-            mode = member.external_attr >> 16
-            if not stat.S_ISREG(mode) or not 0 < member.file_size <= remaining:
-                raise ValueError("unsafe baseline member")
-            remaining -= member.file_size
-            path = dest / member.filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(member) as source, path.open("xb") as output:
-                shutil.copyfileobj(source, output)
-            if mac and mode & 0o111:
-                path.chmod(0o755)
-    validate_stage(dest / name, mac)
-
-
-def platform_name():
-    if sys.platform == "darwin" and platform.machine() == "arm64":
-        return "macOS-arm64"
-    if sys.platform == "win32" and platform.machine().lower() in {"x86_64", "amd64"}:
-        return "Windows-x64"
-    raise ValueError("unsupported target OS or architecture")
-
-
 def fetch_base(spec, dest):
     if not spec.plugin or dest.exists() or dest.is_symlink():
         raise ValueError("choose a new baseline directory for an independent plugin build")
-    name = f"PagaLink-{platform_name()}.zip"
+    target = native()
+    name = target.asset(spec.base)
     metadata = api(f"{API}/tags/{spec.base}")
     if metadata["draft"] or metadata["prerelease"] or metadata["tag_name"] != spec.base:
         raise ValueError("a published stable desktop release is required")
@@ -88,12 +57,12 @@ def fetch_base(spec, dest):
         if archive.stat().st_size > 512 * 1024**2:
             raise ValueError("desktop archive too large")
         dest.mkdir(parents=True)
-        unpack_base(archive, dest, sys.platform == "darwin")
+        unpack_base(archive, dest, target)
 
 
 def probe(folder, tag):
-    binary = folder / ("PagaLink.app/Contents/MacOS/PagaLink" if sys.platform == "darwin" else
-                       "PagaLink-Windows-x64/PagaLink.exe")
+    target = native()
+    binary = folder / target.root / target.executable
     result = subprocess.check_output([binary, "--check-update", tag], timeout=60, encoding="utf-8")
     versions = {}
     for line in result.splitlines():
@@ -122,19 +91,41 @@ def build_plugin(spec, base, out):
         raise ValueError("target plugin version or unrelated plugin changed")
     subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only", "--stage-dir", out,
                     "--pack"], cwd=ROOT, check=True)
-    target = platform_name()
-    (out / f"PagaLink-{target}.zip").rename(out / spec.asset(target))
+    target = native()
+    (out / target.asset(spec.base)).rename(out / spec.asset(target))
 
 
 def inventory(spec, folder):
-    names = {spec.asset("macOS-arm64"), spec.asset("Windows-x64"), "PagaLink-source.zip"}
+    names = {spec.asset(target) for target in TARGETS} | {"PagaLink-source.zip"}
     if {p.name for p in folder.iterdir()} != names or any(
             p.is_symlink() or not p.is_file() or not p.stat().st_size for p in folder.iterdir()):
         raise ValueError("missing or unexpected release assets")
     files = sorted(folder.iterdir())
-    checksums = folder / "SHA256SUMS"
+    checksums = folder / "checksums.txt"
     checksums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in files), encoding="ascii", newline="\n")
     return files + [checksums]
+
+
+def verified_run(head):
+    """Only promote a complete manual verification of the tag's exact main commit."""
+    actions = f"repos/{SLUG}/actions"
+    runs = api(f"{actions}/workflows/verify.yml/runs?event=workflow_dispatch&branch=main"
+               f"&head_sha={head}&status=success&per_page=10")["workflow_runs"]
+    names = {f"bundle-{t.os}_{t.arch}" for t in TARGETS} | {"bundle-source"}
+    for run in runs:
+        if (run["head_sha"] != head or run["head_branch"] != "main"
+                or run["path"] != ".github/workflows/verify.yml" or run["event"] != "workflow_dispatch"
+                or run["conclusion"] != "success" or run["status"] != "completed"
+                or run["repository"]["full_name"] != SLUG or (run["head_repository"] or {}).get("full_name") != SLUG):
+            continue
+        run_id = int(run["id"])
+        result = api(f"{actions}/runs/{run_id}/artifacts?per_page=100")
+        files = result["artifacts"]
+        if (result["total_count"] == len(files) == len(names) and {a["name"] for a in files} == names
+                and all(not a["expired"] and a["size_in_bytes"] > 0
+                        and re.fullmatch("sha256:[a-f0-9]{64}", a.get("digest") or "") for a in files)):
+            return str(run_id)
+    return ""
 
 
 def drafts_and_latest(spec, head):
@@ -196,14 +187,16 @@ def publish(spec, folder, notes):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["fetch-base", "build-plugin", "publish"])
+    parser.add_argument("action", choices=["fetch-base", "build-plugin", "verified-run", "publish"])
     parser.add_argument("tag")
     parser.add_argument("--base", type=Path, default=ROOT / "dist/baseline")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/plugin")
     parser.add_argument("--notes", type=Path)
     args = parser.parse_args()
     release = validate(args.tag)
-    if args.action == "fetch-base":
+    if args.action == "verified-run":
+        print("verified=" + ("" if release.plugin else verified_run(git("rev-parse", "HEAD"))))
+    elif args.action == "fetch-base":
         fetch_base(release, args.base.absolute())
     elif args.action == "build-plugin":
         build_plugin(release, args.base.absolute(), args.out.absolute())

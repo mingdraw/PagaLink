@@ -1,34 +1,136 @@
 name: Desktop verification
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      plugin:
+        type: string
+        default: ''
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  PYTHONUTF8: '1'
 jobs:
   desktop:
+    name: ${{ matrix.target }}
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { runner: ubuntu-24.04, target: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux_arm64 }
+          - { runner: macos-15-intel, target: macos_amd64 }
+          - { runner: macos-15, target: macos_arm64 }
+          - { runner: windows-2022, target: windows_amd64 }
+          - { runner: windows-11-arm, target: windows_arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      PAGALINK_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
-      - name: Use tested Rust components
+          python-version: '3.13'
+      - name: Install Linux build and virtual display dependencies
+        if: runner.os == 'Linux'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake clang \
+            libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev libx11-dev \
+            libx11-xcb-dev libxkbfile-dev libwayland-dev libdbus-1-dev libasound2-dev libssl-dev \
+            libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-noto-cjk xvfb xauth \
+            dbus-x11 python3-dbus python3-gi gnome-keyring
+      - name: Use tested native Rust components
+        shell: bash
+        run: |
+          if [[ "$PAGALINK_TARGET" == windows_arm64 ]]; then
+            rustup set default-host aarch64-pc-windows-msvc
+          fi
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
           rustup override set 1.100.1
           rustc -vV
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+          python scripts/targets.py
+      - if: inputs.plugin == ''
+        run: cargo fmt --all -- --check
+      - if: inputs.plugin == ''
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: inputs.plugin == ''
+        run: cargo test --locked --workspace --no-fail-fast
       - run: python scripts/test-plugin-update.py
       - run: python scripts/test-release.py
       - run: python scripts/test-update-watcher.py
-      - if: runner.os == 'macOS'
-        run: bash scripts/package-macos.sh
-      - if: runner.os == 'Windows'
+      - if: inputs.plugin == '' && runner.os == 'macOS'
+        run: bash scripts/package-macos.sh release
+      - if: inputs.plugin == '' && runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - if: inputs.plugin == '' && runner.os == 'Linux'
+        run: bash scripts/package-linux.sh
+      - if: inputs.plugin == '' && runner.os != 'Linux'
+        run: python scripts/verify-package.py --app-only --pack
+      - if: inputs.plugin == '' && runner.os == 'Linux'
+        name: Test Secret Service, the packaged X11 desktop and a D-Bus tray
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_DATA_HOME=$(mktemp -d)
+          unset WAYLAND_DISPLAY
+          dbus-run-session -- bash -eu -c '
+            printf test-only | gnome-keyring-daemon --unlock --components=secrets
+            cargo test --locked -p pagalink-platform system_vault_round_trip_and_cleanup -- --ignored
+          '
+          xvfb-run -a -s "-screen 0 1366x900x24" dbus-run-session -- \
+            /usr/bin/python3 scripts/linux-smoke.py python scripts/verify-package.py --app-only --pack --smoke
+      - if: inputs.plugin == ''
+        name: Verify the native desktop can stage the actual release and cancel the handoff
+        env:
+          PAGALINK_UPDATE_TEST_DIR: ${{ github.workspace }}/dist
+        run: cargo test --locked -p pagalink-desktop update::install::tests::packaged_update_preflight -- --ignored --exact
+      - if: inputs.plugin != ''
+        name: Fetch and verify matching desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python scripts/release_assets.py fetch-base "$GITHUB_REF_NAME"
+      - if: inputs.plugin != ''
+        name: Test adapter, build one plugin and check the original desktop
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+        shell: bash
+        run: |
+          cargo test --locked -p "pagalink-$PLUGIN"
+          python scripts/release_assets.py build-plugin "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: ${{ inputs.plugin == '' && 'dist/pagalink_v*' || 'dist/plugin/pagalink_v*' }}
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify corresponding source and locked dependencies
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          cargo fetch --locked
+          python scripts/package-source.py
+          python scripts/verify-package.py --source-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-source
+          path: dist/PagaLink-source.zip
+          if-no-files-found: error
+          compression-level: 0

@@ -86,7 +86,7 @@ python3 scripts/build-release.py --plugin easyconnect
 python3 scripts/update-plugin.py easyconnect --from-dir dist/build-38 --out-dir dist/trial-ec
 ```
 
-Windows 上可使用 `python scripts/update-plugin.py easyconnect --from-dir dist --out-dir dist/trial-ec`。底包须已使用插件架构，输出目录须未占用。[构建脚本](../scripts/build-release.py)禁用默认功能，只选择对应的 feature 与二进制。构建图可用下面的命令核对。
+Windows 或 Linux 上可使用 `python scripts/update-plugin.py easyconnect --from-dir dist --out-dir dist/trial-ec`。底包须与当前系统和架构匹配并使用插件架构，输出目录须未占用。[构建脚本](../scripts/build-release.py)禁用默认功能，只选择对应的 feature 与二进制。构建图可用下面的命令核对。
 
 ```sh
 cargo tree --locked -p pagalink-session --no-default-features --features easyconnect --edges normal,build

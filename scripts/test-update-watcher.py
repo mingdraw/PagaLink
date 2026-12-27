@@ -9,17 +9,18 @@ import time
 import unittest
 
 from plugins import ROOT
+from targets import native
 
 SCRIPT = ROOT / "apps/desktop/src/update"
 MAC = sys.platform == "darwin"
-APP = "PagaLink.app" if MAC else "PagaLink-Windows-x64"
-EXE = "Contents/MacOS/PagaLink" if MAC else "PagaLink.exe"
+APP = native().root
+EXE = native().executable
 WORK = ".pagalink-update-abc123.noindex"
 
 
 def stub(output):
     # A simulated startup that can acknowledge, exit late or confirm rollback.
-    if MAC:
+    if os.name == "posix":
         source = r"""
         #include <stdio.h>
         #include <stdlib.h>
@@ -32,7 +33,7 @@ def stub(output):
             return !fopen("launched", "w");
         }
         """
-        subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", output],
+        subprocess.run(["cc", "-x", "c", "-", "-o", output],
                        input=source, text=True, check=True)
     else:
         source = r"""
@@ -83,7 +84,6 @@ def wait_for(path):
         time.sleep(0.05)
 
 
-@unittest.skipUnless(MAC or sys.platform == "win32", "native desktop watcher")
 class Watcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -107,10 +107,11 @@ class Watcher(unittest.TestCase):
                 env["PAGALINK_TEST_CRASH"] = "1"
             with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                   stdin=subprocess.PIPE) as parent:
-                if MAC:
-                    args = ["/bin/sh", SCRIPT / "install.sh", work, str(parent.pid)]
+                if os.name == "posix":
+                    args = ["/bin/sh", SCRIPT / "install.sh", work, str(parent.pid), APP]
                 else:
-                    env.update(PAGALINK_UPDATE_WORK=str(work), PAGALINK_UPDATE_PARENT=str(parent.pid))
+                    env.update(PAGALINK_UPDATE_WORK=str(work), PAGALINK_UPDATE_PARENT=str(parent.pid),
+                               PAGALINK_UPDATE_ROOT=APP)
                     args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                             (SCRIPT / "install.ps1").read_text(encoding="utf-8")]
                 with subprocess.Popen(args, stdin=subprocess.PIPE, env=env, cwd=root) as watcher:

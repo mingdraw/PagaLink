@@ -178,13 +178,14 @@ async fn preflight(staged: &Staged, tag: &str) -> Result<()> {
     check_upgrade(&current, &next)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn command(work: &Path) -> Result<Command> {
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", include_str!("install.sh"), "PagaLink"])
         .arg(work)
-        .arg(std::process::id().to_string());
+        .arg(std::process::id().to_string())
+        .arg(ROOT);
     Ok(command)
 }
 
@@ -204,6 +205,7 @@ fn command(work: &Path) -> Result<Command> {
             include_str!("install.ps1"),
         ])
         .env("PAGALINK_UPDATE_WORK", work)
+        .env("PAGALINK_UPDATE_ROOT", ROOT)
         .env("PAGALINK_UPDATE_PARENT", std::process::id().to_string())
         .creation_flags(0x08000000);
     Ok(command)
@@ -303,12 +305,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a verified release folder and ZIP from the native build"]
+    #[ignore = "requires the native release folder and distribution archive"]
     async fn packaged_update_preflight() {
+        use crate::update::release::{HOST, asset_name};
         let folder =
             std::path::PathBuf::from(std::env::var_os("PAGALINK_UPDATE_TEST_DIR").unwrap());
-        let archive = folder.join(crate::update::release::asset_name().unwrap());
         let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let archive = folder.join(asset_name(tag, HOST).unwrap());
         let mut handoff = prepare_at(File::open(archive).unwrap(), tag.into(), folder.join(ROOT))
             .await
             .unwrap();

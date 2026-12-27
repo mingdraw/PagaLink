@@ -123,10 +123,10 @@ impl Colors {
 const BLUE: u32 = 0x305fe2;
 const WHITE: u32 = 0xffffff;
 fn mono_font() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Consolas"
-    } else {
-        "Menlo"
+    match std::env::consts::OS {
+        "windows" => "Consolas",
+        "macos" => "Menlo",
+        _ => "monospace",
     }
 }
 fn row() -> Div {

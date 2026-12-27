@@ -28,6 +28,10 @@ def supplement(pkg, packages):
         return [ROOT / "LICENSE"]
     if name == "taffy" and pkg["version"] == "0.16.1":
         return [EXTRA / "taffy-MIT.txt"]
+    if name == "harfrust" and pkg["version"] == "0.5.2":
+        return [EXTRA / "harfrust-MIT.txt"]
+    if name in {"zed-xim-ctext", "zed-xim-parser"} and pkg["version"] == "0.3.0":
+        return [Path(packages["zed-xim", pkg["version"]]["manifest_path"]).parent / "LICENSE"]
     if name == "seahash" and pkg["version"] == "4.1.0":
         return [EXTRA / "MIT-template.txt"]
     if ((name, pkg["version"]) in {("noise-protocol", "0.2.1"), ("noise-rust-crypto", "0.6.2")}

@@ -17,24 +17,35 @@ tokio = { workspace = true, features = ["fs"] }
 async-channel.workspace = true
 tempfile = "3"
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "assets", "component"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "assets", "component", "x11"] }
 image-codec = { package = "image", version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 semver = "1"
-zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 zeroize.workspace = true
 time = { version = "0.3", default-features = false }
 jiff = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.21", default-features = false }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3.9"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "assets", "component", "test-support"] }
 
 [target.'cfg(windows)'.build-dependencies]

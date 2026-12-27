@@ -862,7 +862,8 @@ pub fn run() -> pagalink_contracts::Result<()> {
     app.run(move |cx| {
         gpui_kit::init(cx);
         let mut tray = Tray::new(&client, &cx.svg_renderer());
-        let tray_ok = tray.is_some();
+        let tray_online = tray.as_ref().map(Tray::availability).unwrap_or_default();
+        let can_hide = tray_online.clone();
         let mut appearance = client.view().config.appearance;
         apply_appearance(appearance, cx);
         let q = client.clone();
@@ -908,7 +909,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
             if !cx.windows().is_empty() {
                 return;
             }
-            if !tray_ok {
+            if !can_hide.load(std::sync::atomic::Ordering::Acquire) {
                 fallback.quit();
             } else {
                 // Only closing the last window enters tray mode. Minimizing the
@@ -943,6 +944,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 };
                 let ticked = wait_signal(&updates, timer).await;
                 let view = client.view();
+                let tray_ok = tray_online.load(std::sync::atomic::Ordering::Acquire);
                 let reveal = tray.as_mut().and_then(|t| t.poll(&client, &view)).or_else(|| {
                     view.node_question.as_ref().filter(|q| {
                         last_view.node_question.as_ref().map(|old| old.id) != Some(q.id)

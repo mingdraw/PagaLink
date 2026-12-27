@@ -2,7 +2,15 @@
 
 PagaLink 是一款桌面 VPN 聚合客户端。多个 VPN 独立登录，macOS 通过一张虚拟网卡接收流量。应用按域名、IP 和端口选择在线 VPN，再用该 VPN 的解析规则和隧道访问目标。多个 VPN 同时使用 `db.corp.test:5432` 或相同私网网段时，可以指定首选 VPN。
 
-**[PagaLink 0.1.0](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.0)** 支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。发布页提供 macOS Apple Silicon 和 Windows x64 应用包、对应源码及 SHA-256 校验文件。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
+**[PagaLink 0.1.0](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.0)** 支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
+
+| 平台 | Intel / AMD 64 位 | ARM 64 位 | 使用方法 |
+| --- | --- | --- | --- |
+| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
+| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_arm64.dmg) | 打开 DMG，把 PagaLink 拖到「应用程序」 |
+| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
+
+发布页附有 [SHA-256 校验文件](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt)和[含锁定依赖的源码](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/PagaLink-source.zip)。Linux 版在 Ubuntu 24.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
 
 ![PagaLink 连接概览](docs/连接概览.png)
 
@@ -139,7 +147,7 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 | [PagaGateway](docs/新增连接.md#pagagateway) | 中转服务、指定 Client ID、访问令牌、远端域名解析与 TCP | 没有自动资源发现。需指定验证目标，其他目标需手动维护并通过远端授权 |
 
 - **macOS** 直接从虚拟网卡收包，不监听 SOCKS5 端口。请取消浏览器、系统或其他应用中手动指向旧 PagaLink 端口的代理设置，例如 `127.0.0.1:28080`。使用系统 DNS，直接打开业务地址。
-- **Windows** 仍使用统一 SOCKS5 入口，默认停用，启用时从配置端口开始避让已占用端口，初始值为 `28080`。业务应用填写 `127.0.0.1`、实际端口、用户名 `pagalink` 和该页复制的随机代理密码。按域名分流时选择远程解析（SOCKS5h）。入口只支持 CONNECT、IPv4 和域名。监听器重建时密码会轮换。
+- **Windows 和 Linux** 使用统一 SOCKS5 入口，默认停用，启用时从配置端口开始避让已占用端口，初始值为 `28080`。业务应用填写 `127.0.0.1`、实际端口、用户名 `pagalink` 和该页复制的随机代理密码。按域名分流时选择远程解析（SOCKS5h）。入口只支持 CONNECT、IPv4 和域名。监听器重建时密码会轮换。
 - **固定 TCP 映射**适合不支持代理的数据库或 SSH 工具。例如，将两个 VPN 的 `db.corp.test:5432` 分别映射到本机端口 `15432`、`25432`。可先用「验证目标 TCP」检查可达性，再按需启用。**映射没有额外认证，同机其他进程也能使用该端口。** 连接时仍须保留原服务端证书名称或 SSH 主机密钥校验。多用户机器可在设置里整体禁用映射。
 - **多 VPN 并行**可在概览勾选 VPN 后连接。可以同时连接同一种类型的不同服务，也可混合使用六种类型。例如，为 Tailscale 官方网络和自建 Headscale 各建一个 VPN。每个 VPN 单独运行，分别管理身份、证书、路由和 DNS。网关本身的多端登录限制仍然适用。
 - **更换协议、网关、账号或认证域**将清除旧密码与会话并停用该配置的固定映射。请重新核对手动路由、首选 VPN 及原有归属规则。
@@ -149,6 +157,7 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 - 在「连接概览 → VPN 连接」或左侧「我的 VPN」中，拖动名称或六点手柄到目标行。两个列表和托盘使用同一顺序，重启后保留。排序不会改变首选 VPN 或切换已建立的连接。
 - 托盘菜单显示网络入口状态和在线数量。展开某个 VPN 可以查看详情、连接、去验证、取消连接或断开。也可以直接打开「统一路由」「路由诊断」和「设置与日志」。
 - 托盘可用时，关闭窗口会保留连接。macOS 上点击红色关闭按钮或按 ⌘W 会收进菜单栏并隐藏程序坞图标。点击黄色最小化按钮仍保留图标。从菜单栏选择「显示 PagaLink」可恢复窗口和图标。
+- Linux 使用 StatusNotifierItem 托盘。若桌面没有提供托盘，关闭最后一个窗口会断开连接并退出。需要保留连接时可最小化窗口。
 - 要结束全部会话并退出，请在托盘或「设置与日志」选择「退出 PagaLink」。macOS 手动更换应用时请先按 ⌘Q 完全退出旧版，再打开新版应用，核对「设置与日志」中的构建号。
 
 ### 应用更新
@@ -157,7 +166,7 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 
 发现新版本时可以先查看更新说明，选「稍后」继续使用。点击「下载更新」后可查看进度或取消。下载和检查不会断开 VPN。完成工作并断开全部 VPN 后，点击「重启并安装」。客户端会先验证安装包和插件，再关闭入口、替换应用并重新打开。macOS 网卡组件仍需按提示手动更新。
 
-自动安装适用于可写目录中的完整 `PagaLink.app` 或 `PagaLink-Windows-x64`。请把个人文件放在应用目录外。若提示额外文件、签名异常或插件将降级，自动安装会停止。版本选择、回退和发布方法见[自动更新与发布](docs/自动更新.md)。
+自动安装需要保留原应用目录的名称和完整内容，并确保上级目录可写。请把个人文件放在应用目录外。若提示额外文件、签名异常或插件将降级，自动安装会停止。版本选择、回退和发布方法见[自动更新与发布](docs/自动更新.md)。
 
 ## 统一路由和域名解析
 
@@ -191,7 +200,7 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 
 ## 从源码构建
 
-开发环境使用 Rust 1.100.1、GPUI Kit 1.1.0 和 Python 3.11。macOS 建议 15 或更高版本、Apple Silicon 与 Xcode 命令行工具。Windows x64 需要 MSVC、Visual Studio C++ 桌面工具、含 fxc.exe 的 Windows SDK、CMake 和 Python。Python 只用于打包、收集声明和验证。
+开发环境使用 Rust 1.100.1、GPUI Kit 1.1.0 和 Python 3.11 或更新版。macOS 建议 15 或更高版本并配备 Xcode 命令行工具。Windows 需要对应架构的 MSVC、Visual Studio C++ 桌面工具、含 fxc.exe 的 Windows SDK 和 CMake。Linux 需要 Clang、CMake、pkg-config、字体、XKB、X11、Wayland 和 D-Bus 开发库，Ubuntu 安装命令见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
 
 ```sh
 cargo build --locked --workspace
@@ -200,7 +209,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-直接运行 `target/debug/pagalink-desktop` 或 Windows 对应的 .exe 即可。主程序和各个 `pagalink-session-<类型>` 插件放在同一目录，Windows 文件名带 `.exe`。运行 `target/debug/pagalink-desktop --check-plugins` 可离线核对真实 VPN 插件版本和通信兼容性。此命令不打开配置库或连接网关。桌面端在其他系统上未开放。
+直接运行 `target/debug/pagalink-desktop` 或 Windows 对应的 .exe 即可。主程序和各个 `pagalink-session-<类型>` 插件放在同一目录，Windows 文件名带 `.exe`。运行 `target/debug/pagalink-desktop --check-plugins` 可离线核对真实 VPN 插件版本和通信兼容性。此命令不打开配置库或连接网关。
 
 ### 单独更新 VPN 插件
 
@@ -221,7 +230,7 @@ python3 scripts/build-release.py --plugin pagagateway
 python3 scripts/update-plugin.py atrust --from-dir dist/build-38 --out-dir dist/trial-atrust
 ```
 
-脚本保留原包，在副本中更新插件和许可清单，macOS 重新临时签名。校验通过后生成 `dist/trial-atrust/PagaLink.app`。在 Windows 上，`--from-dir` 指向包含 `PagaLink-Windows-x64` 的目录。请使用可信源码和本地底包，勿直接覆盖已签名应用内的文件。可在旧版继续连接时准备新包，切换应用前需完全退出，连接会随退出关闭。回退时重新打开原包。打开「插件管理」可核对本机版本。详见[插件架构与接入](docs/VPN插件.md)。
+脚本保留原包，在副本中更新插件和许可清单，macOS 重新临时签名。校验通过后生成 `dist/trial-atrust/PagaLink.app`。在 Windows 或 Linux 上，`--from-dir` 指向解压后的应用目录的上一级，目录名见[更新说明](docs/自动更新.md#使用者如何更新)。请使用可信源码和本地底包，勿直接覆盖已签名应用内的文件。可在旧版继续连接时准备新包，切换应用前需完全退出，连接会随退出关闭。回退时重新打开原包。打开「插件管理」可核对本机版本。详见[插件架构与接入](docs/VPN插件.md)。
 
 ### 界面检查和打包
 
@@ -239,7 +248,9 @@ target/debug/pagalink-desktop --render-check --small
 | --- | --- |
 | macOS 生成临时签名的 `dist/PagaLink.app` | `bash scripts/package-macos.sh` |
 | macOS 按当前构建号单独生成运行包，保留默认目录中的应用 | `PAGALINK_APP_BUILD=$(plutil -extract CFBundleVersion raw -o - packaging/macos/Info.plist) bash scripts/package-macos.sh` |
-| Windows x64 生成 `dist/PagaLink-Windows-x64` 运行目录 | `./scripts/package-windows.ps1` |
+| Windows 生成 `dist/PagaLink-Windows-x64` 或 `dist/PagaLink-Windows-arm64` | `./scripts/package-windows.ps1` |
+| Linux 生成 `dist/PagaLink-Linux-amd64` 或 `dist/PagaLink-Linux-arm64` | `bash scripts/package-linux.sh` |
+| 校验当前运行目录、制作发布包并逐文件复核 | `python3 scripts/verify-package.py --app-only --pack` |
 | macOS 普通用户模拟采样 | `python3 scripts/measure-macos.py` |
 | macOS 核对应用签名并直接运行自动检查 | `python3 scripts/verify-package.py --app-only --smoke` |
 | macOS 校验安装脚本与临时套接字，不安装组件 | `python3 scripts/check-macos-service.py` |
@@ -256,7 +267,7 @@ target/debug/pagalink-desktop --render-check --small
 
 在 `isolation` 和 `soak` 命令前设置 `PAGALINK_TEST_APP=1` 可直接测试运行包内的会话进程。此时长测采样使用 `python3 scripts/measure-macos.py --soak-app-sample`。在长测命令前加 `PAGALINK_SOAK_CHANGES=1` 可模拟连续的网络变化通知。
 
-开发脚本默认只生成可运行的应用和随附许可文件。旧的 ZIP 和 SHA256SUMS 不随本机构建更新。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 脚本需要在 Windows 上运行。[发布工作流](.github/workflows/release.yml)在推送版本标签后构建两个平台的 ZIP、对应源码和校验文件。
+本机默认只生成应用和随附许可，制作安装包时需额外运行上表的 `--pack`。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 便携包未签名。[发布工作流](.github/workflows/release.yml)在推送版本标签后核验三个系统的六个原生安装包，随附源码和 `checksums.txt`。
 
 ## 本机数据与回滚
 
@@ -264,8 +275,9 @@ target/debug/pagalink-desktop --render-check --small
 | --- | --- |
 | macOS | `~/Library/Application Support/app.PagaLink.PagaLink/` |
 | Windows | `%LOCALAPPDATA%\PagaLink\PagaLink\data\` |
+| Linux | `$XDG_DATA_HOME/pagalink/`，默认 `~/.local/share/pagalink/` |
 
-配置保存在 `config.sqlite`，包含 VPN 名称、网关、账号、终端标识、已确认的证书指纹、映射、规则和偏好。首次保存四种新增类型时数据库使用版本 9。配置文件未做全库加密，请按内部资料保护。macOS 使用钥匙串保存随机主密钥，数据库分项加密保存用户选择记住的密码、访问令牌、设备身份和会话。Windows 使用系统凭据库。验证码、点选位置和预授权密钥不保存。移除登录凭据或删除 VPN 会撤销引用。若系统暂时拒绝删除原凭据，客户端会提示，并在下次启动或保存时重试清理。
+配置保存在 `config.sqlite`，包含 VPN 名称、网关、账号、终端标识、已确认的证书指纹、映射、规则和偏好。首次保存四种新增类型时数据库使用版本 9。配置文件未做全库加密，请按内部资料保护。macOS 使用钥匙串保存随机主密钥，数据库分项加密保存用户选择记住的密码、访问令牌、设备身份和会话。Windows 使用系统凭据库，Linux 使用 Secret Service。验证码、点选位置和预授权密钥不保存。移除登录凭据或删除 VPN 会撤销引用。若系统暂时拒绝删除原凭据，客户端会提示，并在下次启动或保存时重试清理。
 
 「设置与日志」中的「诊断预览」显示本机配置的 VPN 名称。反馈时请使用「复制脱敏报告」，复制内容会将名称替换为 VPN 1、VPN 2 等编号。
 

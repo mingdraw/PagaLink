@@ -11,12 +11,12 @@ pub trait Vault: Send + Sync {
 }
 pub struct SystemVault;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn entry(id: Uuid, key: Uuid) -> Result<keyring::Entry> {
     keyring::Entry::new("app.pagalink.vpn", &format!("{id}/{key}")).map_err(|_| Fault::Vault)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 impl Vault for SystemVault {
     fn read(&self, id: Uuid, key: Uuid) -> Result<Secret> {
         entry(id, key)?
@@ -40,7 +40,7 @@ impl Vault for SystemVault {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl Vault for SystemVault {
     fn read(&self, _: Uuid, _: Uuid) -> Result<Secret> {
         Err(Fault::Vault)
@@ -77,7 +77,10 @@ impl Passwords {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
 mod tests {
     use super::*;
 

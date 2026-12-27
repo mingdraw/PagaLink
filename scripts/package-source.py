@@ -121,6 +121,8 @@ def verify(root, check_build):
             command = ["bash", "scripts/package-macos.sh", "release"]
         elif sys.platform == "win32":
             command = ["pwsh", "-NoProfile", "-File", "scripts/package-windows.ps1"]
+        elif sys.platform == "linux":
+            command = ["bash", "scripts/package-linux.sh"]
         else:
             command = ["cargo", "build", "--release", "--workspace", "--quiet", "--frozen"]
         subprocess.run(command, check=True, cwd=root, env=isolated)

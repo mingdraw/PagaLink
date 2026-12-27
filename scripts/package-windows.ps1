@@ -5,9 +5,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    if (-not ((rustc -vV) -match '^host: x86_64-pc-windows-msvc$')) {
-        throw 'Use x86_64-pc-windows-msvc on Windows with the Windows SDK and CMake.'
+    if (-not ((rustc -vV) -match '^host: (x86_64|aarch64)-pc-windows-msvc$')) {
+        throw 'Use native x64 or ARM64 Rust MSVC with the Windows SDK and CMake.'
     }
+    $folder = & python scripts/targets.py
+    if ($LASTEXITCODE -ne 0) { throw 'Unsupported Windows architecture.' }
     & python scripts/verify-package.py --preflight
     if ($LASTEXITCODE -ne 0) { throw 'Unexpected files in the staging folder.' }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
@@ -20,7 +22,7 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
     $root = Join-Path $PWD 'dist'
-    $stage = Join-Path $root 'PagaLink-Windows-x64'
+    $stage = Join-Path $root $folder
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath "$target/$profile/pagalink-desktop.exe" -Destination (Join-Path $stage 'PagaLink.exe') -Force
     & python scripts/plugins.py "$target/$profile" $stage

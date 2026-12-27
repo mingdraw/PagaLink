@@ -8,6 +8,7 @@ import subprocess
 import tomllib
 
 from plugins import PLUGINS, ROOT
+from targets import Target
 
 REPO = "https://github.com/mingdraw/PagaLink"
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -42,9 +43,9 @@ class Release:
             return f"{LABELS.get(self.plugin, self.plugin)} {self.version} · PagaLink {self.app}"
         return f"PagaLink {self.version}"
 
-    def asset(self, platform):
-        suffix = f"-{self.base}-{self.plugin}-v{self.version}" if self.plugin else ""
-        return f"PagaLink{suffix}-{platform}.zip"
+    def asset(self, target: Target):
+        label = f"{self.base}_{self.plugin}_v{self.version}" if self.plugin else self.tag
+        return target.asset(label)
 
 
 def validate(tag, root=ROOT):
@@ -166,7 +167,11 @@ def notes(spec, root=ROOT):
     parts.extend(["<!-- pagalink:details -->", f"[查看提交记录]({REPO}/{history})"])
     if spec.plugin:
         parts.append(f"[主程序和其他插件的对应源码]({REPO}/releases/download/{spec.base}/PagaLink-source.zip)")
-    parts.append("下载对应平台的 ZIP 文件。源码和 SHA256SUMS 随版本提供。macOS 包为本地临时签名，未经公证。")
+    parts.append("请选择与处理器匹配的版本。Intel 和 AMD 选 amd64，Apple 芯片和其他 64 位 ARM 设备选 arm64。\n\n"
+                 "- Linux 解压 tar.gz 后运行 PagaLink。\n"
+                 "- macOS 打开 DMG，将 PagaLink 拖到「应用程序」。使用临时签名，未经公证。\n"
+                 "- Windows 解压整个 ZIP 后运行 PagaLink.exe。便携包未签名。\n\n"
+                 "完整源码和依赖见 PagaLink-source.zip，SHA-256 校验值见 checksums.txt。")
     return "\n\n".join(parts) + "\n"
 
 

@@ -1,15 +1,19 @@
 """Offline tests. All commits are confined to a disposable repository."""
 import hashlib
+import io
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
 from archives import expected_files, record
+from bundles import pack
 import release_assets as assets
 from release_notes import Release, REPO, notes, previous, summarize, validate
+from targets import TARGETS, Target
 
 
 class Releases(unittest.TestCase):
@@ -39,8 +43,12 @@ class Releases(unittest.TestCase):
                     "plugin-unknown-v0.1.0", "plugin-atrust-v9.9.9", "v999.99.99"]:
             with self.assertRaises(ValueError):
                 validate(bad)
-        self.assertEqual(self.app.asset("Windows-x64"), "PagaLink-Windows-x64.zip")
-        self.assertEqual(self.plugin.asset("macOS-arm64"), "PagaLink-v0.10.0-atrust-v0.1.8-macOS-arm64.zip")
+        self.assertEqual({self.app.asset(t) for t in TARGETS}, {
+            f"pagalink_v0.10.0_{system}_{arch}.{ext}"
+            for system, ext in [("linux", "tar.gz"), ("macos", "dmg"), ("windows", "zip")]
+            for arch in ["amd64", "arm64"]})
+        self.assertEqual(self.plugin.asset(Target("macos", "arm64")),
+                         "pagalink_v0.10.0_atrust_v0.1.8_macos_arm64.dmg")
         tags = ["v0.9.0", "v0.2.0", "v0.11.0", "v0.10.0-beta", self.app.tag,
                 "plugin-atrust-v0.1.7", "plugin-easyconnect-v0.1.8"]
         self.assertEqual(previous(self.app, tags), "v0.9.0")
@@ -102,23 +110,97 @@ class Releases(unittest.TestCase):
         self.assertNotIn("@someone", body)
         self.assertNotIn("只做测试", body)
 
-    def test_baseline_is_exact_and_cannot_escape(self):
-        for mac in [True, False]:
-            zip_path = self.work / f"{mac}.zip"
-            name = "PagaLink.app" if mac else "PagaLink-Windows-x64"
-            with zipfile.ZipFile(zip_path, "w") as z:
-                for rel in expected_files(mac):
-                    record(z, f"{name}/{rel}", b"fixture")
-            assets.unpack_base(zip_path, self.work / str(mac), mac)
-            with zipfile.ZipFile(zip_path, "a") as z:
-                record(z, f"{name}/../../extra", b"reject")
+    @staticmethod
+    def binary(target):
+        data = bytearray(70)
+        arm = target.arch == "arm64"
+        if target.mac:
+            data[:8] = bytes.fromhex("cffaedfe0c000001" if arm else "cffaedfe07000001")
+        elif target.os == "linux":
+            data[:6] = b"\x7fELF\x02\x01"
+            data[18] = 183 if arm else 62
+        else:
+            data[:2] = b"MZ"
+            data[60] = 64
+            data[64:] = b"PE\0\0\x64\xaa" if arm else b"PE\0\0\x64\x86"
+        return data
+
+    def test_executable_architecture_matches_every_target(self):
+        exe = self.work / "exe"
+        for target in TARGETS:
+            exe.write_bytes(self.binary(target))
+            exe.chmod(0o755)
+            for expected in TARGETS:
+                if expected == target:
+                    expected.verify_binary(exe)
+                else:
+                    with self.assertRaises(ValueError):
+                        expected.verify_binary(exe)
+
+    def test_portable_baseline_is_exact_and_cannot_escape(self):
+        for target in (t for t in TARGETS if not t.mac):
+            root = self.work / target.root
+            archive = self.work / self.app.asset(target)
+            for rel in expected_files(target):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.binary(target) if rel in target.executables else b"fixture")
+                if rel in target.executables:
+                    path.chmod(0o755)
+            pack(root, archive, target)
+            output = assets.unpack_base(archive, self.work / "unpacked", target)
+            self.assertEqual((output / target.executable).read_bytes(), self.binary(target))
+            if target.os == "windows":
+                with zipfile.ZipFile(archive, "a") as z:
+                    record(z, f"{root.name}/../../extra", b"reject")
+            else:
+                with tarfile.open(archive, "w:gz") as tar:
+                    item = tarfile.TarInfo(f"{root.name}/../../extra")
+                    item.size = 1
+                    tar.addfile(item, io.BytesIO(b"!"))
             with self.assertRaises(ValueError):
-                assets.unpack_base(zip_path, self.work / str(mac), mac)
+                assets.unpack_base(archive, self.work / "untrusted", target)
             self.assertFalse((self.work / "extra").exists())
+
+    def test_inventory_needs_all_six_and_checksums_cover_source(self):
+        folder = self.work / "assets"
+        folder.mkdir()
+        names = [self.app.asset(t) for t in TARGETS] + ["PagaLink-source.zip"]
+        for name in names:
+            with self.assertRaises(ValueError):
+                assets.inventory(self.app, folder)
+            (folder / name).write_bytes(name.encode())
+        files = assets.inventory(self.app, folder)
+        self.assertEqual(len(files), 8)
+        self.assertEqual((folder / "checksums.txt").read_text().splitlines(),
+                         [f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in sorted(names)])
 
     def test_large_groups_link_to_remaining_commits(self):
         body = summarize([(f"fix: 修复第{i}处", "") for i in range(30)])
         self.assertIn("另有 6 项问题修复", body)
+
+    def test_reuse_requires_trusted_run_and_all_seven_artifacts(self):
+        repo = {"full_name": assets.SLUG}
+        run = {"id": 31, "head_sha": "head", "head_branch": "main", "status": "completed",
+               "conclusion": "success", "event": "workflow_dispatch", "path": ".github/workflows/verify.yml",
+               "repository": repo, "head_repository": repo}
+        names = [f"bundle-{t.os}_{t.arch}" for t in TARGETS] + ["bundle-source"]
+        files = [{"name": name, "digest": "sha256:" + "0" * 64, "size_in_bytes": 1, "expired": False}
+                 for name in names]
+
+        def choose(candidate, entries):
+            with patch.object(assets, "api", side_effect=[{"workflow_runs": [candidate]},
+                              {"total_count": len(entries), "artifacts": entries}]):
+                return assets.verified_run("head")
+
+        self.assertEqual(choose(run, files), "31")
+        for key, value in [("head_sha", "stale"), ("head_branch", "other"), ("event", "pull_request"),
+                           ("head_repository", {"full_name": "fork/PagaLink"}), ("conclusion", "failure"),
+                           ("path", ".github/workflows/other.yml")]:
+            self.assertEqual(choose({**run, key: value}, files), "")
+        for entries in [files[1:], files + [files[-1]], [dict(files[0], expired=True), *files[1:]],
+                        [dict(files[0], digest=None), *files[1:]]]:
+            self.assertEqual(choose(run, entries), "")
 
     def test_only_matching_automation_draft_may_be_resumed(self):
         draft = {"draft": True, "tag_name": self.app.tag, "body": "<!-- pagalink-ci: abc -->",
@@ -133,7 +215,7 @@ class Releases(unittest.TestCase):
                 assets.drafts_and_latest(self.app, "abc")
 
     def test_reject_asset_mismatch(self):
-        path = self.work / "PagaLink-macOS-arm64.zip"
+        path = self.work / self.app.asset(Target("macos", "arm64"))
         path.write_bytes(b"sample")
         metadata = {"tag_name": "v0.10.0", "assets": [self.asset(path, self.app.tag)]}
         assets.verify_asset(metadata, path)
@@ -155,7 +237,7 @@ class Releases(unittest.TestCase):
         for spec, broken in [(self.app, False), (self.plugin, False), (self.app, True)]:
             folder = self.work / (spec.tag + str(broken))
             folder.mkdir()
-            for name in [spec.asset("Windows-x64"), spec.asset("macOS-arm64"), "PagaLink-source.zip"]:
+            for name in [*(spec.asset(t) for t in TARGETS), "PagaLink-source.zip"]:
                 (folder / name).write_bytes(b"fixture")
             text = self.work / "notes.md"
             text.write_text("Release notes", encoding="utf-8")
