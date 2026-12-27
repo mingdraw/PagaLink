@@ -263,22 +263,9 @@ impl Dashboard {
             if !selectable {
                 entry.update(cx, |s, cx| s.focus(w, cx));
             }
-            let enter = cx.subscribe_in(
-                &entry,
-                w,
-                move |this, _, event: &gpui_kit::component::input::InputEvent, w, cx| {
-                    if matches!(
-                        event,
-                        gpui_kit::component::input::InputEvent::PressEnter {
-                            secondary: false,
-                            shift: false
-                        }
-                    ) {
-                        this.submit_code(prompt, expires, w, cx);
-                        cx.notify();
-                    }
-                },
-            );
+            let enter = on_enter(&entry, w, cx, move |s, w, cx| {
+                s.submit_code(prompt, expires, w, cx)
+            });
             self.challenge = Some(ChallengeInput {
                 prompt,
                 entry,

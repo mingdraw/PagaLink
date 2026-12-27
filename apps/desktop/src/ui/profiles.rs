@@ -2,6 +2,21 @@ use super::*;
 use gpui_kit::component::checkbox::Checkbox;
 use pagalink_core::{IdleSchedule, ProfileStatus};
 
+fn status_message(
+    c: Colors,
+    color: u32,
+    name: &'static str,
+    message: impl Into<SharedString>,
+) -> Div {
+    row()
+        .gap(px(8.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(rgb(c.soft(color)))
+        .child(icon(name, 16., color))
+        .child(text(message, 13., color).min_w_0().flex_1())
+}
+
 fn sync_time(seconds: Option<u64>) -> String {
     local_time(seconds, "%H:%M:%S")
 }
@@ -176,17 +191,9 @@ impl Dashboard {
             .child(row().items_start().gap(px(18.))
                 .child(self.input("获准的保活目标（IP 或域名，需带端口）", &self.fields[3], c).flex_1())
                 .child(self.input("保活间隔（分钟）", &self.fields[4], c).w(px(232.)).flex_none()))
-            .child(row()
-                .items_start()
-                .gap(px(8.))
-                .p(px(10.))
-                .rounded(px(8.))
-                .bg(rgb(c.soft(c.warn)))
-                .child(icon("circle-alert", 16., c.warn))
-                .child(text(
-                    "空闲时按设定间隔模拟活动连接，TCP 建连后立即关闭，不发送业务数据。保活不一定有效，长期使用会占用服务资源，管理员可能在日志中看到这些连接。请仅在获准时启用。",
-                    13., c.warn,
-                ).min_w_0().flex_1()))
+            .child(status_message(c, c.warn, "circle-alert",
+                "空闲时按设定间隔模拟活动连接，TCP 建连后立即关闭，不发送业务数据。保活不一定有效，长期使用会占用服务资源，管理员可能在日志中看到这些连接。请仅在获准时启用。"
+            ).items_start())
     }
 
     pub(super) fn edit(
@@ -291,11 +298,7 @@ impl Dashboard {
                     "保存连接"
                 },
                 Style::Primary,
-                move |s, w, cx| {
-                    if let Err(e) = s.save_profile(id, w, cx) {
-                        s.error = Some(e.to_string());
-                    }
-                },
+                move |s, w, cx| s.submit_profile(id, w, cx),
             ));
         col()
             .child(header(
@@ -319,6 +322,11 @@ impl Dashboard {
             input.set_value("https://vpn.example.com", w, cx)
         });
         self.save_profile(None, w, cx).unwrap();
+    }
+    pub(super) fn submit_profile(&mut self, id: Option<Uuid>, w: &mut Window, cx: &mut Ui) {
+        if let Err(e) = self.save_profile(id, w, cx) {
+            self.error = Some(e.to_string());
+        }
     }
     pub(super) fn save_profile(
         &mut self,
@@ -907,15 +915,7 @@ impl Dashboard {
             if s.phase == Phase::Ready
                 && let Some(retry) = s.derp_retry
             {
-                status = status.child(
-                    row()
-                        .gap(px(8.))
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(rgb(c.soft(c.warn)))
-                        .child(icon("info", 16., c.warn))
-                        .child(text(retry.to_string(), 13., c.warn).min_w_0().flex_1()),
-                );
+                status = status.child(status_message(c, c.warn, "info", retry.to_string()));
             }
             if s.phase == Phase::Ready
                 && let Some(attempt) = s.last_tcp
@@ -962,25 +962,9 @@ impl Dashboard {
             }
         }
         if let Some((_, message)) = approval {
-            status = status.child(
-                row()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(c.soft(c.warn)))
-                    .child(icon("info", 16., c.warn))
-                    .child(text(message, 13., c.warn).min_w_0().flex_1()),
-            );
+            status = status.child(status_message(c, c.warn, "info", message));
         } else if let Some(message) = v.connection_error(id) {
-            status = status.child(
-                row()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(c.soft(c.bad)))
-                    .child(icon("circle-alert", 16., c.bad))
-                    .child(text(message, 13., c.bad).min_w_0().flex_1()),
-            );
+            status = status.child(status_message(c, c.bad, "circle-alert", message));
         }
         if let Some(cert) = &p.certificate {
             status = status.child(self.saved_certificate(cert, v, c, cx));
@@ -1194,12 +1178,7 @@ impl Dashboard {
                 let hit = if query.is_empty() {
                     true
                 } else {
-                    let pattern_hit = match &r.pattern {
-                        Pattern::Exact(s) => s.contains(&query),
-                        Pattern::Subdomains(s) if !query.contains('*') => s.contains(&query),
-                        _ => r.pattern.to_string().contains(&query),
-                    };
-                    pattern_hit
+                    pattern_contains(&r.pattern, &query)
                         || if r.first == 1 && r.last == u16::MAX {
                             "*".contains(&query) || "全部".contains(&query)
                         } else {
@@ -1287,16 +1266,7 @@ impl Dashboard {
                     );
                     grants = grants.child(count);
                 }
-                let mut table = col().gap_0().child(
-                    row()
-                        .bg(rgb(c.base))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .child(title("目标地址", 12., c.sub).flex_1())
-                        .child(title("端口", 12., c.sub).w(px(84.)))
-                        .child(title("来源", 12., c.sub).w(px(84.))),
-                );
+                let mut table = col().gap_0().child(catalog::route_header(c, 84.));
                 for (index, r) in shown.into_iter().enumerate() {
                     let is_ip = r.pattern.interval().is_some();
                     let pattern = r.pattern.to_string();
@@ -1329,31 +1299,19 @@ impl Dashboard {
                         Channel::GatewayDns => ("网关 DNS", c.blue),
                         Channel::ManualDns => ("指定 DNS", c.good),
                     };
-                    let item = row().id(SharedString::from(format!("resource-{index}")));
+                    let description = format!("{pattern} · {ports} · {channel}");
+                    let item = catalog::route_row(
+                        c,
+                        format!("resource-{index}"),
+                        pattern,
+                        ports,
+                        is_ip,
+                        (channel, tint),
+                        84.,
+                    );
                     #[cfg(test)]
                     let item = gpui_kit::test::TestSupportExt::test_support(item);
-                    table = table.child(
-                        item.h(px(34.))
-                            .px(px(10.))
-                            .border_b_1()
-                            .border_color(rgb(c.line))
-                            .aria_label(format!("{pattern} · {ports} · {channel}"))
-                            .hover(move |s| s.bg(rgb(c.base)))
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(7.))
-                                    .child(icon(if is_ip { "server" } else { "globe" }, 14., c.sub))
-                                    .child(text(pattern, 13., c.ink).min_w_0().truncate()),
-                            )
-                            .child(text(ports, 13., c.ink).w(px(84.)).truncate())
-                            .child(
-                                row().w(px(84.)).child(
-                                    badge(channel, tint, c.soft(tint)).py(px(1.)).px(px(6.)),
-                                ),
-                            ),
-                    );
+                    table = table.child(item.h(px(34.)).aria_label(description));
                 }
                 grants = grants.child(table);
             }

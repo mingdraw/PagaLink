@@ -1,6 +1,6 @@
 use crate::backend::{Action, Client, View};
 use gpui_kit::{
-    component::input::{Input, InputState},
+    component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder as _,
     *,
 };
@@ -67,38 +67,21 @@ struct Colors {
 }
 impl Colors {
     fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                rail: 0x161b26,
-                rail_text: 0xbec8db,
-                base: 0x10141e,
-                card: 0x1b2130,
-                ink: 0xf3f6fc,
-                sub: 0xa0aec5,
-                line: 0x2e3749,
-                blue: 0x91afff,
-                tint: 0x253559,
-                good: 0x52dbb4,
-                warn: 0xffbf73,
-                bad: 0xff8a94,
-            }
-        } else {
-            Self {
-                dark,
-                rail: 0xffffff,
-                rail_text: 0x495a73,
-                base: 0xf5f7fa,
-                card: 0xffffff,
-                ink: 0x1a2539,
-                sub: 0x65738a,
-                line: 0xe2e7ef,
-                blue: 0x285bce,
-                tint: 0xeaf0ff,
-                good: 0x08795e,
-                warn: 0xa05a08,
-                bad: 0xc13a50,
-            }
+        let color = |light, night| if dark { night } else { light };
+        Self {
+            dark,
+            rail: color(0xffffff, 0x161b26),
+            rail_text: color(0x495a73, 0xbec8db),
+            base: color(0xf5f7fa, 0x10141e),
+            card: color(0xffffff, 0x1b2130),
+            ink: color(0x1a2539, 0xf3f6fc),
+            sub: color(0x65738a, 0xa0aec5),
+            line: color(0xe2e7ef, 0x2e3749),
+            blue: color(0x285bce, 0x91afff),
+            tint: color(0xeaf0ff, 0x253559),
+            good: color(0x08795e, 0x52dbb4),
+            warn: color(0xa05a08, 0xffbf73),
+            bad: color(0xc13a50, 0xff8a94),
         }
     }
     fn soft(self, color: u32) -> u32 {
@@ -211,6 +194,14 @@ fn card(c: Colors) -> Div {
 fn line(c: Colors) -> Div {
     div().w_full().h(px(1.)).flex_none().bg(rgb(c.line))
 }
+fn banner(c: Colors, bg: u32, padding: f32) -> Div {
+    row()
+        .bg(rgb(bg))
+        .border_b_1()
+        .border_color(rgb(c.line))
+        .px(px(24.))
+        .py(px(padding))
+}
 fn mark(name: &'static str, color: u32, bg: u32) -> Div {
     row()
         .flex_none()
@@ -222,6 +213,13 @@ fn mark(name: &'static str, color: u32, bg: u32) -> Div {
 }
 fn subtitle(s: impl Into<SharedString>, c: Colors) -> Div {
     text(s, 13., c.sub)
+}
+fn pattern_contains(pattern: &Pattern, s: &str) -> bool {
+    match pattern {
+        Pattern::Exact(host) => host.contains(s),
+        Pattern::Subdomains(suffix) if !s.contains('*') => suffix.contains(s),
+        _ => pattern.to_string().contains(s),
+    }
 }
 fn header(name: impl Into<SharedString>, sub: impl Into<SharedString>, c: Colors) -> Div {
     col()
@@ -319,13 +317,8 @@ fn btn(
         Style::On | Style::Protocol(true) => (c.blue, c.tint, c.tint, c.blue),
         Style::Segment(true) => (c.blue, c.card, c.card, c.line),
         Style::Segment(false) => (c.sub, c.base, c.tint, c.base),
-        Style::Nav(selected) => {
-            if selected {
-                (c.blue, c.tint, c.tint, c.tint)
-            } else {
-                (c.rail_text, c.rail, c.base, c.rail)
-            }
-        }
+        Style::Nav(true) => (c.blue, c.tint, c.tint, c.tint),
+        Style::Nav(false) => (c.rail_text, c.rail, c.base, c.rail),
     };
     let nav = matches!(style, Style::Nav(_));
     let label: SharedString = label.into();
@@ -355,12 +348,10 @@ fn btn(
         .aria_label(accessible_label)
         .cursor_pointer()
         .flex_none()
-        .h(px(if nav {
-            37.
-        } else if matches!(style, Style::Segment(_)) {
-            28.
-        } else {
-            32.
+        .h(px(match style {
+            Style::Nav(_) => 37.,
+            Style::Segment(_) => 28.,
+            _ => 32.,
         }))
         .rounded(px(if nav { 9. } else { 7. }))
         .gap(px(if nav { 10. } else { 6. }))
@@ -380,21 +371,15 @@ fn btn(
         .when(!label.is_empty(), |d| {
             d.child(
                 text(label, if nav { 13.5 } else { 13. }, fg)
-                    .font_weight(
-                        if matches!(
-                            style,
-                            Style::Nav(false)
-                                | Style::Normal
-                                | Style::Protocol(false)
-                                | Style::Link
-                                | Style::Danger
-                                | Style::Segment(false)
-                        ) {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::SEMIBOLD
-                        },
-                    )
+                    .font_weight(match style {
+                        Style::Nav(false)
+                        | Style::Normal
+                        | Style::Protocol(false)
+                        | Style::Link
+                        | Style::Danger
+                        | Style::Segment(false) => FontWeight::MEDIUM,
+                        _ => FontWeight::SEMIBOLD,
+                    })
                     .truncate(),
             )
         });
@@ -404,6 +389,41 @@ fn btn(
         cx.notify();
     }))
     .into_any_element()
+}
+
+fn segments<T: Copy + Eq + 'static>(
+    c: Colors,
+    cx: &mut Ui,
+    selected: T,
+    options: &[(T, &'static str, &'static str)],
+    select: impl Fn(&mut Dashboard, T) + Copy + 'static,
+) -> Div {
+    let mut group = row().gap(px(3.)).p(px(3.)).rounded(px(9.)).bg(rgb(c.base));
+    for &(value, id, label) in options {
+        let style = Style::Segment(value == selected);
+        group = group.child(btn(cx, c, id, "", label, style, move |s, _, _| {
+            select(s, value)
+        }));
+    }
+    group
+}
+
+fn on_enter(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Ui,
+    submit: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
+) -> Subscription {
+    cx.subscribe_in(input, window, move |s, _, event: &InputEvent, w, cx| {
+        if let InputEvent::PressEnter {
+            secondary: false,
+            shift: false,
+        } = event
+        {
+            submit(s, w, cx);
+            cx.notify();
+        }
+    })
 }
 
 pub struct Dashboard {
@@ -544,40 +564,37 @@ impl Dashboard {
     }
     fn bind_enter(
         &mut self,
-        input: &Entity<InputState>,
+        index: usize,
         window: &mut Window,
         cx: &mut Ui,
-        on_enter: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
+        submit: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
     ) {
-        let sub = cx.subscribe_in(
-            input,
-            window,
-            move |this, _, event: &gpui_kit::component::input::InputEvent, w, cx| {
-                if matches!(
-                    event,
-                    gpui_kit::component::input::InputEvent::PressEnter {
-                        secondary: false,
-                        shift: false
-                    }
-                ) {
-                    this.error = None;
-                    on_enter(this, w, cx);
-                    cx.notify();
-                }
-            },
-        );
-        self.field_subs.push(sub);
+        let input = &self.fields[index];
+        self.field_subs
+            .push(on_enter(input, window, cx, move |s, w, cx| {
+                s.error = None;
+                submit(s, w, cx);
+            }));
     }
-    fn bind_change(&mut self, input: &Entity<InputState>, cx: &mut Ui) {
-        let sub = cx.subscribe(
-            input,
-            |_, _, event: &gpui_kit::component::input::InputEvent, cx| {
-                if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+    fn bind_change(&mut self, index: usize, cx: &mut Ui) {
+        self.field_subs.push(
+            cx.subscribe(&self.fields[index], |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-            },
+            }),
         );
-        self.field_subs.push(sub);
+    }
+    fn bind_form(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Ui,
+        submit: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + Copy + 'static,
+    ) {
+        for i in 0..self.fields.len() {
+            self.bind_enter(i, w, cx, submit);
+        }
+        self.fields[0].update(cx, |s, cx| s.focus(w, cx));
     }
     pub(super) fn open_from_tray(
         &mut self,
@@ -652,20 +669,13 @@ impl Dashboard {
                 let old = id.and_then(profile);
                 self.protocol = old.map_or(Protocol::ATrust, |p| p.protocol);
                 let options = old.map(|p| &p.options);
-                self.headscale = matches!(
-                    options,
+                (self.headscale, self.accept_routes) = match options {
                     Some(ConnectionOptions::Tailnet {
-                        headscale: true,
-                        ..
-                    })
-                );
-                self.accept_routes = matches!(
-                    options,
-                    Some(ConnectionOptions::Tailnet {
-                        accept_routes: true,
-                        ..
-                    })
-                );
+                        headscale,
+                        accept_routes,
+                    }) => (*headscale, *accept_routes),
+                    _ => (false, false),
+                };
                 let (pin, check) = match options {
                     Some(ConnectionOptions::Relay { fingerprint, check }) => {
                         use std::fmt::Write;
@@ -709,33 +719,28 @@ impl Dashboard {
                 }
                 // Reflect an origin change in the checkbox before saving.
                 for i in [1, 2, 5, 6] {
-                    self.bind_change(&self.fields[i].clone(), cx);
+                    self.bind_change(i, cx);
                 }
-                for input in self.fields.clone() {
-                    self.bind_enter(&input, window, cx, move |s, w, cx| {
-                        if let Err(e) = s.save_profile(id, w, cx) {
-                            s.error = Some(e.to_string());
-                        }
-                    });
-                }
+                self.bind_form(window, cx, move |s, w, cx| s.submit_profile(id, w, cx));
             }
             Page::Login(id) => {
                 self.login_version = view.version;
-                self.login_profile = profile(id).cloned();
+                let current = profile(id);
+                self.login_profile = current.cloned();
                 self.remember = view.saved.contains(&id)
-                    && profile(id).is_none_or(|p| p.protocol != Protocol::Tailscale);
+                    && current.is_none_or(|p| p.protocol != Protocol::Tailscale);
                 self.auto_connect = !view.temporary
-                    && profile(id).is_some_and(|p| {
+                    && current.is_some_and(|p| {
                         p.protocol == Protocol::Tailscale
                             || (p.auto_connect
                                 && (p.protocol.plugin().capabilities.resume || self.remember))
                     });
-                if profile(id).is_some_and(|p| {
-                    p.protocol.plugin().capabilities.probe == GatewayProbe::LoginMethods
-                }) {
-                    self.begin_realms(id, None);
-                } else if let Some(p) = profile(id) {
-                    self.login_fields(p, window, cx);
+                if let Some(p) = current {
+                    if p.protocol.plugin().capabilities.probe == GatewayProbe::LoginMethods {
+                        self.begin_realms(id, None);
+                    } else {
+                        self.login_fields(p, window, cx);
+                    }
                 }
             }
             Page::Mapping(binding, edit) => {
@@ -759,22 +764,9 @@ impl Dashboard {
                     .push(field(window, cx, "例如 15432", &local, false));
                 self.fields
                     .push(field(window, cx, "db.corp.test:5432", &destination, false));
-                for input in self.fields.clone() {
-                    self.bind_enter(&input, window, cx, move |s, w, cx| {
-                        s.submit_mapping(binding, edit, w, cx);
-                    });
-                }
-            }
-            Page::Rules => {
-                let input = field(
-                    window,
-                    cx,
-                    "搜索 VPN、域名、IP 或端口",
-                    &self.catalog.query,
-                    false,
-                );
-                self.catalog.listen(&input, cx);
-                self.fields.push(input);
+                self.bind_form(window, cx, move |s, w, cx| {
+                    s.submit_mapping(binding, edit, w, cx)
+                });
             }
             Page::Rule(id) => {
                 self.rule_kind = RuleKind::Explicit;
@@ -787,38 +779,21 @@ impl Dashboard {
                 ));
                 self.fields
                     .push(field(window, cx, "留空匹配所有已授权 TCP 端口", "", false));
-                for input in self.fields.clone() {
-                    self.bind_enter(&input, window, cx, move |s, w, cx| {
-                        s.submit_rule(id, w, cx);
-                    });
+                self.bind_form(window, cx, move |s, w, cx| s.submit_rule(id, w, cx));
+            }
+            Page::Rules | Page::Diagnose | Page::Details(_) => {
+                let (hint, value) = match page {
+                    Page::Rules => ("搜索 VPN、域名、IP 或端口", self.catalog.query.as_str()),
+                    Page::Diagnose => ("域名或 IPv4 地址与端口，例如 db.corp.test:5432", ""),
+                    _ => ("筛选域名、地址或端口", ""),
+                };
+                self.fields.push(field(window, cx, hint, value, false));
+                self.bind_change(0, cx);
+                if page == Page::Diagnose {
+                    self.bind_form(window, cx, Self::submit_diagnose);
                 }
             }
-            Page::Diagnose => {
-                let input = field(
-                    window,
-                    cx,
-                    "域名或 IPv4 地址与端口，例如 db.corp.test:5432",
-                    "",
-                    false,
-                );
-                self.bind_change(&input, cx);
-                self.bind_enter(&input, window, cx, |s, w, cx| {
-                    s.submit_diagnose(w, cx);
-                });
-                self.fields.push(input);
-            }
-            Page::Details(_) => {
-                let input = field(window, cx, "筛选域名、地址或端口", "", false);
-                self.bind_change(&input, cx);
-                self.fields.push(input);
-            }
             _ => {}
-        }
-        if matches!(
-            page,
-            Page::Edit(_) | Page::Mapping(..) | Page::Diagnose | Page::Rule(_)
-        ) {
-            self.fields[0].update(cx, |s, cx| s.focus(window, cx));
         }
     }
     fn nav(&self, view: &View, unresolved: usize, c: Colors, cx: &mut Ui) -> Div {
@@ -1037,6 +1012,12 @@ impl Render for Dashboard {
                 self.error = Some("配置已更新，请重新确认要登录的 VPN。".into());
             }
         }
+        let unresolved = view
+            .conflicts
+            .items
+            .iter()
+            .filter(|item| item.selected.is_none())
+            .count();
         let body = match self.page {
             Page::Home => self.home(&view, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),
@@ -1047,7 +1028,7 @@ impl Render for Dashboard {
             }
             Page::Delete(id) => self.delete(id, &view, c, cx),
             Page::Mapping(p, edit) => self.mapping(p, edit, &view, c, cx),
-            Page::Rules => self.rules(&view, c, cx),
+            Page::Rules => self.rules(&view, unresolved, c, cx),
             Page::Rule(id) => self.rule(id, &view, c, cx),
             Page::Diagnose => self.diagnose(&view, c, cx),
             Page::Plugins => self.plugins(&view, c, cx),
@@ -1060,24 +1041,13 @@ impl Render for Dashboard {
         {
             self.toast = None;
         }
-        let unresolved = view
-            .conflicts
-            .items
-            .iter()
-            .filter(|item| item.selected.is_none())
-            .count();
         let mut main = col().min_w_0().flex_1().h_full().gap_0();
         if let Some(banner) = self.update_banner(&view, c, cx) {
             main = main.child(banner);
         }
         if matches!(self.page, Page::Home | Page::Details(_)) && unresolved > 0 {
             main = main.child(
-                row()
-                    .bg(rgb(c.soft(c.warn)))
-                    .border_b_1()
-                    .border_color(rgb(c.line))
-                    .px(px(24.))
-                    .py(px(6.))
+                banner(c, c.soft(c.warn), 6.)
                     .child(icon("circle-alert", 16., c.warn))
                     .child(
                         text(
@@ -1104,55 +1074,31 @@ impl Render for Dashboard {
         }
         if view.temporary {
             main = main.child(
-                row()
-                    .px(px(24.))
-                    .py(px(6.))
-                    .bg(rgb(c.tint))
-                    .border_b_1()
-                    .border_color(rgb(c.line))
+                banner(c, c.tint, 6.)
                     .child(icon("flask-conical", 14., c.blue))
                     .child(text("本机自动验证 · 使用临时配置，不保存密码", 12., c.blue)),
             );
         }
-        if let Some(message) = &self.error {
+        if let Some(message) = self
+            .error
+            .as_ref()
+            .or_else(|| self.toast.as_ref().map(|(_, msg)| msg))
+        {
+            let error = self.error.is_some();
+            let (id, name, fg, bg, padding) = if error {
+                ("dismiss-error", "circle-alert", c.bad, c.soft(c.bad), 8.)
+            } else {
+                ("dismiss-toast", "info", c.blue, c.tint, 7.)
+            };
             main = main.child(
-                row()
-                    .bg(rgb(c.soft(c.bad)))
-                    .border_b_1()
-                    .border_color(rgb(c.line))
-                    .px(px(24.))
-                    .py(px(8.))
-                    .child(icon("circle-alert", 15., c.bad))
-                    .child(text(message.clone(), 13., c.bad).flex_1().min_w_0())
-                    .child(btn(
-                        cx,
-                        c,
-                        "dismiss-error",
-                        "x",
-                        "",
-                        Style::Link,
-                        |s, _, _| s.error = None,
-                    )),
-            );
-        } else if let Some((_, msg)) = &self.toast {
-            main = main.child(
-                row()
-                    .bg(rgb(c.tint))
-                    .border_b_1()
-                    .border_color(rgb(c.line))
-                    .px(px(24.))
-                    .py(px(7.))
-                    .child(icon("info", 15., c.blue))
-                    .child(text(msg.clone(), 13., c.blue).flex_1().min_w_0())
-                    .child(btn(
-                        cx,
-                        c,
-                        "dismiss-toast",
-                        "x",
-                        "",
-                        Style::Link,
-                        |s, _, _| s.toast = None,
-                    )),
+                banner(c, bg, padding)
+                    .child(icon(name, 15., fg))
+                    .child(text(message.clone(), 13., fg).flex_1().min_w_0())
+                    .child(btn(cx, c, id, "x", "", Style::Link, move |s, _, _| {
+                        if !error {
+                            s.toast = None;
+                        }
+                    })),
             );
         }
         let dialog = self.connection_dialog(&view, c, window, cx);

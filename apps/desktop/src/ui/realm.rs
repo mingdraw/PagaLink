@@ -138,18 +138,18 @@ impl Dashboard {
         );
         let id = p.id;
         let pass_ref = pass.clone();
-        self.bind_change(&user, cx);
-        self.bind_enter(&user, w, cx, move |s, w, cx| {
+        self.fields = vec![user, pass];
+        self.bind_change(0, cx);
+        self.bind_enter(0, w, cx, move |s, w, cx| {
             if pass_ref.read(cx).value().is_empty() {
                 pass_ref.update(cx, |input, cx| input.focus(w, cx));
             } else {
                 s.submit_login(id, w, cx);
             }
         });
-        self.bind_enter(&pass, w, cx, move |s, w, cx| {
+        self.bind_enter(1, w, cx, move |s, w, cx| {
             s.submit_login(id, w, cx);
         });
-        self.fields = vec![user, pass];
         self.fields[usize::from(!name.is_empty())].update(cx, |s, cx| s.focus(w, cx));
     }
 

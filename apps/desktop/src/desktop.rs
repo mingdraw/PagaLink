@@ -56,26 +56,23 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     let dashboard = cx.global::<DemoRoot>().0.clone();
     let id = view.config.profiles[0].id;
     cx.set_window_appearance(Some(WindowAppearance::Light));
-    let capture = |name: &str, page: Page, client: Option<Client>, w: &mut Window, cx: &mut App| {
+    let mut capture = |name: &str, page: Page, client: Option<Client>| {
         dashboard.update(cx, |d, cx| {
             if let Some(client) = client {
                 *d = Dashboard::new(client, w, cx);
             }
             d.go(page, w, cx);
-            if matches!(name, "routes-conflicts" | "routes-preferred") {
-                d.preview_routes(name == "routes-preferred");
-            }
-            if name == "missing-name" {
-                d.preview_missing_name(w, cx);
-            }
-            if name == "diagnosis-tcp" {
-                d.preview_tcp(id, w, cx);
-            }
-            if matches!(name, "login-methods" | "login" | "login-dark" | "realms") {
-                d.preview_methods(id, name, w, cx);
-            }
-            if matches!(name, "easy-check" | "easy-certificate" | "easy-trust") {
-                d.preview_easy_check(id, name);
+            match name {
+                "routes-conflicts" | "routes-preferred" => {
+                    d.preview_routes(name == "routes-preferred")
+                }
+                "missing-name" => d.preview_missing_name(w, cx),
+                "diagnosis-tcp" => d.preview_tcp(id, w, cx),
+                "login-methods" | "login" | "login-dark" | "realms" => {
+                    d.preview_methods(id, name, w, cx)
+                }
+                "easy-check" | "easy-certificate" | "easy-trust" => d.preview_easy_check(id, name),
+                _ => {}
             }
             cx.notify();
         });
@@ -103,7 +100,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         ("rule", Page::Rule(id)),
         ("settings", Page::Preferences),
     ] {
-        capture(name, page, None, w, cx);
+        capture(name, page, None);
     }
 
     // The remaining views use disconnected, synthetic clients. They have no
@@ -111,19 +108,21 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     let detached = |cfg| Client::for_test(cfg).0;
     let update = detached(Settings::default());
     update.test_update(crate::update::Status::preview());
-    capture("update-banner", Page::Home, Some(update), w, cx);
-    capture("update", Page::Preferences, None, w, cx);
-    capture(
-        "welcome",
-        Page::Home,
-        Some(detached(Settings::default())),
-        w,
-        cx,
-    );
-    capture("add", Page::Edit(None), None, w, cx);
-    capture("missing-name", Page::Edit(None), None, w, cx);
+    capture("update-banner", Page::Home, Some(update));
+    capture("update", Page::Preferences, None);
+    capture("welcome", Page::Home, Some(detached(Settings::default())));
+    capture("add", Page::Edit(None), None);
+    capture("missing-name", Page::Edit(None), None);
     let mut config = view.copy_config();
     config.profiles[0].demo_mfa = true;
+    let challenged = |kind, image| {
+        Some(std::sync::Arc::new(Challenge {
+            id: Uuid::new_v4(),
+            kind,
+            expires_at: now() + 120,
+            image,
+        }))
+    };
     let challenge = detached(config.clone());
     let mut status = view.sessions[&id].clone();
     status.phase = Phase::Waiting;
@@ -136,14 +135,9 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     status.sent = 0;
     status.received = 0;
     status.since = None;
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::Demo,
-        expires_at: now() + 120,
-        image: vec![],
-    }));
+    status.challenge = challenged(ChallengeKind::Demo, vec![]);
     challenge.test_status(status.clone());
-    capture("challenge", Page::Details(id), Some(challenge), w, cx);
+    capture("challenge", Page::Details(id), Some(challenge));
     config.profiles.truncate(1);
     config.entries.retain(|e| e.kind.profile().is_none());
     config.profiles[0] = Profile {
@@ -181,34 +175,16 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         cert: expired_node.clone(),
         expires_at: now() + 120,
     }));
-    capture("node-dialog", Page::Diagnose, Some(node_client), w, cx);
+    capture("node-dialog", Page::Diagnose, Some(node_client));
     let mut relaxed_config = config.clone();
     relaxed_config.profiles[0].skip_node_certificate_check = true;
     let relaxed = detached(relaxed_config);
     relaxed.test_status(dial.clone());
-    capture(
-        "node-policy",
-        Page::Edit(Some(id)),
-        Some(relaxed.clone()),
-        w,
-        cx,
-    );
-    capture(
-        "node-policy-details",
-        Page::Details(id),
-        Some(relaxed),
-        w,
-        cx,
-    );
+    capture("node-policy", Page::Edit(Some(id)), Some(relaxed.clone()));
+    capture("node-policy-details", Page::Details(id), Some(relaxed));
     let mut remembered = config.clone();
     remembered.profiles[0].node_certificates.push(expired_node);
-    capture(
-        "node-saved",
-        Page::Details(id),
-        Some(detached(remembered)),
-        w,
-        cx,
-    );
+    capture("node-saved", Page::Details(id), Some(detached(remembered)));
     dial.opened = 0;
     dial.sent = 0;
     dial.received = 0;
@@ -225,11 +201,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         unified: true,
     });
     failed_tcp.test_status(dial);
-    capture("tcp-error", Page::Details(id), Some(failed_tcp), w, cx);
+    capture("tcp-error", Page::Details(id), Some(failed_tcp));
     let realm = detached(config.clone());
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::LoginRealm(vec![
+    status.challenge = challenged(
+        ChallengeKind::LoginRealm(vec![
             LoginRealm {
                 name: "员工账号".into(),
                 domain: "Staff".into(),
@@ -239,17 +214,11 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
                 domain: "Partner".into(),
             },
         ]),
-        expires_at: now() + 120,
-        image: vec![],
-    }));
+        vec![],
+    );
     realm.test_status(status.clone());
-    capture("legacy-realms", Page::Details(id), Some(realm), w, cx);
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::ATrustSmsDispatch,
-        expires_at: now() + 120,
-        image: vec![],
-    }));
+    capture("legacy-realms", Page::Details(id), Some(realm));
+    status.challenge = challenged(ChallengeKind::ATrustSmsDispatch, vec![]);
     for (name, appearance) in [
         ("sms-confirm", Appearance::Light),
         ("sms-confirm-dark", Appearance::Dark),
@@ -259,43 +228,36 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             ..config.clone()
         });
         sms.test_status(status.clone());
-        capture(name, Page::Details(id), Some(sms), w, cx);
+        capture(name, Page::Details(id), Some(sms));
     }
     let sms = detached(config.clone());
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::ATrustSms {
+    status.challenge = challenged(
+        ChallengeKind::ATrustSms {
             custom: false,
             previous: false,
             status: 200,
         },
-        expires_at: now() + 120,
-        image: vec![],
-    }));
+        vec![],
+    );
     sms.test_status(status.clone());
-    capture("sms-receipt", Page::Details(id), Some(sms), w, cx);
+    capture("sms-receipt", Page::Details(id), Some(sms));
     let clicks = detached(config.clone());
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::Captcha,
-        expires_at: now() + 120,
-        image: crate::ui::test_image(),
-    }));
+    status.challenge = challenged(ChallengeKind::Captcha, crate::ui::test_image());
     clicks.test_status(status.clone());
-    capture("click-captcha", Page::Details(id), Some(clicks), w, cx);
+    capture("click-captcha", Page::Details(id), Some(clicks));
     let failed = detached(config.clone());
     status.phase = Phase::Failed;
     status.error = Some(Fault::CertificateIssuer);
     status.challenge = None;
     status.pid = None;
     failed.test_status(status.clone());
-    capture("account", Page::Details(id), Some(failed.clone()), w, cx);
+    capture("account", Page::Details(id), Some(failed.clone()));
     status.error = Some(Fault::AuthRejected(
         pagalink_contracts::AuthProblem::Password,
         Some(70000001),
     ));
     failed.test_status(status.clone());
-    capture("password-422", Page::Details(id), Some(failed), w, cx);
+    capture("password-422", Page::Details(id), Some(failed));
     for (name, code) in [
         ("terminal-pending", 75_500_501),
         ("terminal-approved", 75_500_505),
@@ -306,7 +268,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             Some(code),
         ));
         terminal.test_status(status.clone());
-        capture(name, Page::Details(id), Some(terminal), w, cx);
+        capture(name, Page::Details(id), Some(terminal));
     }
     let limited = detached(config.clone());
     status.error = Some(Fault::SmsRequest {
@@ -316,9 +278,9 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         retry_after: Some(60),
     });
     limited.test_status(status.clone());
-    capture("sms-limit", Page::Details(id), Some(limited), w, cx);
+    capture("sms-limit", Page::Details(id), Some(limited));
     let methods = detached(config.clone());
-    capture("login-methods", Page::Details(id), Some(methods), w, cx);
+    capture("login-methods", Page::Details(id), Some(methods));
     let mut easy_config = config.clone();
     easy_config.profiles[0].protocol = Protocol::EasyConnect;
     easy_config.profiles[0].device_id = None;
@@ -327,8 +289,6 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         "easy-edit",
         Page::Edit(Some(id)),
         Some(detached(easy_config.clone())),
-        w,
-        cx,
     );
     for (name, protocol, gateway, identity, realm, options) in [
         (
@@ -403,8 +363,6 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
                 &format!("{name}-{suffix}"),
                 page,
                 Some(detached(cfg.clone())),
-                w,
-                cx,
             );
         }
         if name == "headscale" {
@@ -439,7 +397,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             }));
             online.login_path = None;
             client.test_status(online.clone());
-            capture("headscale-lan", Page::Details(id), Some(client), w, cx);
+            capture("headscale-lan", Page::Details(id), Some(client));
             let client = detached(cfg);
             online.derp_retry = Some(DerpRetry {
                 failure: DerpFailure::Http(403),
@@ -447,25 +405,13 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
                 wait_seconds: 30,
             });
             client.test_status(online);
-            capture("headscale-derp", Page::Details(id), Some(client), w, cx);
+            capture("headscale-derp", Page::Details(id), Some(client));
         }
     }
     config.profiles[0].realm = "Staff".into();
     config.profiles[0].realm_selected = true;
-    capture(
-        "realms",
-        Page::Login(id),
-        Some(detached(config.clone())),
-        w,
-        cx,
-    );
-    capture(
-        "login",
-        Page::Login(id),
-        Some(detached(config.clone())),
-        w,
-        cx,
-    );
+    capture("realms", Page::Login(id), Some(detached(config.clone())));
+    capture("login", Page::Login(id), Some(detached(config.clone())));
     let empty = detached(easy_config.clone());
     let mut connected = view.sessions[&id].clone();
     connected.snapshot = Some(std::sync::Arc::new(pagalink_contracts::wire::Snapshot {
@@ -478,7 +424,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     connected.sent = 0;
     connected.received = 0;
     empty.test_status(connected);
-    capture("empty-routes", Page::Details(id), Some(empty), w, cx);
+    capture("empty-routes", Page::Details(id), Some(empty));
     let mut offline_config = easy_config.clone();
     for (target, port, kind) in [
         ("*.corp.test", None, pagalink_contracts::RuleKind::Explicit),
@@ -497,8 +443,8 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         });
     }
     let offline = detached(offline_config);
-    capture("offline-routes", Page::Details(id), Some(offline), w, cx);
-    capture("add-route", Page::Rule(id), None, w, cx);
+    capture("offline-routes", Page::Details(id), Some(offline));
+    capture("add-route", Page::Rule(id), None);
     let shared = config
         .entries
         .iter_mut()
@@ -511,24 +457,16 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         "unified-default",
         Page::Home,
         Some(detached(config.clone())),
-        w,
-        cx,
     );
     if let Some(shared) = shared {
-        capture(
-            "unified-port",
-            Page::Mapping(None, Some(shared)),
-            None,
-            w,
-            cx,
-        );
+        capture("unified-port", Page::Mapping(None, Some(shared)), None);
     } else {
         let install = detached(config.clone());
         install.test_service(pagalink_tun::ServiceState::Missing);
-        capture("install-service", Page::Home, Some(install), w, cx);
+        capture("install-service", Page::Home, Some(install));
         let mut full = config.clone();
         full.tunnel_all = true;
-        capture("unified-full", Page::Home, Some(detached(full)), w, cx);
+        capture("unified-full", Page::Home, Some(detached(full)));
     }
     // Exercise pagination and online state without changing the system network.
     let live = |appearance, conflicts| {
@@ -604,17 +542,13 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         "overview-live",
         Page::Home,
         Some(live(Appearance::Auto, false)),
-        w,
-        cx,
     );
-    capture("resources-live", Page::Details(id), None, w, cx);
-    capture("logs", Page::Preferences, None, w, cx);
+    capture("resources-live", Page::Details(id), None);
+    capture("logs", Page::Preferences, None);
     capture(
         "plugins",
         Page::Plugins,
         Some(live(Appearance::Light, false)),
-        w,
-        cx,
     );
     let sample = live(Appearance::Auto, false).view();
     let mut idle = sample.copy_config();
@@ -633,57 +567,36 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         tokio::time::Instant::now() + Duration::from_secs(60),
     ));
     checking.test_status(checked.clone());
-    capture(
-        "idle-enabled",
-        Page::Edit(Some(id)),
-        Some(checking.clone()),
-        w,
-        cx,
-    );
-    capture("idle-status", Page::Details(id), None, w, cx);
+    capture("idle-enabled", Page::Edit(Some(id)), Some(checking.clone()));
+    capture("idle-status", Page::Details(id), None);
     checked.flows = 2;
     checked.idle_schedule = None;
     checking.test_status(checked);
-    capture("idle-paused", Page::Details(id), Some(checking), w, cx);
+    capture("idle-paused", Page::Details(id), Some(checking));
     let returning = live(Appearance::Auto, false);
     let mut direct = returning.view().sessions[&id].clone();
     direct.id.generation += 1;
     direct.login_path = Some(LoginPath::GatewaySession);
     returning.test_status(direct);
-    capture(
-        "terminal-returning",
-        Page::Details(id),
-        Some(returning),
-        w,
-        cx,
-    );
+    capture("terminal-returning", Page::Details(id), Some(returning));
     capture(
         "routes-live",
         Page::Rules,
         Some(live(Appearance::Auto, true)),
-        w,
-        cx,
     );
-    capture("routes-conflicts", Page::Rules, None, w, cx);
-    capture("routes-preferred", Page::Rules, None, w, cx);
-    capture(
-        "routes-empty",
-        Page::Rules,
-        Some(detached(config.clone())),
-        w,
-        cx,
-    );
+    capture("routes-conflicts", Page::Rules, None);
+    capture("routes-preferred", Page::Rules, None);
+    capture("routes-empty", Page::Rules, Some(detached(config.clone())));
     let dark_client = live(Appearance::Dark, true);
     for name in ["easy-check", "easy-certificate", "easy-trust"] {
         let client = detached(easy_config.clone());
-        capture(name, Page::Details(id), Some(client), w, cx);
+        capture(name, Page::Details(id), Some(client));
     }
     let consent = detached(easy_config.clone());
     status.phase = Phase::Waiting;
     status.error = None;
-    status.challenge = Some(std::sync::Arc::new(Challenge {
-        id: Uuid::new_v4(),
-        kind: ChallengeKind::Certificate(pagalink_contracts::GatewayCertificate {
+    status.challenge = challenged(
+        ChallengeKind::Certificate(pagalink_contracts::GatewayCertificate {
             profile: id,
             protocol: Protocol::EasyConnect,
             target: easy_config.profiles[0].https_endpoint().unwrap(),
@@ -691,23 +604,16 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             not_after: 1_925_078_400,
             name_matches: true,
         }),
-        expires_at: now() + 120,
-        image: vec![],
-    }));
-    consent.test_status(status);
-    capture(
-        "certificate-dialog",
-        Page::Details(id),
-        Some(consent),
-        w,
-        cx,
+        vec![],
     );
-    capture("overview-dark", Page::Home, Some(dark_client), w, cx);
-    capture("plugins-dark", Page::Plugins, None, w, cx);
-    capture("routes-dark", Page::Rules, None, w, cx);
-    capture("settings-dark", Page::Preferences, None, w, cx);
+    consent.test_status(status);
+    capture("certificate-dialog", Page::Details(id), Some(consent));
+    capture("overview-dark", Page::Home, Some(dark_client));
+    capture("plugins-dark", Page::Plugins, None);
+    capture("routes-dark", Page::Rules, None);
+    capture("settings-dark", Page::Preferences, None);
     config.appearance = Appearance::Dark;
-    capture("login-dark", Page::Login(id), Some(detached(config)), w, cx);
+    capture("login-dark", Page::Login(id), Some(detached(config)));
 }
 
 #[cfg(test)]
@@ -749,23 +655,14 @@ async fn wait_signal(
     rx: &async_channel::Receiver<()>,
     timer: Option<impl std::future::Future<Output = ()>>,
 ) -> bool {
-    let mut recv = std::pin::pin!(rx.recv());
     match timer {
-        Some(timer) => {
-            let mut timer = std::pin::pin!(timer);
-            std::future::poll_fn(|cx| {
-                if recv.as_mut().poll(cx).is_ready() {
-                    return std::task::Poll::Ready(false);
-                }
-                if timer.as_mut().poll(cx).is_ready() {
-                    return std::task::Poll::Ready(true);
-                }
-                std::task::Poll::Pending
-            })
-            .await
-        }
+        Some(timer) => tokio::select! {
+            biased;
+            _ = rx.recv() => false,
+            _ = timer => true,
+        },
         None => {
-            let _ = recv.await;
+            let _ = rx.recv().await;
             false
         }
     }

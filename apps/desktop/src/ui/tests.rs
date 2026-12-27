@@ -1,6 +1,6 @@
 //! Component tests use GPUI's in-memory platform. No desktop events or live credentials.
 use super::{Dashboard, Protocol, Settings};
-use crate::backend::{Action, Client, PluginInventory, ready_status};
+use crate::backend::{Action, Client, PluginInventory, empty_status, ready_status};
 use async_channel::Receiver;
 use pagalink_contracts::{Entry, Pattern, Phase, Profile, Rule, RuleKind, Uuid, wire::*};
 use pagalink_core::ProfileStatus;
@@ -2356,33 +2356,14 @@ fn certificate_dialog_continues_only_the_displayed_login_and_resets_each_time(
             };
             let question = Uuid::new_v4();
             client.test_status(ProfileStatus {
-                id,
                 phase: Phase::Waiting,
-                error: None,
-                snapshot: None,
                 challenge: Some(Arc::new(Challenge {
                     id: question,
                     kind: ChallengeKind::Certificate(cert.clone()),
                     expires_at: now() + 120,
                     image: vec![],
                 })),
-                authenticated: false,
-                login_path: None,
-                last_grants: 0,
-                opened: 0,
-                last_tcp: None,
-                derp_retry: None,
-                idle_check: None,
-                idle_schedule: None,
-                flows: 0,
-                sent: 0,
-                received: 0,
-                peak_queued: 0,
-                pid: None,
-                plugin_version: None,
-                attempts: 0,
-                since: None,
-                synced_at: None,
+                ..empty_status(id)
             });
             (id, question, cert)
         };
@@ -2506,28 +2487,9 @@ fn expired_node_dialog_follows_the_live_session_and_is_revocable(cx: &mut TestAp
     };
     mount(cx, 860., 600., cfg, |w, client, rx, cx| {
         let mut state = ProfileStatus {
-            id: live,
             phase: Phase::Ready,
-            error: None,
-            snapshot: None,
-            challenge: None,
             authenticated: true,
-            login_path: None,
-            last_grants: 0,
-            opened: 0,
-            last_tcp: None,
-            derp_retry: None,
-            idle_check: None,
-            idle_schedule: None,
-            flows: 0,
-            sent: 0,
-            received: 0,
-            peak_queued: 0,
-            pid: None,
-            plugin_version: None,
-            attempts: 0,
-            since: None,
-            synced_at: None,
+            ..empty_status(live)
         };
         client.test_status(state.clone());
         let prompt = |session, expires_at| {
@@ -2633,28 +2595,9 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
             };
             let question = q.id;
             client.test_status(ProfileStatus {
-                id,
                 phase: Phase::Waiting,
-                error: None,
-                snapshot: None,
                 challenge: Some(Arc::new(q)),
-                authenticated: false,
-                login_path: None,
-                last_grants: 0,
-                opened: 0,
-                last_tcp: None,
-                derp_retry: None,
-                idle_check: None,
-                idle_schedule: None,
-                flows: 0,
-                sent: 0,
-                received: 0,
-                peak_queued: 0,
-                pid: None,
-                plugin_version: None,
-                attempts: 0,
-                since: None,
-                synced_at: None,
+                ..empty_status(id)
             });
             (id, question)
         };
@@ -2807,28 +2750,9 @@ fn challenge_input_does_not_follow_a_new_session_or_another_project(cx: &mut Tes
             };
             let question = q.id;
             client.test_status(ProfileStatus {
-                id,
                 phase: Phase::Waiting,
-                error: None,
-                snapshot: None,
                 challenge: Some(Arc::new(q)),
-                authenticated: false,
-                login_path: None,
-                last_grants: 0,
-                opened: 0,
-                last_tcp: None,
-                derp_retry: None,
-                idle_check: None,
-                idle_schedule: None,
-                flows: 0,
-                sent: 0,
-                received: 0,
-                peak_queued: 0,
-                pid: None,
-                plugin_version: None,
-                attempts: 0,
-                since: None,
-                synced_at: None,
+                ..empty_status(id)
             });
             (id, question)
         };

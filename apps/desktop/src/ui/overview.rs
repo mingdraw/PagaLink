@@ -469,87 +469,67 @@ impl Dashboard {
                     |s, _, _| s.client.quit(),
                 )),
         );
-        let mut modes = row()
-            .flex_none()
-            .gap(px(3.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .bg(rgb(c.base));
-        for (mode, id, label) in [
-            (Appearance::Auto, "appearance-auto", "自动"),
-            (Appearance::Light, "appearance-light", "浅色"),
-            (Appearance::Dark, "appearance-dark", "深色"),
-        ] {
-            modes = modes.child(btn(
-                cx,
-                c,
-                id,
-                "",
-                label,
-                Style::Segment(v.config.appearance == mode),
-                move |s, _, _| {
-                    let mut cfg = s.client.view().copy_config();
-                    if cfg.appearance != mode {
-                        cfg.appearance = mode;
-                        s.save(cfg, Page::Preferences);
-                    }
-                },
-            ));
-        }
+        let modes = segments(
+            c,
+            cx,
+            v.config.appearance,
+            &[
+                (Appearance::Auto, "appearance-auto", "自动"),
+                (Appearance::Light, "appearance-light", "浅色"),
+                (Appearance::Dark, "appearance-dark", "深色"),
+            ],
+            |s, mode| {
+                let mut cfg = s.client.view().copy_config();
+                if cfg.appearance != mode {
+                    cfg.appearance = mode;
+                    s.save(cfg, Page::Preferences);
+                }
+            },
+        )
+        .flex_none();
         let enabled = v.config.forbid_forward;
-        let prefs = card(c)
-            .child(
-                row()
-                    .justify_between()
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0()
-                            .child(title("外观", 15., c.ink))
-                            .child(subtitle("自动跟随系统，或固定为浅色、深色模式。", c)),
-                    )
-                    .child(modes),
+        let option = |name: &'static str, hint: &'static str| {
+            row().justify_between().child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0()
+                    .child(title(name, 15., c.ink))
+                    .child(subtitle(hint, c)),
             )
+        };
+        let prefs = card(c)
+            .child(option("外观", "自动跟随系统，或固定为浅色、深色模式。").child(modes))
             .child(line(c))
             .child(
-                row()
-                    .justify_between()
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0()
-                            .child(title("禁用无认证的 TCP 转发", 15., c.ink))
-                            .child(subtitle(
-                                "开启后关闭所有固定映射，重新允许后仍需逐项启用。",
-                                c,
-                            )),
-                    )
-                    .child(btn(
-                        cx,
-                        c,
-                        "pref1",
-                        if enabled {
-                            "toggle-right"
-                        } else {
-                            "toggle-left"
-                        },
-                        if enabled { "已开启" } else { "已关闭" },
-                        if enabled { Style::On } else { Style::Normal },
-                        move |s, _, _| {
-                            let mut cfg = s.client.view().copy_config();
-                            cfg.forbid_forward = !enabled;
-                            if cfg.forbid_forward {
-                                for e in &mut cfg.entries {
-                                    if matches!(e.kind, EntryKind::Forward { .. }) {
-                                        e.enabled = false;
-                                    }
+                option(
+                    "禁用无认证的 TCP 转发",
+                    "开启后关闭所有固定映射，重新允许后仍需逐项启用。",
+                )
+                .child(btn(
+                    cx,
+                    c,
+                    "pref1",
+                    if enabled {
+                        "toggle-right"
+                    } else {
+                        "toggle-left"
+                    },
+                    if enabled { "已开启" } else { "已关闭" },
+                    if enabled { Style::On } else { Style::Normal },
+                    move |s, _, _| {
+                        let mut cfg = s.client.view().copy_config();
+                        cfg.forbid_forward = !enabled;
+                        if cfg.forbid_forward {
+                            for e in &mut cfg.entries {
+                                if matches!(e.kind, EntryKind::Forward { .. }) {
+                                    e.enabled = false;
                                 }
                             }
-                            s.save(cfg, Page::Preferences);
-                        },
-                    )),
+                        }
+                        s.save(cfg, Page::Preferences);
+                    },
+                )),
             );
         panel = panel.child(self.update_card(v, c, cx)).child(prefs);
         let mut creds = card(c).child(title("登录凭据", 16., c.ink)).child(subtitle(
@@ -563,11 +543,7 @@ impl Dashboard {
         if v.saved.is_empty() && v.resumable.is_empty() && v.terminal_only.is_empty() {
             creds = creds.child(text("没有保存的登录凭据", 13., c.sub));
         }
-        for p in v.config.profiles.iter().filter(|p| {
-            v.saved.contains(&p.id)
-                || v.resumable.contains(&p.id)
-                || v.terminal_only.contains(&p.id)
-        }) {
+        for p in v.config.profiles.iter().filter(|p| v.has_credentials(p.id)) {
             let id = p.id;
             creds = creds.child(
                 row()

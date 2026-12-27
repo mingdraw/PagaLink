@@ -99,43 +99,21 @@ impl Gateway {
     }
 
     async fn ec_check(&self, serve: impl Future<Output = ()>) -> Result<bool> {
-        timeout(WAIT, async {
-            let id = SessionId {
-                profile: Uuid::new_v4(),
-                generation: 1,
-                boot: Uuid::new_v4(),
-            };
-            let (mut child, mut input, mut output) = self.child(id).await;
-            let gateway = format!("https://{}", self.socket.local_addr().unwrap());
-            Frame::new(
-                id,
-                Message::CheckGateway {
-                    protocol: Protocol::EasyConnect,
-                    gateway,
-                    pin: None,
-                },
-            )
-            .write(&mut input)
+        let check = self.check_gateway(Protocol::EasyConnect, serve);
+        let (id, reply) = timeout(WAIT, check)
             .await
-            .unwrap();
-            serve.await;
-            let reply = Frame::read(&mut output).await.unwrap().accept(id).unwrap();
-            assert!(child.wait().await.unwrap().success());
-            assert_eq!(output.read(&mut [0; 1]).await.unwrap(), 0);
-            match reply {
-                Message::GatewayInfo(GatewayInfo::PasswordSetup { captcha }) => Ok(captcha),
-                Message::GatewayInfo(GatewayInfo::Untrusted(review)) => {
-                    assert_eq!(review.profile, id.profile);
-                    assert_eq!(review.sha256, self.fingerprint);
-                    assert!(!review.name_matches);
-                    Err(Fault::CertificateName)
-                }
-                Message::Failure(error) => Err(error),
-                _ => panic!("check cannot issue a challenge, start login, or create a tunnel"),
+            .expect("gateway check cannot retry or wait for credentials");
+        match reply {
+            Message::GatewayInfo(GatewayInfo::PasswordSetup { captcha }) => Ok(captcha),
+            Message::GatewayInfo(GatewayInfo::Untrusted(review)) => {
+                assert_eq!(review.profile, id.profile);
+                assert_eq!(review.sha256, self.fingerprint);
+                assert!(!review.name_matches);
+                Err(Fault::CertificateName)
             }
-        })
-        .await
-        .expect("gateway check cannot retry or wait for credentials")
+            Message::Failure(error) => Err(error),
+            _ => panic!("check cannot issue a challenge, start login, or create a tunnel"),
+        }
     }
 
     async fn reject_certificate(&self) {
@@ -313,17 +291,7 @@ async fn t13_direct_connection_certificate_cancel_once_remember_and_rotation() {
                     Fault::EasyCredentials
                 } else {
                     server.exchange(CONFIG_PATH, OK, &LOGIN_CONFIG).await;
-                    let body = server
-                        .exchange(
-                            PASSWORD_PATH,
-                            REJECTED,
-                            r#"{"message":"invalid login domain"}"#,
-                        )
-                        .await;
-                    assert_eq!(
-                        serde_json::from_slice::<Value>(&body).unwrap()["username"],
-                        "alex.z"
-                    );
+                    assert_eq!(server.reject_realm().await["username"], "alex.z");
                     Fault::AuthRejected(AuthProblem::Realm, None)
                 };
                 assert_eq!(wait(session, false).await.error, Some(expected));
@@ -438,17 +406,7 @@ async fn t12_project_certificate_review_login_change_and_revocation_are_scoped()
                 Fault::EasyHttp(EasyStage::Token, 401)
             } else {
                 server.exchange(CONFIG_PATH, OK, config).await;
-                let body = server
-                    .exchange(
-                        PASSWORD_PATH,
-                        REJECTED,
-                        r#"{"message":"invalid login domain"}"#,
-                    )
-                    .await;
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap()["username"],
-                    "alex.z"
-                );
+                assert_eq!(server.reject_realm().await["username"], "alex.z");
                 Fault::AuthRejected(AuthProblem::Realm, None)
             };
             loop {

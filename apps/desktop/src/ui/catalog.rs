@@ -1,7 +1,7 @@
 //! A searchable view of currently published routes. Keep indexes only, never
 //! hold an old grant for forwarding or retain snapshots after leaving the page.
 use super::*;
-use gpui_kit::component::{input::InputEvent, tooltip::Tooltip};
+use gpui_kit::component::tooltip::Tooltip;
 use pagalink_contracts::Resource;
 use pagalink_core::route::Conflict;
 use std::net::Ipv4Addr;
@@ -39,7 +39,6 @@ pub(super) struct Catalog {
     listing: Listing,
     page: usize,
     scope: Scope,
-    changes: Option<Subscription>,
     key: Option<std::sync::Weak<pagalink_core::route::Conflicts>>,
     matches: Vec<Entry>,
 }
@@ -90,6 +89,49 @@ impl<'a> Span<'a> {
     fn covers(self, other: Self) -> bool {
         self.first <= other.first && self.last >= other.last && self.pattern.covers(other.pattern)
     }
+}
+
+pub(super) fn route_header(c: Colors, source_width: f32) -> Div {
+    row()
+        .bg(rgb(c.base))
+        .h(px(30.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .child(title("目标地址", 12., c.sub).flex_1())
+        .child(title("端口", 12., c.sub).w(px(84.)))
+        .child(title("来源", 12., c.sub).w(px(source_width)))
+}
+
+pub(super) fn route_row(
+    c: Colors,
+    id: String,
+    target: String,
+    ports: String,
+    is_ip: bool,
+    source: (&'static str, u32),
+    source_width: f32,
+) -> Stateful<Div> {
+    let (label, tint) = source;
+    row()
+        .id(SharedString::from(id))
+        .px(px(10.))
+        .border_b_1()
+        .border_color(rgb(c.line))
+        .hover(move |s| s.bg(rgb(c.base)))
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(7.))
+                .child(icon(if is_ip { "server" } else { "globe" }, 14., c.sub))
+                .child(text(target, 13., c.ink).min_w_0().truncate()),
+        )
+        .child(text(ports, 13., c.ink).w(px(84.)).truncate())
+        .child(
+            row()
+                .w(px(source_width))
+                .child(badge(label, tint, c.soft(tint)).py(px(1.)).px(px(6.))),
+        )
 }
 
 fn source(resource: &Resource) -> &'static str {
@@ -165,14 +207,6 @@ impl<'a> Term<'a> {
         Some((low.into(), high.into()))
     }
 
-    fn pattern_contains(pattern: &Pattern, s: &str) -> bool {
-        match pattern {
-            Pattern::Exact(host) => host.contains(s),
-            Pattern::Subdomains(suffix) if !s.contains('*') => suffix.contains(s),
-            _ => pattern.to_string().contains(s),
-        }
-    }
-
     fn matches(&self, r: Span<'_>, owner: &str) -> bool {
         match *self {
             Self::Endpoint(s, ref target) => {
@@ -188,17 +222,17 @@ impl<'a> Term<'a> {
                     || r.pattern
                         .interval()
                         .is_some_and(|(a, b)| a <= high && low <= b)
-                    || Self::pattern_contains(r.pattern, s)
+                    || pattern_contains(r.pattern, s)
             }
             Self::Port(port, s) => {
                 (r.first..=r.last).contains(&port)
                     || owner.contains(s)
-                    || Self::pattern_contains(r.pattern, s)
+                    || pattern_contains(r.pattern, s)
                     || (r.first != 1 || r.last != u16::MAX) && r.ports().contains(s)
             }
             Self::Text(s) => {
                 owner.contains(s)
-                    || Self::pattern_contains(r.pattern, s)
+                    || pattern_contains(r.pattern, s)
                     || r.pattern.matches(s)
                     || (s.contains('-') && r.ports().replace('–', "-").contains(s))
                     || (s == "*" && r.first == 1 && r.last == u16::MAX)
@@ -217,14 +251,6 @@ impl Catalog {
     }
     pub(super) fn show_conflicts(&mut self) {
         self.switch(Listing::Conflicts);
-    }
-
-    pub(super) fn listen(&mut self, input: &Entity<InputState>, cx: &mut Ui) {
-        self.changes = Some(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        }));
     }
 
     fn update(&mut self, v: &View, query: String) {
@@ -389,14 +415,8 @@ impl Dashboard {
         });
     }
 
-    pub(super) fn rules(&mut self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn rules(&mut self, v: &View, unresolved: usize, c: Colors, cx: &mut Ui) -> Div {
         let total = v.live_route_count();
-        let unresolved = v
-            .conflicts
-            .items
-            .iter()
-            .filter(|r| r.selected.is_none())
-            .count();
         let saved = v
             .config
             .rules
@@ -439,28 +459,24 @@ impl Dashboard {
             ));
         }
         let panel = col().child(top.child(tabs));
-        let mut filters = row().gap(px(2.)).p(px(3.)).rounded(px(9.)).bg(rgb(c.base));
-        for (id, label, scope) in [
-            ("routes-all", "全部", Scope::All),
-            ("routes-ip", "IP", Scope::Ip),
-            ("routes-domains", "域名", Scope::Domain),
-        ] {
-            filters = filters.child(btn(
-                cx,
-                c,
-                id,
-                "",
-                label,
-                Style::Segment(scope == self.catalog.scope),
-                move |s, _, _| {
-                    if s.catalog.scope != scope {
-                        s.catalog.scope = scope;
-                        s.catalog.page = 0;
-                        s.catalog.key = None;
-                    }
-                },
-            ));
-        }
+        let filters = segments(
+            c,
+            cx,
+            self.catalog.scope,
+            &[
+                (Scope::All, "routes-all", "全部"),
+                (Scope::Ip, "routes-ip", "IP"),
+                (Scope::Domain, "routes-domains", "域名"),
+            ],
+            |s, scope| {
+                if s.catalog.scope != scope {
+                    s.catalog.scope = scope;
+                    s.catalog.page = 0;
+                    s.catalog.key = None;
+                }
+            },
+        )
+        .gap(px(2.));
         let mut table = card(c).gap(px(12.)).child(
             row()
                 .child(
@@ -559,14 +575,7 @@ impl Dashboard {
             return panel.child(table);
         }
         let mut body = col().gap_0().child(
-            row()
-                .bg(rgb(c.base))
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .child(title("目标地址", 12., c.sub).flex_1())
-                .child(title("端口", 12., c.sub).w(px(84.)))
-                .child(title("来源", 12., c.sub).w(px(76.)))
+            route_header(c, 76.)
                 .child(title("所属 VPN", 12., c.sub).w(px(114.)))
                 .child(title("选路", 12., c.sub).w(px(76.))),
         );
@@ -604,33 +613,23 @@ impl Dashboard {
                 source(r),
                 profile.alias
             );
-            let item = row().id(SharedString::from(format!("route-{p}-{i}")));
+            let item = route_row(
+                c,
+                format!("route-{p}-{i}"),
+                target,
+                ports,
+                is_ip,
+                (source(r), tint),
+                76.,
+            );
             #[cfg(test)]
             let item = gpui_kit::test::TestSupportExt::test_support(item);
             let item = item
                 .h(px(35.))
-                .px(px(10.))
-                .border_b_1()
-                .border_color(rgb(c.line))
                 .role(Role::Button)
                 .aria_label(description.clone())
                 .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(c.base)))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(7.))
-                        .child(icon(if is_ip { "server" } else { "globe" }, 14., c.sub))
-                        .child(text(target, 13., c.ink).min_w_0().truncate()),
-                )
-                .child(text(ports, 13., c.ink).w(px(84.)).truncate())
-                .child(
-                    row()
-                        .w(px(76.))
-                        .child(badge(source(r), tint, c.soft(tint)).py(px(1.)).px(px(6.))),
-                )
                 .child(
                     row().w(px(114.)).gap(px(5.)).child(
                         text(profile.alias.clone(), 13., c.ink)

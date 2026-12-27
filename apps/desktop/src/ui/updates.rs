@@ -8,12 +8,7 @@ impl Dashboard {
         }
         let release = v.update.release.as_ref()?;
         Some(
-            row()
-                .bg(rgb(c.tint))
-                .border_b_1()
-                .border_color(rgb(c.line))
-                .px(px(24.))
-                .py(px(6.))
+            banner(c, c.tint, 6.)
                 .child(icon("refresh-cw", 16., c.blue))
                 .child(
                     title(format!("PagaLink {} 可用", release.tag), 13., c.blue)

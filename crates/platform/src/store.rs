@@ -675,40 +675,26 @@ fn migrate(db: &mut Connection) -> Result<()> {
             id TEXT PRIMARY KEY REFERENCES saved_sessions(id) ON DELETE CASCADE);")
         .map_err(store_error)?;
     if version >= BASE_VERSION {
-        if !db
+        let columns: Vec<_> = db
             .prepare("SELECT * FROM preferences LIMIT 0")
             .map_err(store_error)?
             .column_names()
-            .any(|name| name == "tunnel_enabled")
-        {
-            let tx = db.transaction().map_err(store_error)?;
-            tx.execute_batch(
-                "ALTER TABLE preferences ADD COLUMN tunnel_enabled INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE preferences ADD COLUMN tunnel_all INTEGER NOT NULL DEFAULT 0;",
-            )
-            .map_err(store_error)?;
-            tx.commit().map_err(store_error)?;
+            .map(str::to_owned)
+            .collect();
+        let missing = |column| !columns.iter().any(|name| name == column);
+        for (column, migration) in [
+            ("tunnel_enabled", "ALTER TABLE preferences ADD COLUMN tunnel_enabled INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE preferences ADD COLUMN tunnel_all INTEGER NOT NULL DEFAULT 0;"),
+            ("appearance", "ALTER TABLE preferences ADD COLUMN appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark'));
+                UPDATE preferences SET appearance = CASE WHEN dark != 0 THEN 'dark' ELSE 'light' END WHERE id=1;"),
+        ] {
+            if missing(column) {
+                let tx = db.transaction().map_err(store_error)?;
+                tx.execute_batch(migration).map_err(store_error)?;
+                tx.commit().map_err(store_error)?;
+            }
         }
-        if !db
-            .prepare("SELECT * FROM preferences LIMIT 0")
-            .map_err(store_error)?
-            .column_names()
-            .any(|name| name == "appearance")
-        {
-            let tx = db.transaction().map_err(store_error)?;
-            tx.execute_batch(
-                "ALTER TABLE preferences ADD COLUMN appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark'));
-                 UPDATE preferences SET appearance = CASE WHEN dark != 0 THEN 'dark' ELSE 'light' END WHERE id=1;",
-            )
-            .map_err(store_error)?;
-            tx.commit().map_err(store_error)?;
-        }
-        if !db
-            .prepare("SELECT * FROM preferences LIMIT 0")
-            .map_err(store_error)?
-            .column_names()
-            .any(|name| name == "check_updates")
-        {
+        if missing("check_updates") {
             db.execute_batch(
                 "ALTER TABLE preferences ADD COLUMN check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1));"
             ).map_err(store_error)?;

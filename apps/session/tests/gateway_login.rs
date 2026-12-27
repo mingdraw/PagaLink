@@ -357,42 +357,52 @@ impl Gateway {
         (session, input, output)
     }
 
+    async fn check_gateway(
+        &self,
+        protocol: Protocol,
+        serve: impl Future<Output = ()>,
+    ) -> (SessionId, Message) {
+        let id = SessionId {
+            profile: Uuid::new_v4(),
+            generation: 1,
+            boot: Uuid::new_v4(),
+        };
+        let (mut child, mut input, mut output) = self.child(id).await;
+        let gateway = format!("https://{}", self.socket.local_addr().unwrap());
+        Frame::new(
+            id,
+            Message::CheckGateway {
+                protocol,
+                gateway,
+                pin: None,
+            },
+        )
+        .write(&mut input)
+        .await
+        .unwrap();
+        serve.await;
+        let reply = Frame::read(&mut output).await.unwrap().accept(id).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(output.read(&mut [0; 1]).await.unwrap(), 0);
+        (id, reply)
+    }
+
     async fn preview(&self, status: &str, response: &str) -> Result<LoginMethods> {
-        timeout(WAIT, async {
-            let id = SessionId {
-                profile: Uuid::new_v4(),
-                generation: 1,
-                boot: Uuid::new_v4(),
-            };
-            let (mut child, mut input, mut output) = self.child(id).await;
-            let address = format!("https://{}", self.socket.local_addr().unwrap());
-            Frame::new(
-                id,
-                Message::CheckGateway {
-                    protocol: Protocol::ATrust,
-                    gateway: address,
-                    pin: None,
-                },
-            )
-            .write(&mut input)
-            .await
-            .unwrap();
+        let check = self.check_gateway(Protocol::ATrust, async {
             assert!(
                 self.exchange_request(CONFIG_PATH, status, response, true)
                     .await
                     .is_empty()
             );
-            let reply = Frame::read(&mut output).await.unwrap().accept(id).unwrap();
-            assert!(child.wait().await.unwrap().success());
-            assert_eq!(output.read(&mut [0; 1]).await.unwrap(), 0);
-            match reply {
-                Message::GatewayInfo(GatewayInfo::LoginMethods(list)) => Ok(list),
-                Message::Failure(fault) => Err(fault),
-                _ => panic!("preview may not start a login or tunnel"),
-            }
-        })
-        .await
-        .expect("preview must finish without a second request")
+        });
+        let (_, reply) = timeout(WAIT, check)
+            .await
+            .expect("preview must finish without a second request");
+        match reply {
+            Message::GatewayInfo(GatewayInfo::LoginMethods(list)) => Ok(list),
+            Message::Failure(fault) => Err(fault),
+            _ => panic!("preview may not start a login or tunnel"),
+        }
     }
 
     async fn expect_failure(
@@ -642,10 +652,7 @@ async fn atrust_password_and_graphic_answers_request_terminal_trust() {
                 gateway.start_login("employee", "", Some(profile.id), None).await;
             gateway.exchange(CONFIG_PATH, "200 OK", config).await;
             if graphic {
-                gateway.exchange(PASSWORD_PATH, REJECTED, r#"{"code":1,"data":{"graphCheckCodeEnable":1}}"#).await;
-                gateway.exchange("GET /passport/v1/public/checkCode", "200 OK", "GIF89a-test").await;
-                let q = next_question(&mut output, id).await;
-                assert_eq!(q.kind, ChallengeKind::Captcha);
+                let q = gateway.captcha(&mut output, id).await;
                 Frame::new(id, Message::Answer { id:q.id, value:Secret::new("fixture-text") })
                     .write(&mut input).await.unwrap();
                 gateway.exchange(CONFIG_PATH, "200 OK", config).await;
@@ -1218,6 +1225,73 @@ async fn t02_atrust_selected_local_method_and_one_time_certificate_are_rechecked
     .unwrap();
 }
 
+impl Gateway {
+    async fn captcha(&self, output: &mut ChildStdout, id: SessionId) -> Challenge {
+        self.exchange(
+            PASSWORD_PATH,
+            REJECTED,
+            r#"{"code":1,"data":{"graphCheckCodeEnable":1}}"#,
+        )
+        .await;
+        self.exchange("GET /passport/v1/public/checkCode", "200 OK", "GIF89a-test")
+            .await;
+        let q = next_question(output, id).await;
+        assert_eq!(q.kind, ChallengeKind::Captcha);
+        q
+    }
+
+    async fn manual_answer(
+        &self,
+        input: &mut ChildStdin,
+        id: SessionId,
+        question: Uuid,
+        value: Secret,
+    ) {
+        assert!(
+            timeout(Duration::from_millis(80), self.socket.accept())
+                .await
+                .is_err()
+        );
+        Frame::new(
+            id,
+            Message::Answer {
+                id: question,
+                value,
+            },
+        )
+        .write(input)
+        .await
+        .unwrap();
+    }
+
+    async fn reject_realm(&self) -> Value {
+        let body = self
+            .exchange(
+                PASSWORD_PATH,
+                REJECTED,
+                r#"{"message":"invalid login domain"}"#,
+            )
+            .await;
+        serde_json::from_slice(&body).unwrap()
+    }
+}
+
+async fn expect_realm_rejection(output: &mut ChildStdout, child: &mut Child) {
+    assert!(matches!(
+        Frame::read(output).await.unwrap().msg,
+        Message::Phase(Phase::Authenticating)
+    ));
+    assert!(matches!(
+        Frame::read(output).await.unwrap().msg,
+        Message::Failure(Fault::AuthRejected(AuthProblem::Realm, None))
+    ));
+    assert!(matches!(
+        Frame::read(output).await.unwrap().msg,
+        Message::Stopped
+    ));
+    assert!(!child.wait().await.unwrap().success());
+}
+
 #[tokio::test]
 async fn t02_atrust_asks_before_sending_to_one_of_several_password_realms() {
     let server = Gateway::new().await;
@@ -1236,43 +1310,12 @@ async fn t02_atrust_asks_before_sending_to_one_of_several_password_realms() {
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].domain, "one");
         assert_eq!(options[1].name, "测试");
-        assert!(
-            timeout(Duration::from_millis(80), server.socket.accept())
-                .await
-                .is_err()
-        );
-        Frame::new(
-            id,
-            Message::Answer {
-                id: challenge.id,
-                value: Secret::new("1"),
-            },
-        )
-        .write(&mut input)
-        .await
-        .unwrap();
-        let body = server
-            .exchange(
-                PASSWORD_PATH,
-                REJECTED,
-                r#"{"message":"invalid login domain"}"#,
-            )
+        server
+            .manual_answer(&mut input, id, challenge.id, Secret::new("1"))
             .await;
-        let data: Value = serde_json::from_slice(&body).unwrap();
+        let data = server.reject_realm().await;
         assert_eq!(data["username"], "alex.z@two");
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Phase(Phase::Authenticating)
-        ));
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Failure(Fault::AuthRejected(AuthProblem::Realm, None))
-        ));
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Stopped
-        ));
-        assert!(!child.wait().await.unwrap().success());
+        expect_realm_rejection(&mut output, &mut child).await;
     })
     .await
     .unwrap();
@@ -1352,18 +1395,7 @@ async fn t08_atrust_422_prompts_only_for_an_explicit_graphic_challenge() {
     timeout(WAIT, async {
         let (id, mut child, mut input, mut output) = server.start("alex.z", "").await;
         server.exchange(CONFIG_PATH, "200 OK", config).await;
-        server
-            .exchange(
-                PASSWORD_PATH,
-                REJECTED,
-                r#"{"code":1,"data":{"graphCheckCodeEnable":1}}"#,
-            )
-            .await;
-        server
-            .exchange("GET /passport/v1/public/checkCode", "200 OK", "GIF89a-test")
-            .await;
-        let q = next_question(&mut output, id).await;
-        assert_eq!(q.kind, ChallengeKind::Captcha);
+        let q = server.captcha(&mut output, id).await;
         assert_eq!(q.image, b"GIF89a-test");
         Frame::new(id, Message::Stop)
             .write(&mut input)
@@ -1386,61 +1418,19 @@ async fn t08_atrust_manual_points_reach_graph_check_code_as_a_string() {
     timeout(WAIT, async {
         let (id, mut child, mut input, mut output) = server.start("alex.z", "").await;
         server.exchange(CONFIG_PATH, "200 OK", config).await;
-        server
-            .exchange(
-                PASSWORD_PATH,
-                REJECTED,
-                r#"{"code":1,"data":{"graphCheckCodeEnable":1}}"#,
-            )
-            .await;
-        server
-            .exchange("GET /passport/v1/public/checkCode", "200 OK", "GIF89a-test")
-            .await;
-        let q = next_question(&mut output, id).await;
-        assert_eq!(q.kind, ChallengeKind::Captcha);
-        assert!(
-            timeout(Duration::from_millis(80), server.socket.accept())
-                .await
-                .is_err()
-        );
+        let q = server.captcha(&mut output, id).await;
         let clicks = json!({"width":320,"height":250,"coordinates":[[80,50],[240,200],[160,150]]});
-        Frame::new(
-            id,
-            Message::Answer {
-                id: q.id,
-                value: Secret::new(clicks.to_string()),
-            },
-        )
-        .write(&mut input)
-        .await
-        .unwrap();
-        server.exchange(CONFIG_PATH, "200 OK", config).await;
-        let body = server
-            .exchange(
-                PASSWORD_PATH,
-                REJECTED,
-                r#"{"message":"invalid login domain"}"#,
-            )
+        server
+            .manual_answer(&mut input, id, q.id, Secret::new(clicks.to_string()))
             .await;
-        let data: Value = serde_json::from_slice(&body).unwrap();
+        server.exchange(CONFIG_PATH, "200 OK", config).await;
+        let data = server.reject_realm().await;
         assert_eq!(
             serde_json::from_str::<Value>(data["graphCheckCode"].as_str().unwrap()).unwrap(),
             clicks
         );
         assert_eq!(data["username"], "alex.z");
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Phase(Phase::Authenticating)
-        ));
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Failure(Fault::AuthRejected(AuthProblem::Realm, None))
-        ));
-        assert!(matches!(
-            Frame::read(&mut output).await.unwrap().msg,
-            Message::Stopped
-        ));
-        assert!(!child.wait().await.unwrap().success());
+        expect_realm_rejection(&mut output, &mut child).await;
     })
     .await
     .unwrap();

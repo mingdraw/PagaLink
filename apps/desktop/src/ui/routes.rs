@@ -528,39 +528,32 @@ impl Dashboard {
     }
 
     fn capture_modes(&self, full: bool, fallback: bool, c: Colors, cx: &mut Ui) -> Div {
-        let mut modes = row().gap(px(3.)).p(px(3.)).rounded(px(9.)).bg(rgb(c.base));
-        for (all, id, label) in [
-            (false, "tun-split", "仅 VPN 流量"),
-            (
-                true,
-                "tun-all",
-                if fallback {
-                    "重试全部流量"
-                } else {
-                    "全部流量"
-                },
-            ),
-        ] {
-            let selected = full == all;
-            modes = modes.child(btn(
-                cx,
-                c,
-                id,
-                "",
-                label,
-                Style::Segment(selected),
-                move |s, _, _| {
-                    let mut cfg = s.client.view().copy_config();
-                    if cfg.tunnel_all != all {
-                        cfg.tunnel_all = all;
-                        s.save(cfg, Page::Home);
-                    } else if all && fallback {
-                        s.send(Action::RetryTunnel);
-                    }
-                },
-            ));
-        }
-        modes
+        segments(
+            c,
+            cx,
+            full,
+            &[
+                (false, "tun-split", "仅 VPN 流量"),
+                (
+                    true,
+                    "tun-all",
+                    if fallback {
+                        "重试全部流量"
+                    } else {
+                        "全部流量"
+                    },
+                ),
+            ],
+            move |s, all| {
+                let mut cfg = s.client.view().copy_config();
+                if cfg.tunnel_all != all {
+                    cfg.tunnel_all = all;
+                    s.save(cfg, Page::Home);
+                } else if all && fallback {
+                    s.send(Action::RetryTunnel);
+                }
+            },
+        )
     }
 
     pub(super) fn global_entry(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {

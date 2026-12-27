@@ -169,20 +169,21 @@ impl Plan {
     }
 }
 
+fn destinations<'a>(table: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    table.lines().filter_map(move |line| {
+        let mut row = line.split_whitespace();
+        let addr = row.next()?;
+        let flags = row.nth(1)?;
+        (row.next()? == name && flags.contains('U') && !flags.contains(['I', 'R', 'B']))
+            .then_some(addr)
+    })
+}
+
 // A network change may replace the physical IPv6 default while a full
 // tunnel is running. Verify withdrawal as well as installation.
 pub fn installed6(table: &str, name: &str, routes: &Routes6, previous: &Routes6) -> bool {
     let mut found = Routes6::new();
-    for line in table.lines() {
-        let mut row = line.split_whitespace();
-        let (Some(addr), Some(_), Some(flags), Some(iface)) =
-            (row.next(), row.next(), row.next(), row.next())
-        else {
-            continue;
-        };
-        if iface != name || !flags.contains('U') || flags.contains(['I', 'R', 'B']) {
-            continue;
-        }
+    for addr in destinations(table, name) {
         if addr == "default" {
             return false;
         }
@@ -227,22 +228,11 @@ pub fn destination(value: &str) -> Option<Ipv4Net> {
 // showing "running". Never accept a default or split default on our device.
 pub fn installed(table: &str, name: &str, routes: &Routes, previous: &Routes) -> bool {
     let mut found = Routes::new();
-    for line in table.lines() {
-        let mut row = line.split_whitespace();
-        let (Some(addr), Some(_), Some(flags), Some(iface)) =
-            (row.next(), row.next(), row.next(), row.next())
-        else {
-            continue;
-        };
-        if iface != name || !flags.contains('U') || flags.contains(['I', 'R', 'B']) {
-            continue;
+    for net in destinations(table, name).filter_map(destination) {
+        if net.prefix_len() < 4 {
+            return false;
         }
-        if let Some(net) = destination(addr) {
-            if net.prefix_len() < 4 {
-                return false;
-            }
-            found.insert(net);
-        }
+        found.insert(net);
     }
     found.contains(&VIRTUAL)
         && routes.is_subset(&found)

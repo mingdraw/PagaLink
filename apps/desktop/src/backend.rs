@@ -28,13 +28,8 @@ pub(crate) fn ready_status(
     resources: Vec<Resource>,
 ) -> ProfileStatus {
     ProfileStatus {
-        id: SessionId {
-            profile,
-            boot: profile,
-            generation: 1,
-        },
         phase: Phase::Ready,
-        error: None,
+        authenticated: true,
         last_grants: resources.len(),
         synced_at: Some(now()),
         snapshot: Some(Arc::new(Snapshot {
@@ -42,8 +37,25 @@ pub(crate) fn ready_status(
             refresh_epoch: 0,
             resources: resources.into(),
         })),
+        ..empty_status(SessionId {
+            profile,
+            boot: profile,
+            generation: 1,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn empty_status(id: SessionId) -> ProfileStatus {
+    ProfileStatus {
+        id,
+        phase: Phase::Offline,
+        error: None,
+        last_grants: 0,
+        synced_at: None,
+        snapshot: None,
         challenge: None,
-        authenticated: true,
+        authenticated: false,
         login_path: None,
         opened: 0,
         last_tcp: None,
@@ -294,10 +306,11 @@ impl View {
             self.conflicts = Arc::new(report);
         }
     }
+    pub(crate) fn has_credentials(&self, id: Uuid) -> bool {
+        self.saved.contains(&id) || self.resumable.contains(&id) || self.terminal_only.contains(&id)
+    }
     pub fn can_connect(&self, id: Uuid) -> bool {
-        (self.saved.contains(&id)
-            || self.resumable.contains(&id)
-            || self.terminal_only.contains(&id))
+        self.has_credentials(id)
             && !self.sessions.get(&id).is_some_and(|s| {
                 matches!(
                     s.error,
@@ -826,37 +839,36 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
     for p in &mut next.profiles {
         // Ordinary edits can remove exceptions but can never create or
         // transfer one, including when switching account or gateway trust.
-        p.node_certificates.retain(|cert| {
-            previous
-                .profiles
-                .iter()
-                .any(|old| old.id == p.id && old.node_certificates.contains(cert))
-        });
-        if !previous.profiles.iter().any(|old| old.same_login(p)) {
+        let Some(old) = previous.profiles.iter().find(|old| old.id == p.id) else {
             p.node_certificates.clear();
+            continue;
+        };
+        if old.same_login(p) {
+            p.node_certificates
+                .retain(|cert| old.node_certificates.contains(cert));
+            continue;
         }
-        if previous.profiles.iter().any(|old| {
-            if old.id != p.id {
-                return false;
-            }
+        p.node_certificates.clear();
+        // The first account assigned to a new project has no earlier VPN
+        // session or local user to revoke.
+        let same_identity = if old.username.is_empty() {
             let mut original = old.clone();
-            // The first account assigned to a new project has no
-            // earlier VPN session or local user to revoke.
-            if original.username.is_empty() {
-                original.username.clone_from(&p.username);
-                if !original.realm_selected && original.realm.is_empty() {
-                    original.realm.clone_from(&p.realm);
-                    original.realm_selected = p.realm_selected;
-                }
-                if let Some(pin) = &p.certificate
-                    && let Ok(upgraded) = pin.confirmed_profile(&original)
-                    && upgraded.address() == p.address()
-                {
-                    original.gateway = upgraded.gateway;
-                }
+            original.username.clone_from(&p.username);
+            if !original.realm_selected && original.realm.is_empty() {
+                original.realm.clone_from(&p.realm);
+                original.realm_selected = p.realm_selected;
             }
-            !original.same_identity(p)
-        }) {
+            if let Some(pin) = &p.certificate
+                && let Ok(upgraded) = pin.confirmed_profile(&original)
+                && upgraded.address() == p.address()
+            {
+                original.gateway = upgraded.gateway;
+            }
+            original.same_identity(p)
+        } else {
+            old.same_identity(p)
+        };
+        if !same_identity {
             next.idle_targets.remove(&p.id);
             next.rules.retain(|r| {
                 r.profile != p.id
@@ -920,14 +932,15 @@ impl Worker {
     }
     async fn run(&mut self, rx: Receiver<Action>) {
         let mut engine_events = self.engine.subscribe();
-        let mut stats_tick = interval(Duration::from_millis(500));
-        stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut idle_tick = interval(Duration::from_secs(2));
-        idle_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut interfaces = interval(Duration::from_secs(3));
-        interfaces.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut maintenance = interval(Duration::from_secs(60));
-        maintenance.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let timer = |period| {
+            let mut tick = interval(period);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            tick
+        };
+        let mut stats_tick = timer(Duration::from_millis(500));
+        let mut idle_tick = timer(Duration::from_secs(2));
+        let mut interfaces = timer(Duration::from_secs(3));
+        let mut maintenance = timer(Duration::from_secs(60));
         let mut previous = None;
         if cfg!(target_os = "macos") && !self.view.temporary {
             self.service_jobs.spawn(pagalink_tun::manage_service(
@@ -1177,6 +1190,39 @@ impl Worker {
         self.warn_vault_cleanup();
         Ok(())
     }
+    // Unlike a normal edit, publishing saved trust must preserve the active
+    // session and its pending password.
+    fn publish_trust(&mut self, config: Settings) -> Result<()> {
+        self.engine.configure(&config)?;
+        self.view.config = config.into();
+        self.view.version += 1;
+        self.warn_vault_cleanup();
+        Ok(())
+    }
+    fn probe<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
+        &mut self,
+        profile: Uuid,
+        reply: Sender<Result<T>>,
+        run: impl FnOnce(Engine) -> F,
+        log: impl FnOnce(&Result<T>) -> logs::Probe + Send + 'static,
+    ) {
+        if self.login_checks.len() >= 2 {
+            let _ = reply.try_send(Err(Fault::Busy));
+            return;
+        }
+        let check = run(self.engine.clone());
+        self.login_checks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => None,
+                result = check => {
+                    let probe = log(&result);
+                    let _ = reply.try_send(result);
+                    Some((profile, probe))
+                }
+            }
+        });
+    }
     async fn handle(&mut self, cmd: Action) -> Result<()> {
         match cmd {
             Action::Update(command) => {
@@ -1368,13 +1414,10 @@ impl Worker {
                         .find(|p| cert.applies_to(p))
                         .ok_or(Fault::Stale)?;
                     cert.remember(&mut profile.node_certificates);
-                    if self.store.save(&config).is_err() {
-                        self.notice("接入节点证书未能保存，仅本次 VPN 连接信任。");
+                    if self.store.save(&config).is_ok() {
+                        self.publish_trust(config)?;
                     } else {
-                        self.engine.configure(&config)?;
-                        self.view.config = config.into();
-                        self.view.version += 1;
-                        self.warn_vault_cleanup();
+                        self.notice("接入节点证书未能保存，仅本次 VPN 连接信任。");
                     }
                 }
             }
@@ -1400,9 +1443,6 @@ impl Worker {
                     }
                     (CertificateDecision::Once, Some(_)) => {}
                     (CertificateDecision::Remember, Some(profile)) => {
-                        // Saving a normal profile edit disconnects the session and
-                        // discards its pending password. Only commit the exact
-                        // identity already approved by this active session here.
                         let mut config = self.view.copy_config();
                         let current = config
                             .profiles
@@ -1413,14 +1453,11 @@ impl Worker {
                         if self
                             .store
                             .save_confirmed_certificate(&config, session.profile)
-                            .is_err()
+                            .is_ok()
                         {
-                            self.notice("证书未能保存，仅本次连接信任。下次连接将重新提示。");
+                            self.publish_trust(config)?;
                         } else {
-                            self.engine.configure(&config)?;
-                            self.view.config = config.into();
-                            self.view.version += 1;
-                            self.warn_vault_cleanup();
+                            self.notice("证书未能保存，仅本次连接信任。下次连接将重新提示。");
                         }
                     }
                     _ => return Err(Fault::Protocol),
@@ -1445,22 +1482,17 @@ impl Worker {
             } => {
                 if version != self.view.version {
                     let _ = reply.try_send(Err(Fault::Stale));
-                } else if self.login_checks.len() >= 2 {
-                    let _ = reply.try_send(Err(Fault::Busy));
                 } else {
-                    let engine = self.engine.clone();
-                    self.login_checks.spawn(async move {
-                        // Closing either the preview or the realm picker cancels the query.
-                        tokio::select! {
-                            biased;
-                            _ = reply.closed() => None,
-                            result = engine.check_gateway_with_certificate(profile,approved.as_ref()) => {
-                                let probe = logs::Probe::Gateway(result.as_ref().err().copied());
-                                let _ = reply.try_send(result);
-                                Some((profile, probe))
-                            }
-                        }
-                    });
+                    self.probe(
+                        profile,
+                        reply,
+                        |engine| async move {
+                            engine
+                                .check_gateway_with_certificate(profile, approved.as_ref())
+                                .await
+                        },
+                        |result| logs::Probe::Gateway(result.as_ref().err().copied()),
+                    );
                 }
             }
             Action::CheckPath {
@@ -1469,23 +1501,15 @@ impl Worker {
                 revision,
                 target,
                 reply,
-            } => {
-                if self.login_checks.len() >= 2 {
-                    let _ = reply.try_send(Err(Fault::Busy));
-                } else {
-                    let engine = self.engine.clone();
-                    self.login_checks.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = reply.closed() => None,
-                            result = engine.probe_path(bound, session, revision, target) => {
-                                let _ = reply.try_send(result);
-                                Some((session.profile, logs::Probe::Route { unified: bound.is_none(), result }))
-                            }
-                        }
-                    });
-                }
-            }
+            } => self.probe(
+                session.profile,
+                reply,
+                |engine| async move { engine.probe_path(bound, session, revision, target).await },
+                move |&result| logs::Probe::Route {
+                    unified: bound.is_none(),
+                    result,
+                },
+            ),
             Action::CheckMapping {
                 entry,
                 session,
@@ -1852,32 +1876,15 @@ mod tests {
         view.sessions.insert(
             id,
             ProfileStatus {
-                id: SessionId {
+                phase: Phase::Failed,
+                error: Some(Fault::GatewayTimeout),
+                authenticated: true,
+                last_grants: 1936,
+                ..empty_status(SessionId {
                     profile: id,
                     boot: Uuid::new_v4(),
                     generation: 1,
-                },
-                phase: Phase::Failed,
-                error: Some(Fault::GatewayTimeout),
-                snapshot: None,
-                synced_at: None,
-                challenge: None,
-                authenticated: true,
-                login_path: None,
-                last_grants: 1936,
-                opened: 0,
-                last_tcp: None,
-                derp_retry: None,
-                idle_check: None,
-                idle_schedule: None,
-                flows: 0,
-                sent: 0,
-                received: 0,
-                peak_queued: 0,
-                pid: None,
-                plugin_version: None,
-                attempts: 0,
-                since: None,
+                })
             },
         );
         assert!(view.report().contains("刷新授权时网关请求超时"));
