@@ -141,7 +141,7 @@ impl Tray {
         let pixels = render_symbol(renderer)?;
         let (width, height) = pixels.dimensions();
         let mut data = pixels.into_raw();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1); // RGBA to network-order ARGB
         }
         let (tx, events) = async_channel::bounded(16);

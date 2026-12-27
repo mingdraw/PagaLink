@@ -39,11 +39,17 @@ struct State {
     revision: u64,
 }
 fn config(gateway: &Target, pin: Option<[u8; 32]>) -> serde_json::Value {
+    let user_agent = match std::env::consts::OS {
+        "macos" => "EasyConnect_mac",
+        "windows" => "EasyConnect_windows",
+        "linux" => "EasyConnect_linux",
+        _ => "PagaLink",
+    };
     json!({
         "base_url":format!("https://{gateway}"),
         "tls":{"leaf_sha256":pin.map(hex::encode)},
         "timeout_seconds":12,
-        "user_agent": if cfg!(target_os="macos") {"EasyConnect_mac"} else {"EasyConnect_windows"},
+        "user_agent":user_agent,
         "endpoints":{
             "discovery":"/por/login_auth.csp?apiversion=1",
             "password_config":"/public/psw_config?apiversion=1",

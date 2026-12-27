@@ -50,6 +50,12 @@ impl Gateway {
             assert!(!lower.contains(needle));
         }
         if path == DISCOVERY {
+            let platform = if cfg!(target_os = "macos") {
+                "mac"
+            } else {
+                std::env::consts::OS
+            };
+            assert!(lower.contains(&format!("\r\nuser-agent: easyconnect_{platform}\r\n")));
             assert!(!lower.contains("cookie:"));
         } else if path == SETUP || path == LOGIN {
             assert!(lower.contains("cookie: twfid=0123456789abcdef"));
