@@ -135,6 +135,15 @@ fn open_dashboard(
     (client, rx, handle.into())
 }
 
+fn select_all(window: &mut Window, cx: &mut App) {
+    let key = if cx.platform_info().is_mac() {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    window.press(key, cx);
+}
+
 fn apply(client: &Client, rx: &Receiver<Action>, window: &mut Window, cx: &mut App) {
     let Action::Save(v, cfg) = rx.try_recv().expect("expected save") else {
         panic!("wrong action")
@@ -356,7 +365,7 @@ fn scrolled_edit_reveals_the_missing_name_and_preserves_gateway_and_account(
     mount(cx, 860., 470., config, |w, _, rx, cx| {
         w.click(SharedString::from(format!("go{id}")), cx);
         w.click("edit", cx);
-        w.press("cmd-a", cx);
+        select_all(w, cx);
         w.press("backspace", cx);
         assert_eq!(w.find("VPN 名称").value(), Some(""));
         w.click("网关地址", cx);
@@ -396,7 +405,7 @@ fn invalid_and_duplicate_mapping_ports_focus_the_editor(cx: &mut TestAppContext)
             ("15432", "其他本机入口已使用此端口，请更换端口"),
         ] {
             w.click("本机监听端口", cx);
-            w.press("cmd-a", cx);
+            select_all(w, cx);
             w.input(port, cx);
             w.click("save-map", cx);
             expect_problem(w, cx, "本机监听端口", message);
@@ -738,7 +747,7 @@ fn keys_are_only_entered_at_login_and_the_device_or_relay_id_is_read_only(cx: &m
                 w.input("vpn.example.test:8443", cx);
             }
             w.click(identity, cx);
-            w.press("cmd-a", cx);
+            select_all(w, cx);
             w.input("lab-01", cx);
             w.click("save-edit", cx);
             apply(client, &rx, w, cx);
@@ -1901,7 +1910,7 @@ fn idle_interval_accepts_only_positive_whole_minutes(cx: &mut TestAppContext) {
         assert_eq!(w.find(FIELD).value(), Some("2"));
         for value in ["", "0", "-1", "0.5", "1.5", "1e2", "3分钟", "65536"] {
             w.click(FIELD, cx);
-            w.press("cmd-a", cx);
+            select_all(w, cx);
             if value.is_empty() {
                 w.press("backspace", cx);
             } else {
@@ -1911,7 +1920,7 @@ fn idle_interval_accepts_only_positive_whole_minutes(cx: &mut TestAppContext) {
             expect_problem(w, cx, FIELD, "请输入 1–65535 之间的正整数");
             assert!(rx.is_empty());
         }
-        w.press("cmd-a", cx);
+        select_all(w, cx);
         w.input("1", cx);
         w.press("enter", cx);
     })
@@ -1965,11 +1974,11 @@ fn per_vpn_idle_check_requires_explicit_target_and_can_be_disabled(cx: &mut Test
                 FIELD,
                 "请使用获准的远程服务地址，不能使用本机或登录网关",
             );
-            w.press("cmd-a", cx);
+            select_all(w, cx);
             w.input(value, cx);
             if minutes != "2" {
                 w.click(PERIOD, cx);
-                w.press("cmd-a", cx);
+                select_all(w, cx);
                 w.input(minutes, cx);
             }
             w.click("save-edit", cx);
@@ -2043,7 +2052,7 @@ fn atrust_edit_preserves_device_for_renames_and_rotates_it_for_other_gateways(
         ] {
             w.click("edit", cx);
             w.click(field, cx);
-            w.press("cmd-a", cx);
+            select_all(w, cx);
             w.input(value, cx);
             w.click("save-edit", cx);
             apply(client, &rx, w, cx);
@@ -2095,7 +2104,7 @@ fn changing_login_identity_retains_rules_only_after_explicit_review(cx: &mut Tes
         assert!(rx.is_empty());
         // A further change invalidates the pending confirmation.
         w.click("网关地址", cx);
-        w.press("cmd-a", cx);
+        select_all(w, cx);
         w.input("https://updated.example", cx);
         w.click("save-edit", cx);
         assert!(rx.is_empty());
@@ -2995,7 +3004,7 @@ fn details_filter_updates_immediately_enter_submits_forms_and_error_dismisses(
         w.click(SharedString::from(format!("go{a}")), cx);
         w.click("edit", cx);
         w.click("网关地址", cx);
-        w.press("cmd-a", cx);
+        select_all(w, cx);
         w.input("https://other.example", cx);
         w.press("enter", cx);
     })
