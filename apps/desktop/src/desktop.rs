@@ -910,12 +910,12 @@ pub fn run() -> pagalink_contracts::Result<()> {
             }
             if !tray_ok {
                 fallback.quit();
-                return;
+            } else {
+                // Only closing the last window enters tray mode. Minimizing the
+                // window or switching to another application keeps the Dock icon.
+                #[cfg(target_os = "macos")]
+                cx.set_activation_policy(ActivationPolicy::Accessory);
             }
-            // Only closing the last window enters tray mode. Minimizing the
-            // window or switching to another application keeps the Dock icon.
-            #[cfg(target_os = "macos")]
-            cx.set_activation_policy(ActivationPolicy::Accessory);
         })
         .detach();
         show(cx, client.clone(), opening.clone(), Destination::Main);

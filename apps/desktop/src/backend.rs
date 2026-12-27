@@ -607,7 +607,10 @@ impl Client {
     pub fn test_tunnel(&self, status: pagalink_tun::Status) {
         Arc::make_mut(&mut self.data.write().unwrap()).tun = status;
     }
-    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    #[cfg(any(
+        all(test, target_os = "macos"),
+        all(feature = "visual-check", debug_assertions)
+    ))]
     pub fn test_service(&self, status: pagalink_tun::ServiceState) {
         Arc::make_mut(&mut self.data.write().unwrap()).service = status;
     }
