@@ -69,7 +69,9 @@ class Releases(unittest.TestCase):
         self.assertIn("已整理首版内容", body)
         self.assertIn("支持启动检查", body)
         self.assertIn("修复退出后再次打开的问题", body)
-        for text in ["old summary", "internal", "cleanup", "构建 50", "through:"]:
+        for text in ["checksums.txt", "Source code (zip)", "Source code (tar.gz)", "cargo fetch --locked"]:
+            self.assertIn(text, body)
+        for text in ["old summary", "internal", "cleanup", "构建 50", "through:", "PagaLink-source.zip"]:
             self.assertNotIn(text, body)
         self.git("tag", self.app.tag)
         self.commit("perf(core): 减少重复匹配")
@@ -95,6 +97,8 @@ class Releases(unittest.TestCase):
         body = notes(self.plugin, self.work)
         self.assertIn("优化传输", body)
         self.assertIn("PagaLink 0.10.0", body)
+        self.assertIn(f"{REPO}/archive/refs/tags/{self.app.tag}.zip", body)
+        self.assertNotIn("PagaLink-source.zip", body)
         self.assertNotIn("更新界面", body)
         self.assertNotIn("修改其他类型", body)
         self.git("tag", "plugin-atrust-v0.1.7")
@@ -170,16 +174,21 @@ class Releases(unittest.TestCase):
                 assets.unpack_base(archive, self.work / "untrusted", target)
             self.assertFalse((self.work / "extra").exists())
 
-    def test_inventory_needs_all_six_and_checksums_cover_source(self):
+    def test_inventory_requires_exactly_six_packages_and_checksums_only_those(self):
         folder = self.work / "assets"
         folder.mkdir()
-        names = [self.app.asset(t) for t in TARGETS] + ["PagaLink-source.zip"]
+        names = [self.app.asset(t) for t in TARGETS]
         for name in names:
             with self.assertRaises(ValueError):
                 assets.inventory(self.app, folder)
             (folder / name).write_bytes(name.encode())
+        extra = folder / "PagaLink-source.zip"
+        extra.write_bytes(b"offline source")
+        with self.assertRaises(ValueError):
+            assets.inventory(self.app, folder)
+        extra.unlink()
         files = assets.inventory(self.app, folder)
-        self.assertEqual(len(files), 8)
+        self.assertEqual([p.name for p in files], sorted(names) + ["checksums.txt"])
         self.assertEqual((folder / "checksums.txt").read_text().splitlines(),
                          [f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in sorted(names)])
 
@@ -187,12 +196,12 @@ class Releases(unittest.TestCase):
         body = summarize([(f"fix: 修复第{i}处", "") for i in range(30)])
         self.assertIn("另有 6 项问题修复", body)
 
-    def test_reuse_requires_trusted_run_and_all_seven_artifacts(self):
+    def test_reuse_requires_trusted_run_and_exactly_six_artifacts(self):
         repo = {"full_name": assets.SLUG}
         run = {"id": 31, "head_sha": "head", "head_branch": "main", "status": "completed",
                "conclusion": "success", "event": "workflow_dispatch", "path": ".github/workflows/verify.yml",
                "repository": repo, "head_repository": repo}
-        names = [f"bundle-{t.os}_{t.arch}" for t in TARGETS] + ["bundle-source"]
+        names = [f"bundle-{t.os}_{t.arch}" for t in TARGETS]
         files = [{"name": name, "digest": "sha256:" + "0" * 64, "size_in_bytes": 1, "expired": False}
                  for name in names]
 
@@ -206,7 +215,8 @@ class Releases(unittest.TestCase):
                            ("head_repository", {"full_name": "fork/PagaLink"}), ("conclusion", "failure"),
                            ("path", ".github/workflows/other.yml")]:
             self.assertEqual(choose({**run, key: value}, files), "")
-        for entries in [files[1:], files + [files[-1]], [dict(files[0], expired=True), *files[1:]],
+        for entries in [files[1:], files + [files[-1]], files + [dict(files[0], name="bundle-source")],
+                        [dict(files[0], expired=True), *files[1:]],
                         [dict(files[0], digest=None), *files[1:]]]:
             self.assertEqual(choose(run, entries), "")
 
@@ -245,8 +255,9 @@ class Releases(unittest.TestCase):
         for spec, broken in [(self.app, False), (self.plugin, False), (self.app, True)]:
             folder = self.work / (spec.tag + str(broken))
             folder.mkdir()
-            for name in [*(spec.asset(t) for t in TARGETS), "PagaLink-source.zip"]:
-                (folder / name).write_bytes(b"fixture")
+            packages = sorted(folder / spec.asset(t) for t in TARGETS)
+            for package in packages:
+                package.write_bytes(b"fixture")
             text = self.work / "notes.md"
             text.write_text("Release notes", encoding="utf-8")
             calls = []
@@ -273,7 +284,8 @@ class Releases(unittest.TestCase):
                 else:
                     assets.publish(spec, folder, text)
                 self.assertTrue(calls[0][1]["draft"])
-                self.assertEqual(command.call_count, 1)
+                command.assert_called_once_with(["gh", "release", "upload", spec.tag, "--repo", assets.SLUG,
+                                                 *packages, folder / "checksums.txt"], check=True)
                 if broken:
                     self.assertNotIn("PATCH", [c[0] for c in calls])
                 else:

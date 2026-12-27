@@ -111,26 +111,3 @@ jobs:
           path: ${{ inputs.plugin == '' && 'dist/pagalink_v*' || 'dist/plugin/pagalink_v*' }}
           if-no-files-found: error
           compression-level: 0
-
-  source:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Verify corresponding source and locked dependencies
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup override set 1.100.1
-          cargo fetch --locked
-          python scripts/package-source.py
-          python scripts/verify-package.py --source-only
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bundle-source
-          path: dist/PagaLink-source.zip
-          if-no-files-found: error
-          compression-level: 0

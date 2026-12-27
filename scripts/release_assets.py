@@ -96,7 +96,7 @@ def build_plugin(spec, base, out):
 
 
 def inventory(spec, folder):
-    names = {spec.asset(target) for target in TARGETS} | {"PagaLink-source.zip"}
+    names = {spec.asset(target) for target in TARGETS}
     if {p.name for p in folder.iterdir()} != names or any(
             p.is_symlink() or not p.is_file() or not p.stat().st_size for p in folder.iterdir()):
         raise ValueError("missing or unexpected release assets")
@@ -111,7 +111,7 @@ def verified_run(head):
     actions = f"repos/{SLUG}/actions"
     runs = api(f"{actions}/workflows/verify.yml/runs?event=workflow_dispatch&branch=main"
                f"&head_sha={head}&status=success&per_page=10")["workflow_runs"]
-    names = {f"bundle-{t.os}_{t.arch}" for t in TARGETS} | {"bundle-source"}
+    names = {f"bundle-{t.os}_{t.arch}" for t in TARGETS}
     for run in runs:
         if (run["head_sha"] != head or run["head_branch"] != "main"
                 or run["path"] != ".github/workflows/verify.yml" or run["event"] != "workflow_dispatch"

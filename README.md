@@ -10,7 +10,9 @@ PagaLink 是一款桌面 VPN 聚合客户端。多个 VPN 独立登录，macOS �
 | macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_arm64.dmg) | 打开 DMG，把 PagaLink 拖到「应用程序」 |
 | Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
-发布页附有 [SHA-256 校验文件](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt)和[含锁定依赖的源码](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/PagaLink-source.zip)。Linux 版在 Ubuntu 22.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus、XKB 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
+用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt) 核对上表六个安装包的 SHA-256。需要[从源码构建](#从源码构建)时，可下载 GitHub 提供的 [v0.1.0 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.1.0.zip)。
+
+Linux 版在 Ubuntu 22.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus、XKB 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
 
 ![PagaLink 连接概览](docs/连接概览.png)
 
@@ -202,6 +204,8 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 
 开发环境使用 Rust 1.100.1、GPUI Kit 1.1.0 和 Python 3.11 或更新版。macOS 建议 15 或更高版本并配备 Xcode 命令行工具。Windows 需要对应架构的 MSVC、Visual Studio C++ 桌面工具、含 fxc.exe 的 Windows SDK 和 CMake。Linux 需要 Clang、CMake、pkg-config、字体、XKB、X11、Wayland 和 D-Bus 开发库，Ubuntu 安装命令见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
 
+发布页的 `Source code (zip)` 和 `Source code (tar.gz)` 包含对应标签的源码、构建脚本和 `Cargo.lock`。解压后，在项目根目录运行 `cargo fetch --locked` 获取依赖源码。需要离线构建时，可再运行 `python3 scripts/package-source.py` 生成包含依赖的本地归档，用 `python3 scripts/verify-package.py --source-only` 校验。
+
 ```sh
 cargo build --locked --workspace
 cargo test --locked --workspace
@@ -267,7 +271,7 @@ target/debug/pagalink-desktop --render-check --small
 
 在 `isolation` 和 `soak` 命令前设置 `PAGALINK_TEST_APP=1` 可直接测试运行包内的会话进程。此时长测采样使用 `python3 scripts/measure-macos.py --soak-app-sample`。在长测命令前加 `PAGALINK_SOAK_CHANGES=1` 可模拟连续的网络变化通知。
 
-本机默认只生成应用和随附许可，制作安装包时需额外运行上表的 `--pack`。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 便携包未签名。[发布工作流](.github/workflows/release.yml)在推送版本标签后核验三个系统的六个原生安装包，随附源码和 `checksums.txt`。
+本机默认只生成应用和随附许可，制作安装包时需额外运行上表的 `--pack`。macOS 使用本地临时签名，尚未进行 Developer ID 签名和公证。Windows 便携包未签名。推送版本标签后，[发布工作流](.github/workflows/release.yml)验证并上传三个系统的六个原生安装包和 `checksums.txt`。
 
 ## 本机数据与回滚
 
