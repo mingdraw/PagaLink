@@ -38,6 +38,14 @@ fn tcp_node_dates_distinguish_expired_future_and_missing_timestamps() {
 #[test]
 fn shipping_assets_include_every_navigation_and_action_icon() {
     use gpui_kit::AssetSource;
+    let logo =
+        image_codec::load_from_memory_with_format(super::BRAND_PNG, image_codec::ImageFormat::Png)
+            .expect("embedded PagaLink logo");
+    assert_eq!(logo.width(), logo.height());
+    assert!(
+        logo.width() >= 120,
+        "welcome logo needs a 2x representation"
+    );
     for name in [
         "activity",
         "arrow-down-left",
@@ -62,7 +70,6 @@ fn shipping_assets_include_every_navigation_and_action_icon() {
         "info",
         "key-round",
         "layout-dashboard",
-        "link",
         "lock",
         "network",
         "pencil",

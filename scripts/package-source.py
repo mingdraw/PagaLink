@@ -14,6 +14,7 @@ from archives import dependency_manifest, place
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md",
+       "packaging/PagaLink.png", "packaging/PagaLink-tray.svg",
        "docs/连接概览.png", "docs/添加连接.png", "docs/查看登录方式.png", "docs/选择认证域.png",
        "docs/FortiClient.png", "docs/AnyConnect.png", "docs/Tailscale.png",
        "docs/Headscale.png", "docs/PagaGateway.png", "docs/插件管理.png",

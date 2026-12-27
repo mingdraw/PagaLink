@@ -49,6 +49,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         },
     );
     std::fs::create_dir_all(&dir).unwrap();
+    crate::tray::render_symbol(&cx.svg_renderer())
+        .expect("render tray SVG")
+        .save(dir.join("tray.png"))
+        .unwrap();
     let dashboard = cx.global::<DemoRoot>().0.clone();
     let id = view.config.profiles[0].id;
     cx.set_window_appearance(Some(WindowAppearance::Light));
@@ -846,7 +850,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
     app.on_reopen(move |cx| show(cx, reopened.clone(), pending.clone(), Destination::Main));
     app.run(move |cx| {
         gpui_kit::init(cx);
-        let mut tray = Tray::new(&client);
+        let mut tray = Tray::new(&client, &cx.svg_renderer());
         let tray_ok = tray.is_some();
         let mut appearance = client.view().config.appearance;
         apply_appearance(appearance, cx);

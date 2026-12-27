@@ -11,7 +11,7 @@ use pagalink_contracts::{
 use pagalink_core::{Router, Source};
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -162,6 +162,12 @@ fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(rgb(color))
+}
+const BRAND_PNG: &[u8] = include_bytes!("../../../../packaging/PagaLink.png");
+fn brand(size: f32) -> Img {
+    static LOGO: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_PNG.to_vec())));
+    img(LOGO.clone()).size(px(size)).flex_none()
 }
 fn dot(color: u32) -> Div {
     div().flex_none().rounded_full().size(px(7.)).bg(rgb(color))
@@ -893,7 +899,7 @@ impl Dashboard {
                 row()
                     .px(px(9.))
                     .mb(px(18.))
-                    .child(mark("link", WHITE, BLUE).size(px(32.)).rounded(px(10.)))
+                    .child(brand(32.))
                     .child(title("PagaLink", 20., c.ink).font_weight(FontWeight::BOLD)),
             );
         for (name, label, page) in [

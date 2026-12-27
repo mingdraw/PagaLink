@@ -166,7 +166,7 @@ impl Dashboard {
                                 .gap(px(14.))
                                 .child(mark("database", c.blue, c.tint).size(px(44.)))
                                 .child(icon("ellipsis", 18., c.sub))
-                                .child(mark("link", WHITE, BLUE).size(px(60.)).rounded(px(16.)))
+                                .child(brand(60.))
                                 .child(icon("ellipsis", 18., c.sub))
                                 .child(mark("globe", c.good, c.soft(c.good)).size(px(44.))),
                         )

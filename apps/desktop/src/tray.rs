@@ -2,6 +2,8 @@ use crate::{
     backend::{Action, Client, View},
     ui::Page,
 };
+use gpui_kit::{SvgRenderer, SvgSize, size};
+use image_codec::RgbaImage;
 use pagalink_contracts::{Phase, Uuid, wire::SessionId};
 use std::collections::HashMap;
 use tray_icon::{
@@ -152,37 +154,38 @@ impl MenuState {
     }
 }
 
-fn symbol() -> Option<Icon> {
-    // Two interlocking paths, drawn at double resolution for a macOS template icon.
-    let mut pixels = vec![0u8; 36 * 36 * 4];
-    for y in 0..36 {
-        for x in 0..36 {
-            let u = (x as f32 + y as f32 - 35.) * std::f32::consts::FRAC_1_SQRT_2;
-            let v = (x as f32 - y as f32) * std::f32::consts::FRAC_1_SQRT_2;
-            let outline = (u * u + ((v.abs() - 9.).abs() - 4.).max(0.).powi(2)).sqrt();
-            if ((4.0..7.5).contains(&outline) && (v.abs() > 4.0 || u.abs() > 3.5))
-                || (u.abs() <= 1.7 && v.abs() < 9.)
-            {
-                let i = (y * 36 + x) * 4;
-                pixels[i..i + 4].copy_from_slice(if cfg!(target_os = "macos") {
-                    &[0, 0, 0, 255]
-                } else {
-                    &[46, 127, 249, 255]
-                });
-            }
-        }
+pub(crate) fn render_symbol(renderer: &SvgRenderer) -> Option<RgbaImage> {
+    // tray-icon displays 18 points on macOS. Render the vector at 2x once at startup.
+    const SIDE: u32 = 36;
+    let svg = renderer
+        .parse_svg(include_bytes!("../../../packaging/PagaLink-tray.svg"))
+        .ok()?;
+    let frame = renderer
+        .render_parsed(&svg, SvgSize::ExactSize(size(SIDE.into(), SIDE.into())))
+        .ok()?;
+    let mut pixels = RgbaImage::from_raw(SIDE, SIDE, frame.as_bytes(0)?.to_vec())?;
+    // Keep the alpha mask and supply the tray's RGB directly, since GPUI returns BGRA.
+    let ink = if cfg!(target_os = "macos") {
+        [0; 3]
+    } else {
+        [46, 127, 249]
+    };
+    for pixel in pixels.pixels_mut() {
+        pixel.0[..3].copy_from_slice(&ink);
     }
-    Icon::from_rgba(pixels, 36, 36).ok()
+    Some(pixels)
 }
 
 impl Tray {
-    pub fn new(client: &Client) -> Option<Self> {
+    pub fn new(client: &Client, renderer: &SvgRenderer) -> Option<Self> {
         let state = MenuState::read(&client.view());
         let (menu, commands) = state.menu()?;
         let wake = client.wake_sender();
         let (tx, events) = async_channel::bounded(16);
+        let pixels = render_symbol(renderer)?;
+        let (width, height) = pixels.dimensions();
         let icon = TrayIconBuilder::new()
-            .with_icon(symbol()?)
+            .with_icon(Icon::from_rgba(pixels.into_raw(), width, height).ok()?)
             .with_icon_as_template(true)
             .with_tooltip("PagaLink")
             .with_menu(Box::new(menu))
@@ -245,6 +248,20 @@ mod tests {
     use super::*;
     use crate::backend::ready_status;
     use pagalink_contracts::Settings;
+
+    #[test]
+    fn tray_symbol_has_ink_and_a_transparent_margin() {
+        let renderer = SvgRenderer::new(std::sync::Arc::new(()));
+        let image = render_symbol(&renderer).expect("embedded tray SVG");
+        assert_eq!(image.dimensions(), (36, 36));
+        assert!(image.pixels().any(|p| p[3] == 255));
+        assert!(image.pixels().any(|p| (1..255).contains(&p[3])));
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if x == 0 || y == 0 || x == image.width() - 1 || y == image.height() - 1 {
+                assert_eq!(pixel[3], 0, "clipped tray symbol at {x},{y}");
+            }
+        }
+    }
 
     #[test]
     fn menu_tracks_order_and_vpn_state_but_ignores_traffic_counters() {

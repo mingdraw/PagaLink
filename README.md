@@ -215,7 +215,9 @@ python3 scripts/update-plugin.py atrust --from-dir dist/build-38 --out-dir dist/
 
 ### 界面检查和打包
 
-在 Mac 上可用以下调试命令复核常规窗口和最小窗口的布局。自动检查使用独立临时配置，不启用系统虚拟网卡，只将应用自身绘制的画面保存到 `target/visual-check/`。
+修改[应用图标绘制脚本](scripts/brand.swift)后，在 Mac 上运行 `bash scripts/brand.sh`，重新生成 macOS 的 ICNS、Windows 的 ICO 和窗口内的 PNG。[托盘图标](packaging/PagaLink-tray.svg)单独使用 SVG，修改后重新编译桌面程序即可。macOS 由系统根据菜单栏背景调整图标颜色，Windows 沿用蓝色。
+
+在 Mac 上可用以下调试命令复核常规窗口和最小窗口的布局。自动检查使用独立临时配置，不启用系统虚拟网卡，将应用自身绘制的窗口画面和托盘图标 `tray.png` 保存到 `target/visual-check/` 下的 `normal` 和 `small` 目录。
 
 ```sh
 cargo build --locked -p pagalink-desktop -p pagalink-session --features pagalink-desktop/visual-check
