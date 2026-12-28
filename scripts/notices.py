@@ -91,7 +91,7 @@ def shipping_packages(host=None, plugin=None, offline=False):
     if missing:
         raise ValueError(f"missing metadata for {sorted(missing)}")
     shipping = {key: value for key, value in owners.items()
-                if packages[key]["source"] or key[0] in {"libreatrust-core", *TAILSCALE_PATCHES}}
+                if packages[key]["source"] or key[0] in {"libreatrust-core", "netstack-smoltcp", *TAILSCALE_PATCHES}}
     return host, packages, shipping
 
 
@@ -138,6 +138,10 @@ def collect(dst, host=None, plugin=None):
             url = pkg["repository"] or f"https://crates.io/crates/{name}/{version}"
             if name == "libreatrust-core":
                 url = "https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1"
+            if name == "netstack-smoltcp":
+                if base != ROOT / "third_party/netstack-smoltcp":
+                    raise ValueError("expected the PagaLink patch for the local TCP stack")
+                url = "https://github.com/cavivie/netstack-smoltcp/tree/0dd8eac384b3751b651c34eed5a6d74f14e26cea"
             if name in TAILSCALE_PATCHES:
                 part = TAILSCALE_PATCHES[name]
                 if base != ROOT / "third_party/tailscale-rs" / part:

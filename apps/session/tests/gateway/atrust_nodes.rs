@@ -3,6 +3,10 @@ use super::*;
 use pagalink_core::{Engine, NodeQuestion};
 use pagalink_transport::mux::Flow;
 
+#[cfg(target_os = "macos")]
+#[path = "atrust_interactive.rs"]
+mod interactive;
+
 fn config(gateway: &Gateway) -> Settings {
     let mut profile = Profile {
         protocol: Protocol::ATrust,

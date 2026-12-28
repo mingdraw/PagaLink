@@ -104,3 +104,4 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 pagalink-tun = {workspace=true, features=["integration-tests"]}
+socket2 = "0.6"

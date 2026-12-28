@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["apps/*", "crates/*", "adapters/*", "tests/fixtures", "third_party/ec-compat"]
-exclude = ["vendor", "third_party/libreatrust-core", "third_party/tailscale-rs"]
+exclude = ["vendor", "third_party/libreatrust-core", "third_party/tailscale-rs", "third_party/netstack-smoltcp"]
 
 [patch.crates-io]
 geiserx_ts_derp = { path = "third_party/tailscale-rs/ts_derp" }

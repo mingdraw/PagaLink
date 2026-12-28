@@ -65,7 +65,7 @@ def verify_notices(resources, component_build=False):
         components.update(owners)
         expected = {"libreatrust-core": "atrust", "geiserx_tailscale": "tailscale",
                     **dict.fromkeys(TAILSCALE_PATCHES, "tailscale"),
-                    "gpui": "desktop"}.get(row["name"])
+                    "netstack-smoltcp": "desktop", "gpui": "desktop"}.get(row["name"])
         if expected:
             require(owners == {expected}, f"unexpected linkage for {ident}")
     require(len(rows) == len(directories) and components == {"desktop", *PLUGINS},

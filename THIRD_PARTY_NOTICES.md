@@ -8,7 +8,7 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 | ec-compat 1.4.1 派生版 | [class-undefined/easy-connect @ fa6e744](https://github.com/class-undefined/easy-connect/tree/fa6e74409ea9597bb32185a504b2b7c6a5d0a9ed/vendor/ec-compat) | GPL-3.0-only **AND** AGPL-3.0-only。见 [上游声明](third_party/ec-compat/LICENSE)、[修改记录](third_party/ec-compat/PAGALINK.md)、[来源](third_party/ec-compat/PROVENANCE.md)。 |
 | geiserx_ts_netstack_smoltcp 0.43.0 | [上游版权与免责条款](third_party/ec-compat/LICENSES/BSD-3-Clause-GeiserX-tailscale-rs.txt) | BSD-3-Clause，EasyConnect、FortiClient 和 AnyConnect 的用户态网络栈。 |
 | geiserx_tailscale 0.70.0 及相关组件 | [GeiserX/tailscale-rs @ 8bfc64f](https://github.com/GeiserX/tailscale-rs/tree/8bfc64fb5aef18f6ca41de2d7dbad0c32e5940cb) | [BSD-3-Clause](third_party/tailscale-rs/LICENSE)，用于 Tailscale 与 Headscale 控制通道、节点通信及用户态 TCP。四个本地派生库见[修改记录](third_party/tailscale-rs/PAGALINK.md)。 |
-| netstack-smoltcp 0.2.5 | [cavivie/netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) | MIT OR Apache-2.0，用于 macOS 虚拟网卡的 TCP 和 UDP 处理。 |
+| netstack-smoltcp 0.2.5 派生版 | [cavivie/netstack-smoltcp @ 0dd8eac](https://github.com/cavivie/netstack-smoltcp/tree/0dd8eac384b3751b651c34eed5a6d74f14e26cea) | [MIT](third_party/netstack-smoltcp/LICENSE-MIT) OR [Apache-2.0](third_party/netstack-smoltcp/LICENSE-APACHE)，用于 macOS 虚拟网卡的 TCP 和 UDP 处理。见[修改记录](third_party/netstack-smoltcp/PAGALINK.md)。 |
 | GPUI Kit、GPUI 与其他依赖 | [Cargo.lock](Cargo.lock) | 依赖版本以锁文件为准。打包时按目标平台生成组件清单与随包许可文件，部分为构建或测试依赖。 |
 
 ## 分发

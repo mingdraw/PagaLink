@@ -17,7 +17,7 @@ tokio.workspace = true
 ipnet.workspace = true
 pagalink-platform.workspace = true
 pagalink-transport.workspace = true
-netstack-smoltcp = "=0.2.5"
+netstack-smoltcp = { path = "../../third_party/netstack-smoltcp" }
 futures-util = { version = "0.3", features = ["sink"] }
 socket2 = { version = "0.6", features = ["all"] }
 nix = { version = "0.31", features = ["socket", "net", "uio", "fs"] }

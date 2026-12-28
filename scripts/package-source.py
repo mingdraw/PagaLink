@@ -26,7 +26,8 @@ TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitign
        "docs/保活倒计时.png", "docs/保活暂停.png",
        "docs/添加路由.png", "docs/离线路由.png", "docs/安装网卡组件.png",
        "docs/点选验证码.png", "docs/连接时确认证书.png", "docs/接入节点校验.png")
-TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core", "third_party/tailscale-rs", "third_party/notices",
+TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core",
+         "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/notices",
          "tests", "docs", "packaging", "scripts", ".github/workflows")
 TYPES = {".toml", ".rs", ".md", ".txt", ".xml", ".plist", ".icns", ".ico", ".swift",
          ".py", ".sh", ".ps1", ".yml", ".c", ".h"}
@@ -39,7 +40,7 @@ def project_files():
         for path in sorted((ROOT / directory).rglob("*")):
             if path.is_symlink():
                 raise ValueError(f"review link before packaging: {path.relative_to(ROOT)}")
-            if path.is_file() and (path.suffix in TYPES or path.name == "LICENSE"):
+            if path.is_file() and (path.suffix in TYPES or path.name in {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE"}):
                 yield path
 
 
