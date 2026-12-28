@@ -13,6 +13,8 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 
 ## 分发
 
+macOS 安装包在 `Resources/licenses.zip` 的 `netstack-smoltcp-0.2.5/` 目录中保留两份许可文本和修改记录 `PAGALINK.md`。
+
 整包包含上述强互惠组件，需保留 [GPLv3](third_party/ec-compat/LICENSES/GPL-3.0-only.txt) 与 [AGPLv3](third_party/ec-compat/LICENSES/AGPL-3.0-only.txt) 各自对对应部分的要求，并按二者第 13 条处理组合。不能把整包标为 MIT 或只标 GPL。保留 ec-compat 的 LICENSE、LICENSES 目录、NOTICE.md、PROVENANCE.md、THIRD_PARTY_NOTICES.md 及本项目的修改声明。可对照 [OSI 收录的 GPLv3](https://opensource.org/license/gpl-3-0) 和 [AGPLv3](https://opensource.org/license/agpl-3-0)。
 
 应用的 Resources 目录随附 dependencies.tsv、licenses.zip、ec-compat 原声明和[补充文本的来源](third_party/notices/README.md)。清单统计桌面与会话进程的目标平台正常依赖及构建依赖，排除仅供测试的组件。SeaHash 4.1.0 只有作者和许可元数据，附标准 MIT 模板供核对。对外发布前还应复核该项及 objc2 上游对 Apple SDK 衍生内容的说明。清单检查只能核对归档文件，不能代替许可审查。

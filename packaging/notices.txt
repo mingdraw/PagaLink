@@ -10,9 +10,6 @@ third_party/ec-compat/LICENSES/AGPL-3.0-only.txt
 third_party/ec-compat/LICENSES/BSD-3-Clause-GeiserX-tailscale-rs.txt
 third_party/libreatrust-core/LICENSE.txt
 third_party/libreatrust-core/PAGALINK.md
-third_party/netstack-smoltcp/LICENSE-MIT
-third_party/netstack-smoltcp/LICENSE-APACHE
-third_party/netstack-smoltcp/PAGALINK.md
 third_party/tailscale-rs/LICENSE
 third_party/tailscale-rs/PAGALINK.md
 third_party/notices/README.md

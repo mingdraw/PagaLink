@@ -9,7 +9,6 @@ from plugins import PLUGINS, ROOT
 
 NOTICES = tuple((ROOT / "packaging/notices.txt").read_text(encoding="utf-8").splitlines())
 VENDOR_NOTICES = {
-    "desktop": "third_party/netstack-smoltcp/",
     "atrust": "third_party/libreatrust-core/",
     "easyconnect": "third_party/ec-compat/",
     "tailscale": "third_party/tailscale-rs/",

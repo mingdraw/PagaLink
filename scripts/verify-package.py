@@ -55,6 +55,13 @@ def verify_notices(resources, component_build=False):
         # PACKAGE.txt is generated provenance for supplemental licenses.
         # The manifest counts only the associated notice and license files.
         directories = Counter(p.parts[0] for p in inventory(z) if p.parts[1:] != ("PACKAGE.txt",))
+        if not component_build:
+            for row in rows:
+                if row["name"] == "netstack-smoltcp":
+                    for name in ("LICENSE-MIT", "LICENSE-APACHE", "PAGALINK.md"):
+                        member = f"netstack-smoltcp-{row['version']}/{name}"
+                        require(z.read(member) == (ROOT / "third_party/netstack-smoltcp" / name).read_bytes(),
+                                f"outdated notice {member}")
     actual = {}
     components = set()
     for row in rows:

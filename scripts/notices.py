@@ -123,6 +123,10 @@ def collect(dst, host=None, plugin=None):
                             paths.add(p)
             if pkg.get("license_file"):
                 paths.add(base / pkg["license_file"])
+            # Older updaters require an exact application file list. Keep the
+            # local TCP stack's change log alongside its licenses in licenses.zip.
+            if name == "netstack-smoltcp":
+                paths.add(base / "PAGALINK.md")
             supplemented = not any(p.is_file() and not p.is_symlink() for p in paths)
             if supplemented:
                 paths.update(supplement(pkg, packages))
