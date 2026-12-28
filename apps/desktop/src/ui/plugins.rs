@@ -76,7 +76,7 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
                     row()
                         .flex_1()
                         .min_w_0()
-                        .child(mark(protocol_icon(protocol), c.blue, c.tint).size(px(34.)))
+                        .child(mark(protocol_icon(protocol), c.cyan, c.soft(c.cyan)).size(px(32.)))
                         .child(title(protocol.label(), 14., c.ink).truncate()),
                 )
                 .child(
@@ -142,14 +142,14 @@ impl Dashboard {
         };
         let mut table = card(c).p_0().gap_0().overflow_hidden().child(
             row()
-                .bg(rgb(c.base))
+                .bg(rgb(c.surface_alt))
                 .px(px(16.))
                 .py(px(10.))
-                .child(title("VPN 插件", 12., c.sub).flex_1().min_w_0())
-                .child(title("本机版本", 12., c.sub).flex_1().min_w_0())
-                .child(title("IPC", 12., c.sub).w(px(56.)).flex_none())
-                .child(title("在线 / 已配置", 12., c.sub).w(px(96.)).flex_none())
-                .child(title("插件状态", 12., c.sub).w(px(94.)).flex_none()),
+                .child(title("VPN 插件", 11.5, c.muted).flex_1().min_w_0())
+                .child(title("本机版本", 11.5, c.muted).flex_1().min_w_0())
+                .child(title("IPC", 11.5, c.muted).w(px(56.)).flex_none())
+                .child(title("在线 / 已配置", 11.5, c.muted).w(px(96.)).flex_none())
+                .child(title("插件状态", 11.5, c.muted).w(px(94.)).flex_none()),
         );
         for &protocol in Protocol::SUPPORTED {
             table = table.child(line(c)).child(plugin_row(v, protocol, c));

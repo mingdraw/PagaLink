@@ -14,28 +14,35 @@ use pagalink_contracts::{
 use pagalink_core::{Router, Source};
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
 mod captcha;
 mod catalog;
 mod certificate;
+pub(crate) mod components;
 mod connection;
 #[cfg(all(feature = "visual-check", debug_assertions))]
 pub(crate) use captcha::test_image;
 mod methods;
 mod order;
 mod overview;
+mod palette;
 mod plugins;
 mod profiles;
 mod realm;
 mod routes;
+pub(crate) mod telemetry;
 mod terminal;
 #[cfg(test)]
 mod tests;
+pub(crate) mod theme;
 mod updates;
 mod validation;
+
+pub(crate) use telemetry::Telemetry;
+pub(crate) use theme::{BLUE, Colors, WHITE, mono_font, style_controls};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -52,102 +59,23 @@ pub(super) enum Page {
     Preferences,
 }
 
-#[derive(Clone, Copy)]
-struct Colors {
-    dark: bool,
-    rail: u32,
-    rail_text: u32,
-    base: u32,
-    card: u32,
-    ink: u32,
-    sub: u32,
-    line: u32,
-    blue: u32,
-    tint: u32,
-    good: u32,
-    warn: u32,
-    bad: u32,
-}
-impl Colors {
-    fn new(dark: bool) -> Self {
-        let color = |light, night| if dark { night } else { light };
-        Self {
-            dark,
-            rail: color(0xffffff, 0x161b26),
-            rail_text: color(0x495a73, 0xbec8db),
-            base: color(0xf5f7fa, 0x10141e),
-            card: color(0xffffff, 0x1b2130),
-            ink: color(0x1a2539, 0xf3f6fc),
-            sub: color(0x65738a, 0xa0aec5),
-            line: color(0xe2e7ef, 0x2e3749),
-            blue: color(0x285bce, 0x91afff),
-            tint: color(0xeaf0ff, 0x253559),
-            good: color(0x08795e, 0x52dbb4),
-            warn: color(0xa05a08, 0xffbf73),
-            bad: color(0xc13a50, 0xff8a94),
-        }
-    }
-    fn soft(self, color: u32) -> u32 {
-        let mix = |shift: u32| {
-            let a = (self.card >> shift) & 255;
-            let b = (color >> shift) & 255;
-            let opacity = if self.card == WHITE { 8 } else { 14 };
-            (a * (100 - opacity) + b * opacity) / 100
-        };
-        mix(16) << 16 | mix(8) << 8 | mix(0)
-    }
-    fn state(self, phase: Phase) -> u32 {
-        match phase {
-            Phase::Ready => self.good,
-            Phase::Offline => self.sub,
-            Phase::Unsupported | Phase::Failed | Phase::ForcedOffline => self.bad,
-            Phase::Waiting
-            | Phase::Reauthenticate
-            | Phase::Degraded
-            | Phase::SessionTimedOut
-            | Phase::SessionEnded => self.warn,
-            _ => self.blue,
-        }
-    }
-}
-const BLUE: u32 = 0x305fe2;
-const WHITE: u32 = 0xffffff;
-fn mono_font() -> &'static str {
-    match std::env::consts::OS {
-        "windows" => "Consolas",
-        "macos" => "Menlo",
-        _ => "monospace",
-    }
-}
-fn row() -> Div {
+pub(crate) fn row() -> Div {
     div().flex().flex_row().items_center().gap(px(10.))
 }
-
-pub(super) fn style_controls(dark: bool, cx: &mut App) {
-    let c = Colors::new(dark);
-    gpui_kit::component::Theme::update(cx, |theme| {
-        theme.colors.ring = rgb(c.blue).into();
-        theme.colors.input = rgb(if dark { 0x44516a } else { 0xcdd7e4 }).into();
-        theme.colors.foreground = rgb(c.ink).into();
-        theme.colors.background = rgb(c.card).into();
-        theme.colors.muted_foreground = rgb(c.sub).into();
-        theme.radius = px(7.);
-    });
-}
-fn col() -> Div {
+pub(crate) fn col() -> Div {
     div().flex().flex_col().gap(px(12.))
 }
-fn text(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
+pub(crate) fn text(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
         .text_size(px(size))
-        .line_height(px(size + 8.))
+        .line_height(px(size + 7.))
         .text_color(rgb(color))
         .child(s.into())
 }
-fn title(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
+pub(crate) fn title(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     text(s, size, color).font_weight(FontWeight::SEMIBOLD)
 }
-fn icon(name: &'static str, size: f32, color: u32) -> Svg {
+pub(crate) fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
         .size(px(size))
@@ -155,24 +83,26 @@ fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 const BRAND_PNG: &[u8] = include_bytes!("../../../../packaging/PagaLink.png");
-fn brand(size: f32) -> Img {
+pub(crate) fn brand(size: f32) -> Img {
     static LOGO: LazyLock<Arc<Image>> =
         LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_PNG.to_vec())));
     img(LOGO.clone()).size(px(size)).flex_none()
 }
-fn dot(color: u32) -> Div {
+pub(crate) fn dot(color: u32) -> Div {
     div().flex_none().rounded_full().size(px(7.)).bg(rgb(color))
 }
-fn state_chip(label: impl Into<SharedString>, color: u32, c: Colors) -> Div {
+pub(crate) fn state_chip(label: impl Into<SharedString>, color: u32, c: Colors) -> Div {
     row()
         .flex_none()
-        .gap(px(6.))
+        .gap(px(5.))
         .rounded_full()
-        .py(px(3.))
+        .py(px(2.5))
         .px(px(9.))
+        .border_1()
+        .border_color(rgb(c.edge(color)))
         .bg(rgb(c.soft(color)))
         .child(dot(color))
-        .child(title(label, 12., color))
+        .child(title(label, 11.5, color))
 }
 fn status_badge(v: &View, id: Uuid, c: Colors) -> Div {
     if let Some((label, _)) = v.approval_notice(id) {
@@ -180,7 +110,7 @@ fn status_badge(v: &View, id: Uuid, c: Colors) -> Div {
     }
     state_chip(v.phase_label(id), c.state(v.phase(id)), c)
 }
-fn card(c: Colors) -> Div {
+pub(crate) fn card(c: Colors) -> Div {
     col()
         .w_full()
         .flex_none()
@@ -189,15 +119,9 @@ fn card(c: Colors) -> Div {
         .bg(rgb(c.card))
         .border_1()
         .border_color(rgb(c.line))
-        .shadow(vec![BoxShadow {
-            inset: false,
-            color: rgba(if c.dark { 0x00000026 } else { 0x1828440a }).into(),
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(4.),
-            spread_radius: px(0.),
-        }])
+        .shadow(c.card_shadow())
 }
-fn line(c: Colors) -> Div {
+pub(crate) fn line(c: Colors) -> Div {
     div().w_full().h(px(1.)).flex_none().bg(rgb(c.line))
 }
 fn banner(c: Colors, bg: u32, padding: f32) -> Div {
@@ -205,20 +129,20 @@ fn banner(c: Colors, bg: u32, padding: f32) -> Div {
         .bg(rgb(bg))
         .border_b_1()
         .border_color(rgb(c.line))
-        .px(px(24.))
+        .px(px(22.))
         .py(px(padding))
 }
-fn mark(name: &'static str, color: u32, bg: u32) -> Div {
+pub(crate) fn mark(name: &'static str, color: u32, bg: u32) -> Div {
     row()
         .flex_none()
-        .size(px(38.))
+        .size(px(36.))
         .justify_center()
         .rounded(px(10.))
         .bg(rgb(bg))
-        .child(icon(name, 20., color))
+        .child(icon(name, 19., color))
 }
-fn subtitle(s: impl Into<SharedString>, c: Colors) -> Div {
-    text(s, 13., c.sub)
+pub(crate) fn subtitle(s: impl Into<SharedString>, c: Colors) -> Div {
+    text(s, 12.5, c.sub)
 }
 fn pattern_contains(pattern: &Pattern, s: &str) -> bool {
     match pattern {
@@ -231,19 +155,23 @@ fn header(name: impl Into<SharedString>, sub: impl Into<SharedString>, c: Colors
     col()
         .flex_1()
         .min_w_0()
-        .gap(px(3.))
-        .child(title(name, 22., c.ink).truncate())
+        .gap(px(2.))
+        .child(
+            title(name, 22., c.ink)
+                .font_weight(FontWeight::BOLD)
+                .truncate(),
+        )
         .child(subtitle(sub, c))
 }
-fn badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
-    text(label, 12., fg)
+pub(crate) fn badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+    text(label, 11.5, fg)
         .flex_none()
         .rounded(px(6.))
-        .px(px(9.))
-        .py(px(3.))
+        .px(px(8.))
+        .py(px(2.))
         .bg(rgb(bg))
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     if n >= 1024 * 1024 * 1024 {
         format!("{:.1} GB", n as f64 / 1073741824.)
     } else if n >= 1024 * 1024 {
@@ -254,7 +182,7 @@ fn bytes(n: u64) -> String {
         format!("{n} B")
     }
 }
-fn protocol_icon(protocol: Protocol) -> &'static str {
+pub(crate) fn protocol_icon(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::ATrust => "shield-check",
         Protocol::EasyConnect => "globe",
@@ -271,10 +199,9 @@ fn profile_icon(p: &Profile, c: Colors) -> Div {
     match p.protocol.plugin().capabilities.data_plane {
         DataPlane::Userspace => mark(icon, c.good, c.soft(c.good)),
         DataPlane::Fixture if p.protocol == Protocol::DemoB => {
-            let color = if c.dark { 0xa882ff } else { 0x8452cc };
-            mark(icon, color, c.soft(color))
+            mark(icon, c.violet, c.soft(c.violet))
         }
-        _ => mark(icon, c.blue, c.tint),
+        _ => mark(icon, c.cyan, c.soft(c.cyan)),
     }
 }
 fn field(
@@ -302,6 +229,7 @@ enum Style {
     On,
     Protocol(bool),
     Segment(bool),
+    SegmentFill(bool),
     Nav(bool),
 }
 fn btn(
@@ -315,18 +243,21 @@ fn btn(
 ) -> AnyElement {
     let link = matches!(style, Style::Link);
     let (fg, bg, hover, border) = match style {
-        Style::Primary => (WHITE, BLUE, 0x244ec7, BLUE),
-        Style::Normal => (c.ink, c.card, c.tint, c.line),
-        Style::Protocol(false) => (c.ink, c.card, c.soft(c.sub), c.line),
-        Style::Link => (c.blue, c.card, c.tint, c.card),
-        Style::Danger => (c.bad, c.card, c.soft(c.bad), c.line),
-        Style::On | Style::Protocol(true) => (c.blue, c.tint, c.tint, c.blue),
-        Style::Segment(true) => (c.blue, c.card, c.card, c.line),
-        Style::Segment(false) => (c.sub, c.base, c.tint, c.base),
-        Style::Nav(true) => (c.blue, c.tint, c.tint, c.tint),
-        Style::Nav(false) => (c.rail_text, c.rail, c.base, c.rail),
+        Style::Primary => (WHITE, BLUE, theme::BLUE_HOVER, BLUE),
+        Style::Normal => (c.ink, c.surface_alt, c.elevated, c.border_glow),
+        Style::Protocol(false) => (c.ink, c.surface_alt, c.elevated, c.line),
+        Style::Link => (c.cyan, c.card, c.tint, c.card),
+        Style::Danger => (c.bad, c.soft(c.bad), c.elevated, c.edge(c.bad)),
+        Style::On | Style::Protocol(true) => (c.cyan, c.tint, c.tint, c.edge(c.cyan)),
+        Style::Segment(true) | Style::SegmentFill(true) => {
+            (c.ink, c.elevated, c.elevated, c.border_glow)
+        }
+        Style::Segment(false) | Style::SegmentFill(false) => (c.sub, c.base, c.surface_alt, c.base),
+        Style::Nav(true) => (c.ink, c.elevated, c.elevated, c.border_glow),
+        Style::Nav(false) => (c.sub, c.base, c.surface_alt, c.base),
     };
     let nav = matches!(style, Style::Nav(_));
+    let nav_active = matches!(style, Style::Nav(true));
     let label: SharedString = label.into();
     let id: SharedString = id.into();
     let node = row().id(id.clone());
@@ -353,37 +284,69 @@ fn btn(
         .role(Role::Button)
         .aria_label(accessible_label)
         .cursor_pointer()
+        .relative()
         .flex_none()
         .h(px(match style {
-            Style::Nav(_) => 37.,
-            Style::Segment(_) => 28.,
+            Style::Nav(_) => 28.,
+            Style::Segment(_) | Style::SegmentFill(_) => 26.,
             _ => 32.,
         }))
-        .rounded(px(if nav { 9. } else { 7. }))
-        .gap(px(if nav { 10. } else { 6. }))
-        .px(px(if label.is_empty() || link { 7. } else { 11. }))
+        .rounded(px(if nav { 7. } else { 8. }))
+        .gap(px(6.))
+        .px(px(if label.is_empty() || link {
+            7.
+        } else if nav {
+            10.
+        } else {
+            11.
+        }))
         .border_1()
-        .border_color(if link { rgba(0x00000000) } else { rgb(border) })
-        .bg(if link { rgba(0x00000000) } else { rgb(bg) })
+        .border_color(
+            if link
+                || matches!(
+                    style,
+                    Style::Nav(false) | Style::Segment(false) | Style::SegmentFill(false)
+                )
+            {
+                rgba(0x00000000)
+            } else {
+                rgb(border)
+            },
+        )
+        .bg(
+            if link
+                || matches!(
+                    style,
+                    Style::Nav(false) | Style::Segment(false) | Style::SegmentFill(false)
+                )
+            {
+                rgba(0x00000000)
+            } else {
+                rgb(bg)
+            },
+        )
         .hover(move |s| s.bg(rgb(hover)))
-        .when(nav, |d| d.w_full())
         .when(matches!(style, Style::Protocol(_)), |d| {
             d.flex_1().min_w_0().px(px(7.))
         })
-        .when(!nav, |d| d.justify_center())
+        .when(matches!(style, Style::SegmentFill(_)), |d| {
+            d.flex_1().min_w_0()
+        })
+        .justify_center()
         .when(!name.is_empty(), |d| {
-            d.child(icon(name, if nav { 17. } else { 14. }, fg))
+            d.child(icon(name, 14., if nav_active { c.cyan } else { fg }))
         })
         .when(!label.is_empty(), |d| {
             d.child(
-                text(label, if nav { 13.5 } else { 13. }, fg)
+                text(label, if nav { 12.5 } else { 13. }, fg)
                     .font_weight(match style {
                         Style::Nav(false)
                         | Style::Normal
                         | Style::Protocol(false)
                         | Style::Link
                         | Style::Danger
-                        | Style::Segment(false) => FontWeight::MEDIUM,
+                        | Style::Segment(false)
+                        | Style::SegmentFill(false) => FontWeight::MEDIUM,
                         _ => FontWeight::SEMIBOLD,
                     })
                     .truncate(),
@@ -410,7 +373,7 @@ fn alert_dialog(
         .absolute()
         .inset_0()
         .occlude()
-        .bg(rgba(0x0b172e80))
+        .bg(rgba(0x050914b8))
         .flex()
         .items_center()
         .justify_center()
@@ -459,7 +422,13 @@ fn segments<T: Copy + Eq + 'static>(
     options: &[(T, &'static str, &'static str)],
     select: impl Fn(&mut Dashboard, T) + Copy + 'static,
 ) -> Div {
-    let mut group = row().gap(px(3.)).p(px(3.)).rounded(px(9.)).bg(rgb(c.base));
+    let mut group = row()
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded(px(9.))
+        .bg(rgb(c.base))
+        .border_1()
+        .border_color(rgb(c.line));
     for &(value, id, label) in options {
         let style = Style::Segment(value == selected);
         group = group.child(btn(cx, c, id, "", label, style, move |s, _, _| {
@@ -467,6 +436,36 @@ fn segments<T: Copy + Eq + 'static>(
         }));
     }
     group
+}
+
+fn segments_fill<T: Copy + Eq + 'static>(
+    c: Colors,
+    cx: &mut Ui,
+    selected: T,
+    options: &[(T, &'static str, &'static str)],
+    select: impl Fn(&mut Dashboard, T) + Copy + 'static,
+) -> Div {
+    let mut group = row()
+        .w_full()
+        .max_w(px(360.))
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded(px(9.))
+        .bg(rgb(c.base))
+        .border_1()
+        .border_color(rgb(c.line));
+    for &(value, id, label) in options {
+        let style = Style::SegmentFill(value == selected);
+        group = group.child(btn(cx, c, id, "", label, style, move |s, _, _| {
+            select(s, value)
+        }));
+    }
+    group
+}
+
+fn stop_titlebar_press(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    window.prevent_default();
+    cx.stop_propagation();
 }
 
 fn poll_reply<T>(pending: &Receiver<Reply<T>>) -> Option<Reply<T>> {
@@ -497,6 +496,8 @@ fn on_enter(
 
 pub struct Dashboard {
     client: Client,
+    telemetry: Arc<Mutex<Telemetry>>,
+    palette: Option<palette::CommandPalette>,
     page: Page,
     overview: Option<overview::Overview>,
     batch: Option<overview::BatchDialog>,
@@ -507,7 +508,9 @@ pub struct Dashboard {
     catalog: catalog::Catalog,
     field_error: Option<validation::FieldError>,
     scroll: ScrollHandle,
-    nav_scroll: ScrollHandle,
+    topbar_dragging: bool,
+    creds_expanded: Option<bool>,
+    logs_expanded: Option<bool>,
     remember: bool,
     auto_connect: bool,
     node_check: profiles::NodeCheck,
@@ -541,8 +544,102 @@ pub struct Dashboard {
     _appearance: Subscription,
 }
 
+#[cfg(target_os = "windows")]
+fn win_controls(maximized: bool, c: Colors) -> Div {
+    let icon_max = if maximized {
+        div()
+            .relative()
+            .size(px(10.))
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .size(px(7.5))
+                    .rounded(px(1.))
+                    .border_1()
+                    .border_color(rgb(c.sub)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .size(px(7.5))
+                    .rounded(px(1.))
+                    .bg(rgb(c.rail))
+                    .border_1()
+                    .border_color(rgb(c.sub)),
+            )
+    } else {
+        div()
+            .size(px(9.))
+            .rounded(px(1.))
+            .border_1()
+            .border_color(rgb(c.sub))
+    };
+    row()
+        .flex_none()
+        .h_full()
+        .gap_0()
+        .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgb(c.line)))
+        .child(
+            div()
+                .id("win-min")
+                .w(px(44.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label("最小化")
+                .window_control_area(WindowControlArea::Min)
+                .hover(move |s| s.bg(rgb(c.elevated)))
+                .child(div().w(px(10.)).h(px(1.25)).bg(rgb(c.sub))),
+        )
+        .child(
+            div()
+                .id("win-max")
+                .w(px(44.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label(if maximized { "还原" } else { "最大化" })
+                .window_control_area(WindowControlArea::Max)
+                .hover(move |s| s.bg(rgb(c.elevated)))
+                .child(icon_max),
+        )
+        .child(
+            div()
+                .id("win-close")
+                .w(px(44.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label("关闭")
+                .window_control_area(WindowControlArea::Close)
+                .text_color(rgb(c.sub))
+                .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(WHITE)))
+                .child(svg().path("icons/x.svg").size(px(13.))),
+        )
+}
+
 impl Dashboard {
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn new(client: Client, window: &mut Window, cx: &mut Ui) -> Self {
+        Self::with_telemetry(client, Telemetry::shared(), window, cx)
+    }
+
+    pub fn with_telemetry(
+        client: Client,
+        telemetry: Arc<Mutex<Telemetry>>,
+        window: &mut Window,
+        cx: &mut Ui,
+    ) -> Self {
         let _appearance = cx.observe_window_appearance(window, |this, window, cx| {
             if this.client.view().config.appearance == Appearance::Auto {
                 let dark = crate::desktop::is_system_dark(window.appearance());
@@ -554,6 +651,8 @@ impl Dashboard {
         });
         Self {
             client,
+            telemetry,
+            palette: None,
             page: Page::Home,
             overview: None,
             batch: None,
@@ -564,7 +663,9 @@ impl Dashboard {
             catalog: catalog::Catalog::default(),
             field_error: None,
             scroll: ScrollHandle::new(),
-            nav_scroll: ScrollHandle::new(),
+            topbar_dragging: false,
+            creds_expanded: None,
+            logs_expanded: None,
             remember: false,
             auto_connect: false,
             node_check: profiles::NodeCheck::Verify,
@@ -603,6 +704,20 @@ impl Dashboard {
             .config
             .appearance
             .is_dark(crate::desktop::is_system_dark(window.appearance()))
+    }
+    #[cfg(all(feature = "visual-check", debug_assertions))]
+    pub(crate) fn seed_preview_telemetry(&self) {
+        let ids: Vec<_> = self
+            .client
+            .view()
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.seed_preview(&ids);
+        }
     }
     #[cfg(all(feature = "visual-check", debug_assertions))]
     pub(crate) fn preview_scroll_bottom(&mut self) {
@@ -694,6 +809,15 @@ impl Dashboard {
                     self.go(page, w, cx);
                 }
             }
+            #[cfg(any(
+                not(target_os = "linux"),
+                test,
+                all(feature = "visual-check", debug_assertions)
+            ))]
+            Destination::Conflicts => {
+                self.go(Page::Rules, w, cx);
+                self.catalog.show_conflicts();
+            }
             Destination::Connect(id, version) => {
                 if view.version != version
                     || view.profile(id).is_none()
@@ -715,6 +839,7 @@ impl Dashboard {
     }
 
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
+        self.palette = None;
         self.cancel_batch(window, cx);
         self.awaiting_resume = None;
         self.error = None;
@@ -727,6 +852,8 @@ impl Dashboard {
         }
         if self.page != page {
             self.catalog = catalog::Catalog::default();
+            self.creds_expanded = None;
+            self.logs_expanded = None;
         }
         self.page = page;
         self.challenge = None;
@@ -878,147 +1005,292 @@ impl Dashboard {
             _ => {}
         }
     }
-    fn nav(&self, view: &View, unresolved: usize, c: Colors, cx: &mut Ui) -> Div {
-        let active = view
-            .config
-            .profiles
-            .iter()
-            .filter(|p| view.phase(p.id) == Phase::Ready)
-            .count();
-        let mut list = col()
-            .gap(px(4.))
-            .id("profiles")
-            .track_scroll(&self.nav_scroll)
-            .min_h_0()
-            .flex_1()
-            .overflow_y_scroll();
-        for (index, p) in view.config.profiles.iter().enumerate() {
-            let id = p.id;
-            let selected = matches!(self.page,Page::Details(k)|Page::Login(k)|Page::Edit(Some(k))|Page::Rule(k)|Page::Mapping(Some(k),_)|Page::Delete(k) if k==id);
-            let phase = view.phase(id);
-            let approval = view.approval_notice(id).is_some();
-            let color = if approval { c.warn } else { c.state(phase) };
-            let status_color = match phase {
-                Phase::Starting
-                | Phase::Authenticating
-                | Phase::Preparing
-                | Phase::Reconnecting
-                | Phase::Stopping => c.sub,
-                _ => color,
-            };
-            let item = row()
-                .id(SharedString::from(format!("vpn-{id}")))
-                .h(px(51.))
-                .flex_none()
-                .pl(px(12.))
-                .pr(px(6.))
-                .gap(px(7.))
-                .w_full()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .bg(rgb(if selected { c.tint } else { c.rail }))
-                .hover(move |d| d.bg(rgb(if selected { c.tint } else { c.base })))
-                .child(dot(color))
-                .child(
-                    col()
-                        .gap_0()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            title(p.alias.clone(), 13., if selected { c.blue } else { c.ink })
-                                .truncate(),
-                        )
-                        .child(
-                            row()
-                                .gap(px(4.))
-                                .min_w_0()
-                                .child(
-                                    text(format!("{} ·", p.protocol.label()), 11., c.sub)
-                                        .flex_none(),
-                                )
-                                .child(text(view.phase_label(id), 11., status_color).truncate()),
-                        ),
-                )
-                .when(view.config.profiles.len() > 1, |r| r.child(order::grip(c)));
-            let item = order::source(item, view, index, c, cx);
-            list = list.child(order::target(item, id, index, c, cx));
-        }
-        let mut nav = col()
-            .flex_none()
-            .w(px(202.))
-            .h_full()
-            .bg(rgb(c.rail))
-            .border_r_1()
-            .border_color(rgb(c.line))
-            .px(px(12.))
-            .pt(px(20.))
-            .pb(px(12.))
-            .gap(px(4.))
-            .child(
-                row()
-                    .px(px(9.))
-                    .mb(px(18.))
-                    .child(brand(32.))
-                    .child(title("PagaLink", 20., c.ink).font_weight(FontWeight::BOLD)),
-            );
-        let nav_button = |cx: &mut Ui, id: &'static str, name, label: &'static str, page| {
-            let style = Style::Nav(self.page == page);
-            btn(cx, c, id, name, label, style, move |s, w, cx| {
-                s.go(page, w, cx)
-            })
-        };
-        for (name, label, page) in [
-            ("layout-dashboard", "连接概览", Page::Home),
-            ("route", "统一路由", Page::Rules),
-            ("activity", "路由诊断", Page::Diagnose),
-            ("blocks", "插件管理", Page::Plugins),
-        ] {
-            let item = nav_button(cx, name, name, label, page);
-            if page == Page::Rules && unresolved > 0 {
-                nav = nav.child(
-                    div().relative().w_full().child(item).child(
-                        row()
-                            .absolute()
-                            .right(px(10.))
-                            .top_0()
-                            .bottom_0()
-                            .items_center()
-                            .child(
-                                title(unresolved.to_string(), 11., c.warn)
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(rgb(c.soft(c.warn))),
-                            ),
-                    ),
-                );
+    pub(super) fn topbar(
+        &self,
+        _view: &View,
+        unresolved: usize,
+        viewport_w: f32,
+        topbar_h: f32,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] maximized: bool,
+        c: Colors,
+        cx: &mut Ui,
+    ) -> AnyElement {
+        let compact = viewport_w
+            < if cfg!(target_os = "windows") {
+                1080.
             } else {
-                nav = nav.child(item);
-            }
-        }
-        nav.child(line(c).my(px(12.)))
+                980.
+            };
+        let kbd = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        let brand_node = row().id("brand-home");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let brand_node = gpui_kit::test::TestSupportExt::test_support(brand_node);
+        let brand_home = brand_node
+            .flex_none()
+            .gap(px(7.))
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label("回到连接概览")
+            .child(brand(22.))
+            .child(title("PagaLink", 15., c.ink).font_weight(FontWeight::BOLD))
+            .when(viewport_w >= 1040., |r| {
+                r.child(
+                    text(env!("CARGO_PKG_VERSION"), 10., c.cyan)
+                        .font_family(mono_font())
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(c.soft(c.cyan))),
+                )
+            })
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.go(Page::Home, w, cx);
+                cx.notify();
+            }));
+        let brand_group = row()
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+            .child(brand_home);
+
+        let home_active = matches!(self.page, Page::Home | Page::Details(_));
+        let route_active = self.page == Page::Rules;
+        let route_node = row().id("route");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let route_node = gpui_kit::test::TestSupportExt::test_support(route_node);
+        let route_tab = route_node
+            .role(Role::Button)
+            .aria_label("统一路由")
+            .cursor_pointer()
+            .flex_none()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if route_active {
+                rgb(c.border_glow)
+            } else {
+                rgba(0x00000000)
+            })
+            .bg(if route_active {
+                rgb(c.elevated)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |s| {
+                s.bg(rgb(if route_active {
+                    c.elevated
+                } else {
+                    c.surface_alt
+                }))
+            })
+            .child(icon(
+                "route",
+                14.,
+                if route_active { c.cyan } else { c.sub },
+            ))
             .child(
-                row()
-                    .justify_between()
-                    .px(px(12.))
-                    .mb(px(4.))
-                    .child(title("我的 VPN", 12., c.sub))
-                    .child(text(
-                        format!("{active} / {} 在线", view.config.profiles.len()),
-                        11.,
-                        c.sub,
-                    )),
+                text("统一路由", 12.5, if route_active { c.ink } else { c.sub }).font_weight(
+                    if route_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                ),
             )
-            .child(list)
-            .child(nav_button(cx, "new", "plus", "添加连接", Page::Edit(None)))
-            .child(line(c).my(px(7.)))
-            .child(nav_button(
+            .when(unresolved > 0, |r| {
+                r.child(
+                    text(unresolved.to_string(), 10.5, c.warn)
+                        .font_family(mono_font())
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(c.edge(c.warn)))
+                        .bg(rgb(c.soft(c.warn))),
+                )
+            })
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.error = None;
+                s.go(Page::Rules, w, cx);
+                cx.notify();
+            }));
+
+        let nav_tab = |cx: &mut Ui, id: &'static str, name, label: &'static str, page, active| {
+            btn(
+                cx,
+                c,
+                id,
+                name,
+                label,
+                Style::Nav(active),
+                move |s, w, cx| s.go(page, w, cx),
+            )
+        };
+        let capsule = row()
+            .flex_none()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .bg(rgb(c.base))
+            .border_1()
+            .border_color(rgb(c.line))
+            .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+            .child(nav_tab(
+                cx,
+                "layout-dashboard",
+                "layout-dashboard",
+                if compact { "概览" } else { "连接概览" },
+                Page::Home,
+                home_active,
+            ))
+            .child(route_tab)
+            .child(nav_tab(
+                cx,
+                "activity",
+                "activity",
+                if compact { "诊断" } else { "路由诊断" },
+                Page::Diagnose,
+                self.page == Page::Diagnose,
+            ))
+            .child(nav_tab(
+                cx,
+                "blocks",
+                "blocks",
+                if compact { "插件" } else { "插件管理" },
+                Page::Plugins,
+                self.page == Page::Plugins,
+            ))
+            .child(nav_tab(
                 cx,
                 "prefs",
                 "settings",
-                "设置与日志",
+                "设置",
                 Page::Preferences,
-            ))
+                self.page == Page::Preferences,
+            ));
+
+        let add_node = row().id("new");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let add_node = gpui_kit::test::TestSupportExt::test_support(add_node);
+        let add_btn = add_node
+            .flex_none()
+            .h(px(30.))
+            .px(px(9.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(rgb(c.surface_alt))
+            .border_1()
+            .border_color(rgb(c.line))
+            .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
+            .role(Role::Button)
+            .aria_label("添加连接")
+            .child(icon("plus", 14., c.cyan))
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.error = None;
+                s.go(Page::Edit(None), w, cx);
+                cx.notify();
+            }));
+
+        let palette_node = row().id("open-palette");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let palette_node = gpui_kit::test::TestSupportExt::test_support(palette_node);
+        let utilities = row()
+            .flex_none()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+            .child(
+                palette_node
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(9.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .bg(rgb(c.surface_alt))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
+                    .role(Role::Button)
+                    .aria_label("打开命令面板")
+                    .child(icon("search", 13., c.muted))
+                    .when(viewport_w >= 1160., |r| {
+                        r.child(text("搜索 / 诊断…", 11.5, c.muted))
+                    })
+                    .child(components::kbd_chip(kbd, c))
+                    .on_click(cx.listener(|s, _, w, cx| s.toggle_palette(w, cx))),
+            )
+            .child(add_btn);
+
+        let right = row().flex_none().h_full().gap_0().child(utilities);
+        #[cfg(target_os = "windows")]
+        let right = right.child(win_controls(maximized, c));
+
+        let bar = row()
+            .id("topbar")
+            .w_full()
+            .h(px(topbar_h))
+            .flex_none()
+            .pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))
+            .pr(px(if cfg!(target_os = "windows") { 0. } else { 16. }))
+            .gap(px(12.))
+            .justify_between()
+            .bg(c.rail_bg())
+            .border_b_1()
+            .border_color(rgb(c.line))
+            .window_control_area(WindowControlArea::Drag)
+            .when(cfg!(target_os = "macos"), |bar| {
+                bar.on_click(|event, window, _| {
+                    if event.click_count() == 2 && !window.default_prevented() {
+                        window.titlebar_double_click();
+                    }
+                })
+            })
+            .when(cfg!(target_os = "linux"), |bar| {
+                bar.on_click(|event, window, _| {
+                    if event.click_count() == 2 && !window.default_prevented() {
+                        window.zoom_window();
+                    }
+                })
+            });
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let bar = gpui_kit::test::TestSupportExt::test_support(bar);
+        bar.when(cfg!(any(target_os = "macos", target_os = "linux")), |bar| {
+            bar.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, event: &MouseDownEvent, window, _| {
+                    s.topbar_dragging = event.click_count == 1 && !window.default_prevented();
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|s, _, _, _| {
+                s.topbar_dragging = false;
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| {
+                    s.topbar_dragging = false;
+                }),
+            )
+            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    s.topbar_dragging = false;
+                    return;
+                }
+                if s.topbar_dragging {
+                    s.topbar_dragging = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }))
+        })
+        .child(brand_group)
+        .child(capsule)
+        .child(right)
+        .into_any_element()
     }
 }
 
@@ -1082,9 +1354,32 @@ impl Render for Dashboard {
                 self.error = Some("配置已更新，请重新确认要登录的 VPN。".into());
             }
         }
-        let unresolved = self.prepare_overview(&view, c, cx);
+        let viewport = window.viewport_size();
+        let viewport_w = f32::from(viewport.width);
+        let viewport_h = f32::from(viewport.height);
+        let compact_edit = matches!(self.page, Page::Edit(_)) && viewport_h < 640.;
+        let topbar_h = if viewport_h < 520. {
+            40.
+        } else if compact_edit {
+            42.
+        } else if viewport_h <= 620. {
+            46.
+        } else {
+            54.
+        };
+        let (pad_x, pad_y, page_gap) = if compact_edit {
+            (18., 12., 10.)
+        } else if viewport_h <= 620. {
+            (20., 10., 8.)
+        } else {
+            (24., 14., 12.)
+        };
+        let maximized = window.is_maximized();
+        let pinned_home =
+            self.page == Page::Home && !view.config.profiles.is_empty() && viewport_h >= 540.;
+        let unresolved = self.prepare_overview(&view, c, viewport_w, topbar_h, maximized, cx);
         let body = match self.page {
-            Page::Home => self.home(&view, c, cx),
+            Page::Home => self.home(&view, viewport_w, pad_x, pad_y, pinned_home, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),
             Page::Edit(id) => self.edit(id, &view, c, window, cx),
             Page::Login(id) => {
@@ -1166,6 +1461,7 @@ impl Render for Dashboard {
                     })),
             );
         }
+        let palette = self.command_palette_overlay(&view, unresolved, c, cx);
         let dialog = self
             .connection_dialog(&view, c, window, cx)
             .or_else(|| self.batch_dialog(c, cx));
@@ -1202,34 +1498,58 @@ impl Render for Dashboard {
                 _ => false,
             };
         self.client.set_tick_needed(needs_tick);
-        row()
+        let content = if pinned_home {
+            div()
+                .id("page-home-pinned")
+                .min_h_0()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .px(px(pad_x))
+                .pt(px(pad_y))
+                .child(body)
+                .into_any_element()
+        } else {
+            let full_width = matches!(self.page, Page::Home | Page::Rules);
+            div()
+                .id(SharedString::from(format!(
+                    "page-{}",
+                    match self.page {
+                        Page::Details(i) => i.to_string(),
+                        _ => format!("{:?}", std::mem::discriminant(&self.page)),
+                    }
+                )))
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div()
+                        .w_full()
+                        .when(!full_width, |d| d.max_w(px(1480.)).mx_auto())
+                        .px(px(pad_x))
+                        .py(px(pad_y))
+                        .child(body.gap(px(page_gap))),
+                )
+                .into_any_element()
+        };
+        col()
             .relative()
             .size_full()
             .gap_0()
             .bg(rgb(c.base))
             .text_color(rgb(c.ink))
             .text_size(px(14.))
+            .on_action(cx.listener(|s, _: &crate::desktop::OpenPalette, w, cx| {
+                s.toggle_palette(w, cx);
+            }))
             .child(match &self.overview {
-                Some(parts) => parts.sidebar(),
-                None => self.nav(&view, unresolved, c, cx).into_any_element(),
+                Some(parts) => parts.topbar(),
+                None => self.topbar(&view, unresolved, viewport_w, topbar_h, maximized, c, cx),
             })
-            .child(
-                main.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "page-{}",
-                            match self.page {
-                                Page::Details(i) => i.to_string(),
-                                _ => format!("{:?}", std::mem::discriminant(&self.page)),
-                            }
-                        )))
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .child(body.p(px(24.)).gap(px(16.))),
-                ),
-            )
+            .child(main.child(content))
+            .children(palette)
             .children(dialog)
     }
 }

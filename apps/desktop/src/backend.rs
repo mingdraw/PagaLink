@@ -606,7 +606,7 @@ impl Client {
             rx,
         )
     }
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_resumable(&self, id: Uuid, saved: bool) {
         let mut view = self.data.write().unwrap();
         let v = Arc::make_mut(&mut view);

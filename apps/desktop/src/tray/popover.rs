@@ -1,0 +1,1598 @@
+//! GPU-rendered menubar / tray popover control center for one-click VPN and tunnel control.
+use super::Destination;
+use crate::{
+    backend::{Action, Client, View},
+    ui::{
+        Page, Telemetry, badge, brand, bytes, col, components, icon, line, mono_font,
+        protocol_icon, row, subtitle, telemetry, text, theme, title,
+    },
+};
+use gpui_kit::{
+    component::input::{Input, InputEvent, InputState},
+    prelude::FluentBuilder as _,
+    *,
+};
+use pagalink_contracts::{Phase, Uuid};
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+pub(crate) const POPOVER_WIDTH: f32 = 360.;
+
+const HEADER_COMPACT_H: f32 = 46.;
+const HEADER_LIVE_H: f32 = 78.;
+const STRIP_H: f32 = 40.;
+const SECTION_H: f32 = 32.;
+const SEARCH_H: f32 = 38.;
+const ALERT_ROW_H: f32 = 30.;
+const FOOTER_H: f32 = 42.;
+const ROW_COMPACT_H: f32 = 38.;
+const ROW_ACTIVE_H: f32 = 48.;
+const LIST_MAX_H: f32 = 288.;
+
+const FILTER_THRESHOLD: usize = 5;
+const SEARCH_BUTTON_THRESHOLD: usize = 6;
+const SEARCH_AUTO_THRESHOLD: usize = 8;
+
+/// Estimate popover height from profile count, state, and alert banners so the
+/// window opens cleanly aligned to whole rows without mid-row clipping.
+pub(crate) fn popover_height(view: &View) -> f32 {
+    let profiles = view.config.profiles.len();
+    let online = view
+        .config
+        .profiles
+        .iter()
+        .filter(|p| view.phase(p.id) == Phase::Ready)
+        .count();
+    let header_h = if online > 0 {
+        HEADER_LIVE_H
+    } else {
+        HEADER_COMPACT_H
+    };
+    let unresolved = view
+        .conflicts
+        .items
+        .iter()
+        .filter(|i| i.selected.is_none())
+        .count();
+    let waiting = view
+        .config
+        .profiles
+        .iter()
+        .any(|p| view.phase(p.id) == Phase::Waiting)
+        || view.node_question.is_some();
+    let alert_count = usize::from(waiting) + usize::from(unresolved > 0);
+    let alert_h = match alert_count {
+        0 => 0.,
+        1 => ALERT_ROW_H + 8.,
+        _ => ALERT_ROW_H * 2. + 6. + 8.,
+    };
+    let section_h = if profiles > 0 { SECTION_H } else { 0. };
+    let search_h = if profiles >= SEARCH_AUTO_THRESHOLD {
+        SEARCH_H
+    } else {
+        0.
+    };
+    let list_h = if profiles == 0 {
+        56.
+    } else {
+        let sum_row_h: f32 = view
+            .config
+            .profiles
+            .iter()
+            .map(|p| {
+                let expanded =
+                    view.phase(p.id) != Phase::Offline || view.approval_notice(p.id).is_some();
+                if expanded {
+                    ROW_ACTIVE_H
+                } else {
+                    ROW_COMPACT_H
+                }
+            })
+            .sum();
+        (sum_row_h + profiles.saturating_sub(1) as f32 + 10.).min(LIST_MAX_H)
+    };
+    // Outer border (2) + header + divider (1) + strip + alerts + section + search + list + bottom gap (10) + footer.
+    (2. + header_h + 1. + STRIP_H + alert_h + section_h + search_h + list_h + 10. + FOOTER_H)
+        .min(540.)
+}
+
+#[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+macro_rules! with_test_id {
+    ($node:expr) => {
+        gpui_kit::test::TestSupportExt::test_support($node)
+    };
+}
+#[cfg(not(any(test, all(feature = "visual-check", debug_assertions))))]
+macro_rules! with_test_id {
+    ($node:expr) => {
+        $node
+    };
+}
+
+enum SubLine {
+    Approval,
+    LiveRates(f64, f64),
+    ConnectedBytes(u64, u64),
+    Phase(&'static str),
+}
+
+fn render_header(
+    online: usize,
+    total: usize,
+    rx_rate: f64,
+    tx_rate: f64,
+    series: Vec<(f64, f64)>,
+    c: theme::Colors,
+) -> Div {
+    let live = online > 0;
+    let right = if live {
+        row()
+            .gap(px(8.))
+            .child(
+                text(
+                    format!("↓ {}", telemetry::format_rate(rx_rate)),
+                    11.,
+                    c.cyan,
+                )
+                .font_family(mono_font()),
+            )
+            .child(
+                text(
+                    format!("↑ {}", telemetry::format_rate(tx_rate)),
+                    11.,
+                    c.violet,
+                )
+                .font_family(mono_font()),
+            )
+    } else {
+        row().child(text(
+            if total == 0 {
+                "未添加"
+            } else {
+                "全部离线"
+            },
+            11.,
+            c.muted,
+        ))
+    };
+
+    col()
+        .flex_none()
+        .h(px(if live {
+            HEADER_LIVE_H
+        } else {
+            HEADER_COMPACT_H
+        }))
+        .px(px(14.))
+        .gap(px(6.))
+        .justify_center()
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(brand(20.))
+                        .child(title("PagaLink", 14., c.ink).font_weight(FontWeight::BOLD))
+                        .child(
+                            badge(
+                                format!("{online}/{total}"),
+                                if live { c.good } else { c.muted },
+                                c.soft(if live { c.good } else { c.muted }),
+                            )
+                            .font_family(mono_font()),
+                        ),
+                )
+                .child(right),
+        )
+        .when(live, |d| d.child(components::sparkline(series, 28., c)))
+}
+
+fn render_alert_banner(
+    id: &'static str,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    c: theme::Colors,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(ALERT_ROW_H))
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(rgb(c.soft(c.warn)))
+        .border_1()
+        .border_color(rgb(c.edge(c.warn)))
+        .child(icon(icon_name, 13., c.warn))
+        .child(text(label, 11.5, c.warn).flex_1().truncate())
+        .child(icon("chevron-right", 13., c.warn))
+}
+
+fn render_row_separator(c: theme::Colors, transparent: bool) -> Div {
+    div().flex_none().h(px(1.)).when(!transparent, |d| {
+        d.mx(px(8.))
+            .bg(theme::rgba_hex(c.line, if c.dark { 0x70 } else { 0x99 }))
+    })
+}
+
+fn render_row_info(
+    id: Uuid,
+    alias: String,
+    protocol_label: &'static str,
+    icon_name: &'static str,
+    color: u32,
+    expanded: bool,
+    sub_line: SubLine,
+    c: theme::Colors,
+) -> Stateful<Div> {
+    let icon_well = if expanded {
+        row()
+            .flex_none()
+            .size(px(24.))
+            .justify_center()
+            .rounded(px(6.))
+            .bg(rgb(c.soft(color)))
+            .border_1()
+            .border_color(rgb(c.edge(color)))
+            .child(icon(icon_name, 13., color))
+    } else {
+        row()
+            .flex_none()
+            .size(px(24.))
+            .justify_center()
+            .rounded(px(6.))
+            .bg(rgb(c.soft(c.muted)))
+            .child(icon(icon_name, 13., c.sub))
+    };
+
+    let body = if expanded {
+        let detail = match sub_line {
+            SubLine::Approval => text("等待确认证书", 10.5, c.warn).truncate(),
+            SubLine::LiveRates(rx, tx) => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .truncate()
+                .child(
+                    text(format!("↓ {}", telemetry::format_rate(rx)), 10.5, c.cyan)
+                        .font_family(mono_font()),
+                )
+                .child(
+                    text(format!("↑ {}", telemetry::format_rate(tx)), 10.5, c.violet)
+                        .font_family(mono_font()),
+                ),
+            SubLine::ConnectedBytes(rx, tx) => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .truncate()
+                .child(text("已连接", 10.5, c.good))
+                .child(text("·", 10.5, c.muted))
+                .child(
+                    text(format!("↓ {} ↑ {}", bytes(rx), bytes(tx)), 10.5, c.sub)
+                        .font_family(mono_font()),
+                ),
+            SubLine::Phase(label) => text(label, 10.5, color).truncate(),
+        };
+        col()
+            .flex_1()
+            .min_w_0()
+            .gap_0()
+            .child(
+                row()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(title(alias, 13., c.ink).truncate())
+                    .child(
+                        text(protocol_label, 10.5, c.sub)
+                            .flex_none()
+                            .font_family(mono_font()),
+                    ),
+            )
+            .child(detail)
+    } else {
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.))
+            .child(title(alias, 13., c.ink).truncate())
+            .child(
+                text(protocol_label, 10.5, c.muted)
+                    .flex_none()
+                    .font_family(mono_font())
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgb(c.card)),
+            )
+    };
+
+    row()
+        .id(SharedString::from(format!("tray-vpn-{id}")))
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .gap(px(8.))
+        .cursor_pointer()
+        .child(icon_well)
+        .child(body)
+}
+
+fn render_install_pill(c: theme::Colors) -> Stateful<Div> {
+    row()
+        .id("tray-install-service")
+        .h(px(24.))
+        .px(px(9.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(rgb(c.soft(c.warn)))
+        .border_1()
+        .border_color(rgb(c.edge(c.warn)))
+        .role(Role::Button)
+        .aria_label("安装网卡组件")
+        .child(text("去安装", 11., c.warn).font_weight(FontWeight::SEMIBOLD))
+}
+
+fn render_footer_item(
+    id: &'static str,
+    name: &'static str,
+    label: &'static str,
+    c: theme::Colors,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(28.))
+        .px(px(8.))
+        .gap(px(5.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(c.elevated)))
+        .role(Role::Button)
+        .aria_label(label)
+        .child(icon(name, 13., c.sub))
+        .child(text(label, 11.5, c.ink))
+}
+
+pub(crate) struct TrayPopover {
+    client: Client,
+    telemetry: Arc<Mutex<Telemetry>>,
+    on_open: Rc<dyn Fn(Destination, &mut App)>,
+    on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    online_only: bool,
+    search_open: bool,
+    search: Option<Entity<InputState>>,
+    _search_sub: Option<Subscription>,
+    _activation: Subscription,
+    _appearance: Subscription,
+}
+
+impl TrayPopover {
+    pub(crate) fn new(
+        client: Client,
+        telemetry: Arc<Mutex<Telemetry>>,
+        on_open: Rc<dyn Fn(Destination, &mut App)>,
+        on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let dismiss = on_close.clone();
+        let _activation = cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                dismiss(window, cx);
+            }
+        });
+        let _appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.client.view().config.appearance == pagalink_contracts::Appearance::Auto {
+                let dark = crate::desktop::is_system_dark(window.appearance());
+                if gpui_kit::component::Theme::global(cx).is_dark() != dark {
+                    crate::desktop::set_theme(dark, cx);
+                }
+                cx.notify();
+            }
+        });
+        let search_open = client.view().config.profiles.len() >= SEARCH_AUTO_THRESHOLD;
+        let mut this = Self {
+            client,
+            telemetry,
+            on_open,
+            on_close,
+            focus,
+            scroll: ScrollHandle::new(),
+            online_only: false,
+            search_open,
+            search: None,
+            _search_sub: None,
+            _activation,
+            _appearance,
+        };
+        if search_open {
+            // Initialize search without stealing initial focus so Escape still dismisses immediately.
+            this.ensure_search(window, cx);
+        }
+        this
+    }
+
+    fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(search) = &self.search {
+            return search.clone();
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选 VPN 名称或协议…"));
+        let sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.search = Some(search.clone());
+        self._search_sub = Some(sub);
+        search
+    }
+
+    fn trigger_open(&self, dest: Destination, w: &mut Window, cx: &mut App) {
+        (self.on_close)(w, cx);
+        (self.on_open)(dest, cx);
+    }
+
+    fn profile_sub_line(&self, v: &View, id: Uuid, approval: bool, phase: Phase) -> SubLine {
+        if approval {
+            return SubLine::Approval;
+        }
+        let (rx_rate, tx_rate) = self
+            .telemetry
+            .lock()
+            .map(|t| t.profile_rates(id))
+            .unwrap_or((0.0, 0.0));
+        if phase == Phase::Ready && (rx_rate > 1.0 || tx_rate > 1.0) {
+            SubLine::LiveRates(rx_rate, tx_rate)
+        } else if let Some(s) = v.sessions.get(&id).filter(|s| s.phase == Phase::Ready)
+            && (s.received > 0 || s.sent > 0)
+        {
+            SubLine::ConnectedBytes(s.received, s.sent)
+        } else {
+            SubLine::Phase(v.phase_label(id))
+        }
+    }
+
+    fn render_vpn_row(
+        &self,
+        v: &View,
+        id: Uuid,
+        alias: String,
+        protocol_label: &'static str,
+        icon_name: &'static str,
+        c: theme::Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let phase = v.phase(id);
+        let has_approval = v.approval_notice(id).is_some();
+        let expanded = phase != Phase::Offline || has_approval;
+        let color = if has_approval { c.warn } else { c.state(phase) };
+        let sub_line = self.profile_sub_line(v, id, has_approval, phase);
+        let version = v.version;
+        let can_connect = v.can_connect(id);
+        let waiting = phase == Phase::Waiting || has_approval;
+        let stopping = phase == Phase::Stopping;
+        let switch_active = phase.active() && !waiting && !stopping;
+        let switch_accent = if phase == Phase::Ready {
+            c.good
+        } else {
+            c.cyan
+        };
+        let aria_label = if waiting {
+            "去验证"
+        } else if stopping {
+            "停止中"
+        } else if phase.active() {
+            "断开"
+        } else {
+            "连接"
+        };
+
+        let info = with_test_id!(render_row_info(
+            id,
+            alias,
+            protocol_label,
+            icon_name,
+            color,
+            expanded,
+            sub_line,
+            c,
+        ))
+        .on_click(cx.listener(move |this, _, w, cx| {
+            this.trigger_open(Destination::Page(Page::Details(id)), w, cx);
+        }));
+
+        row()
+            .flex_none()
+            .w_full()
+            .h(px(if expanded {
+                ROW_ACTIVE_H
+            } else {
+                ROW_COMPACT_H
+            }))
+            .px(px(8.))
+            .gap(px(8.))
+            .rounded(px(7.))
+            .bg(if expanded {
+                rgb(c.soft(color))
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |s| s.bg(rgb(c.elevated)))
+            .child(info)
+            .child(components::compact_switch(
+                cx,
+                c,
+                format!("tray-toggle-{id}"),
+                switch_active,
+                switch_accent,
+                waiting,
+                stopping,
+                aria_label,
+                move |this, w, cx| {
+                    if stopping {
+                        return;
+                    }
+                    if waiting {
+                        this.trigger_open(Destination::Page(Page::Details(id)), w, cx);
+                    } else if phase.active() {
+                        let _ = this.client.send(Action::Stop(id));
+                    } else if can_connect {
+                        let _ = this.client.send(Action::Start {
+                            profile: id,
+                            password: None,
+                            remember: false,
+                        });
+                    } else {
+                        this.trigger_open(Destination::Connect(id, version), w, cx);
+                    }
+                },
+            ))
+    }
+
+    pub(crate) fn render_panel(&self, v: &View, c: theme::Colors, cx: &mut Context<Self>) -> Div {
+        let online = v
+            .config
+            .profiles
+            .iter()
+            .filter(|p| v.phase(p.id) == Phase::Ready)
+            .count();
+        let total = v.config.profiles.len();
+        let unresolved = v
+            .conflicts
+            .items
+            .iter()
+            .filter(|i| i.selected.is_none())
+            .count();
+        let waiting = v
+            .config
+            .profiles
+            .iter()
+            .find(|p| v.phase(p.id) == Phase::Waiting)
+            .map(|p| p.id)
+            .or_else(|| v.node_question.as_ref().map(|q| q.session.profile));
+        let (rx_rate, tx_rate, series) = self
+            .telemetry
+            .lock()
+            .map(|t| {
+                let (rx, tx) = t.total_rates();
+                (rx, tx, t.series())
+            })
+            .unwrap_or((0.0, 0.0, vec![]));
+
+        let header = render_header(online, total, rx_rate, tx_rate, series, c);
+        let global_strip = render_global_strip(v, c, cx);
+
+        let mut alerts = col().flex_none().gap(px(6.)).px(px(12.));
+        let mut has_alert = false;
+        if let Some(id) = waiting {
+            has_alert = true;
+            alerts = alerts.child(
+                with_test_id!(render_alert_banner(
+                    "tray-alert-verify",
+                    "circle-alert",
+                    "有 VPN 等待验证或证书确认",
+                    c,
+                ))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(c.elevated)))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.trigger_open(Destination::Page(Page::Details(id)), w, cx);
+                })),
+            );
+        }
+        if unresolved > 0 {
+            has_alert = true;
+            alerts = alerts.child(
+                with_test_id!(render_alert_banner(
+                    "tray-alert-conflicts",
+                    "route",
+                    format!("有 {unresolved} 项路由冲突待处理"),
+                    c,
+                ))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(c.elevated)))
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.trigger_open(Destination::Conflicts, w, cx);
+                })),
+            );
+        }
+
+        let online_only = self.online_only && online > 0;
+        let query = if self.search_open && total >= SEARCH_BUTTON_THRESHOLD {
+            self.search
+                .as_ref()
+                .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let filtered_profiles: Vec<_> = v
+            .config
+            .profiles
+            .iter()
+            .filter(|p| {
+                if online_only {
+                    let active = v.phase(p.id).active() || v.approval_notice(p.id).is_some();
+                    if !active {
+                        return false;
+                    }
+                }
+                if !query.is_empty() {
+                    let matches = p.alias.to_ascii_lowercase().contains(&query)
+                        || p.protocol.label().to_ascii_lowercase().contains(&query)
+                        || p.gateway.to_ascii_lowercase().contains(&query);
+                    if !matches {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let shown = filtered_profiles.len();
+        let is_filtered = online_only || !query.is_empty();
+
+        let section_bar = (total > 0).then(|| {
+            let section_label = if is_filtered {
+                format!("VPN 连接 · {shown}/{total}")
+            } else {
+                format!("VPN 连接 · {total}")
+            };
+            let filter_btn = |id: &'static str,
+                              label: SharedString,
+                              active: bool,
+                              target_online: bool,
+                              cx: &mut Context<Self>| {
+                with_test_id!(
+                    row()
+                        .id(id)
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(if active {
+                            rgb(c.elevated)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            rgb(c.border_glow)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .child(text(label, 10.5, if active { c.ink } else { c.muted }))
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.online_only = target_online;
+                    cx.notify();
+                }))
+            };
+            row()
+                .flex_none()
+                .h(px(SECTION_H))
+                .px(px(14.))
+                .justify_between()
+                .child(text(section_label, 11., c.muted).font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .when(total >= FILTER_THRESHOLD && online > 0, |r| {
+                            r.child(
+                                row()
+                                    .gap(px(2.))
+                                    .p(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(c.base))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .child(filter_btn(
+                                        "tray-filter-all",
+                                        "全部".into(),
+                                        !online_only,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(filter_btn(
+                                        "tray-filter-online",
+                                        format!("在线 {online}").into(),
+                                        online_only,
+                                        true,
+                                        cx,
+                                    )),
+                            )
+                        })
+                        .when(total >= SEARCH_BUTTON_THRESHOLD, |r| {
+                            let open = self.search_open;
+                            r.child(
+                                with_test_id!(
+                                    row()
+                                        .id("tray-toggle-search")
+                                        .size(px(22.))
+                                        .justify_center()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(if open {
+                                            rgb(c.elevated)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .border_1()
+                                        .border_color(if open {
+                                            rgb(c.border_glow)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(move |s| s.bg(rgb(c.elevated)))
+                                        .role(Role::Button)
+                                        .aria_label("筛选 VPN")
+                                        .child(icon(
+                                            if open { "x" } else { "search" },
+                                            12.,
+                                            if open { c.ink } else { c.sub },
+                                        ))
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        if this.search_open {
+                                            this.search_open = false;
+                                            if let Some(search) = &this.search {
+                                                search.update(cx, |s, cx| s.set_value("", w, cx));
+                                            }
+                                            w.focus(&this.focus, cx);
+                                        } else {
+                                            this.search_open = true;
+                                            let search = this.ensure_search(w, cx);
+                                            search.update(cx, |s, cx| s.focus(w, cx));
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+        });
+
+        let search_bar = (self.search_open && total >= SEARCH_BUTTON_THRESHOLD)
+            .then(|| self.search.clone())
+            .flatten()
+            .map(|search| {
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .pb(px(6.))
+                    .h(px(SEARCH_H))
+                    .child(
+                        Input::new(&search)
+                            .id("tray-search")
+                            .prefix(icon("search", 13., c.sub))
+                            .cleanable(true)
+                            .aria_label("筛选 VPN"),
+                    )
+            });
+
+        let mut list = col()
+            .id("tray-vpn-list")
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(4.))
+            .gap(px(0.));
+        if v.config.profiles.is_empty() {
+            list = list.child(
+                with_test_id!(
+                    row()
+                        .id("tray-add-first")
+                        .h(px(46.))
+                        .justify_center()
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(c.elevated)))
+                        .child(icon("plus", 14., c.cyan))
+                        .child(title("添加第一个 VPN", 13., c.ink))
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.trigger_open(Destination::Page(Page::Edit(None)), w, cx);
+                })),
+            );
+        } else if filtered_profiles.is_empty() {
+            list = list.child(row().h(px(46.)).justify_center().child(text(
+                "没有匹配的 VPN",
+                12.,
+                c.muted,
+            )));
+        } else {
+            let mut prev_expanded = false;
+            for (idx, p) in filtered_profiles.into_iter().enumerate() {
+                let expanded = v.phase(p.id) != Phase::Offline || v.approval_notice(p.id).is_some();
+                if idx > 0 {
+                    list = list.child(render_row_separator(c, prev_expanded || expanded));
+                }
+                list = list.child(self.render_vpn_row(
+                    v,
+                    p.id,
+                    p.alias.clone(),
+                    p.protocol.label(),
+                    protocol_icon(p.protocol),
+                    c,
+                    cx,
+                ));
+                prev_expanded = expanded;
+            }
+        }
+
+        let grouped_list = col()
+            .flex_1()
+            .min_h_0()
+            .mx(px(12.))
+            .mb(px(10.))
+            .rounded(px(10.))
+            .bg(rgb(c.surface_alt))
+            .border_1()
+            .border_color(rgb(c.line))
+            .child(list);
+
+        let footer = row()
+            .flex_none()
+            .h(px(FOOTER_H))
+            .px(px(10.))
+            .gap(px(4.))
+            .rounded_b(px(12.))
+            .bg(rgb(c.rail))
+            .border_t_1()
+            .border_color(rgb(c.line))
+            .child(
+                with_test_id!(render_footer_item(
+                    "tray-open-main",
+                    "layout-dashboard",
+                    "主窗口",
+                    c
+                ))
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.trigger_open(Destination::Main, w, cx);
+                })),
+            )
+            .child(
+                with_test_id!(render_footer_item(
+                    "tray-open-diagnose",
+                    "activity",
+                    "诊断",
+                    c
+                ))
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.trigger_open(Destination::Page(Page::Diagnose), w, cx);
+                })),
+            )
+            .child(
+                with_test_id!(render_footer_item("tray-open-prefs", "settings", "设置", c))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.trigger_open(Destination::Page(Page::Preferences), w, cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                with_test_id!(
+                    row()
+                        .id("tray-quit")
+                        .size(px(28.))
+                        .justify_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(c.soft(c.bad))))
+                        .role(Role::Button)
+                        .aria_label("退出 PagaLink")
+                        .child(icon("power", 13., c.bad))
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    (this.on_close)(w, cx);
+                    this.client.quit();
+                })),
+            );
+
+        col()
+            .w(px(POPOVER_WIDTH))
+            .h_full()
+            .gap(px(0.))
+            .rounded(px(13.))
+            .bg(c.popover_bg())
+            .border_1()
+            .border_color(rgb(c.border_glow))
+            .shadow(c.card_shadow())
+            .child(header)
+            .child(line(c))
+            .child(global_strip)
+            .when(has_alert, |d| d.child(alerts.mb(px(8.))))
+            .when_some(section_bar, |d, bar| d.child(bar))
+            .when_some(search_bar, |d, bar| d.child(bar))
+            .child(grouped_list)
+            .child(footer)
+    }
+}
+
+fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>) -> Div {
+    let strip = row()
+        .flex_none()
+        .h(px(STRIP_H))
+        .px(px(12.))
+        .gap(px(8.))
+        .justify_between();
+    if cfg!(target_os = "macos") {
+        use pagalink_tun::{ServiceState, Status};
+        let ready = v.service == ServiceState::Ready;
+        let enabled = v.config.tunnel_enabled;
+        let fallback = matches!(v.tun, Status::Fallback(_));
+        let full = v.config.tunnel_all && !fallback;
+        let color = match v.tun {
+            Status::Running | Status::Full => c.good,
+            Status::Fallback(_) | Status::Authorizing | Status::Recovering => c.warn,
+            Status::Failed(_) => c.bad,
+            Status::Off if enabled => c.warn,
+            Status::Off => c.muted,
+        };
+        let mode_btn = |id: &'static str,
+                        label: &'static str,
+                        target_all: bool,
+                        cx: &mut Context<TrayPopover>| {
+            let active = full == target_all;
+            with_test_id!(
+                row()
+                    .id(id)
+                    .h(px(20.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(c.elevated)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(c.border_glow)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .child(text(label, 10.5, if active { c.ink } else { c.muted }))
+            )
+            .on_click(cx.listener(move |this, _, _, _| {
+                let view = this.client.view();
+                let mut cfg = view.copy_config();
+                if cfg.tunnel_all != target_all {
+                    cfg.tunnel_all = target_all;
+                    let _ = this.client.send(Action::Save(view.version, cfg));
+                } else if target_all && fallback {
+                    let _ = this.client.send(Action::RetryTunnel);
+                }
+            }))
+        };
+        let left = row()
+            .gap(px(6.))
+            .min_w_0()
+            .child(components::glow_dot(
+                color,
+                matches!(v.tun, Status::Running | Status::Full),
+            ))
+            .child(title("虚拟网卡", 12., c.ink))
+            .child(
+                row()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(c.base))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(mode_btn("tray-tun-split", "仅VPN", false, cx))
+                    .child(mode_btn("tray-tun-all", "全部", true, cx)),
+            );
+        if ready || enabled {
+            return strip.child(left).child(components::compact_switch(
+                cx,
+                c,
+                "tray-toggle-tunnel",
+                enabled,
+                c.good,
+                false,
+                false,
+                if enabled { "停用" } else { "启用" },
+                move |this, _, _| {
+                    let view = this.client.view();
+                    let mut cfg = view.copy_config();
+                    cfg.tunnel_enabled = !cfg.tunnel_enabled;
+                    let _ = this.client.send(Action::Save(view.version, cfg));
+                },
+            ));
+        }
+        return strip
+            .child(left)
+            .child(with_test_id!(render_install_pill(c)).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.trigger_open(Destination::Main, w, cx);
+                },
+            )));
+    }
+
+    let entry = v
+        .config
+        .entries
+        .iter()
+        .find(|e| e.kind.profile().is_none())
+        .cloned();
+    let Some(entry) = entry else {
+        return strip.child(subtitle("本机代理未配置", c));
+    };
+    let active = v.socks.contains_key(&entry.id);
+    let addr = format!("127.0.0.1:{}", entry.port);
+    let entry_id = entry.id;
+    let enabled = entry.enabled;
+    strip
+        .child(
+            row()
+                .gap(px(6.))
+                .min_w_0()
+                .child(components::glow_dot(
+                    if active { c.good } else { c.muted },
+                    active,
+                ))
+                .child(text(addr, 11.5, c.ink).font_family(mono_font())),
+        )
+        .child(components::compact_switch(
+            cx,
+            c,
+            "tray-toggle-socks",
+            enabled,
+            c.good,
+            false,
+            false,
+            if enabled { "停用" } else { "启用" },
+            move |this, _, _| {
+                let view = this.client.view();
+                let mut cfg = view.copy_config();
+                if let Some(e) = cfg.entries.iter_mut().find(|e| e.id == entry_id) {
+                    e.enabled = !enabled;
+                    let _ = this.client.send(Action::Save(view.version, cfg));
+                }
+            },
+        ))
+}
+
+impl Render for TrayPopover {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.client.view();
+        let dark = view
+            .config
+            .appearance
+            .is_dark(crate::desktop::is_system_dark(window.appearance()));
+        let c = theme::Colors::new(dark);
+        let close = self.on_close.clone();
+        div()
+            .id("tray-popover-root")
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if let Some(search) = &this.search
+                        && !search.read(cx).value().is_empty()
+                    {
+                        search.update(cx, |s, cx| s.set_value("", w, cx));
+                        w.focus(&this.focus, cx);
+                        cx.notify();
+                    } else {
+                        close(w, cx);
+                    }
+                }
+            }))
+            .child(self.render_panel(&view, c, cx))
+    }
+}
+
+/// Pure helper used by `--render-check` to snapshot the popover panel inside
+/// the existing preview window with deterministic telemetry.
+#[cfg(all(feature = "visual-check", debug_assertions))]
+pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &mut App) -> Div {
+    let _ = cx;
+    let c = theme::Colors::new(dark);
+    let online = view
+        .config
+        .profiles
+        .iter()
+        .filter(|p| view.phase(p.id) == Phase::Ready)
+        .count();
+    let total = view.config.profiles.len();
+    let unresolved = view
+        .conflicts
+        .items
+        .iter()
+        .filter(|i| i.selected.is_none())
+        .count();
+    let waiting = view
+        .config
+        .profiles
+        .iter()
+        .any(|p| view.phase(p.id) == Phase::Waiting)
+        || view.node_question.is_some();
+    let (rx_rate, tx_rate) = telemetry.total_rates();
+    let series = telemetry.series();
+
+    let header = render_header(online, total, rx_rate, tx_rate, series, c);
+
+    let global_strip = {
+        let strip = row()
+            .flex_none()
+            .h(px(STRIP_H))
+            .px(px(12.))
+            .gap(px(8.))
+            .justify_between();
+        if cfg!(target_os = "macos") {
+            use pagalink_tun::{ServiceState, Status};
+            let ready = view.service == ServiceState::Ready;
+            let enabled = view.config.tunnel_enabled;
+            let fallback = matches!(view.tun, Status::Fallback(_));
+            let full = view.config.tunnel_all && !fallback;
+            let color = match view.tun {
+                Status::Running | Status::Full => c.good,
+                Status::Fallback(_) | Status::Authorizing | Status::Recovering => c.warn,
+                Status::Failed(_) => c.bad,
+                Status::Off if enabled => c.warn,
+                Status::Off => c.muted,
+            };
+            let mode_chip = |label: &'static str, active: bool| {
+                row()
+                    .h(px(20.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .bg(if active {
+                        rgb(c.elevated)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(c.border_glow)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .child(text(label, 10.5, if active { c.ink } else { c.muted }))
+            };
+            let left = row()
+                .gap(px(6.))
+                .min_w_0()
+                .child(components::glow_dot(
+                    color,
+                    matches!(view.tun, Status::Running | Status::Full),
+                ))
+                .child(title("虚拟网卡", 12., c.ink))
+                .child(
+                    row()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(c.base))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(mode_chip("仅VPN", !full))
+                        .child(mode_chip("全部", full)),
+                );
+            if ready || enabled {
+                strip.child(left).child(components::compact_switch_visual(
+                    c, enabled, c.good, false, false,
+                ))
+            } else {
+                strip.child(left).child(render_install_pill(c))
+            }
+        } else {
+            let entry = view
+                .config
+                .entries
+                .iter()
+                .find(|e| e.kind.profile().is_none());
+            if let Some(entry) = entry {
+                let active = view.socks.contains_key(&entry.id);
+                strip
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(components::glow_dot(
+                                if active { c.good } else { c.muted },
+                                active,
+                            ))
+                            .child(
+                                text(format!("127.0.0.1:{}", entry.port), 11.5, c.ink)
+                                    .font_family(mono_font()),
+                            ),
+                    )
+                    .child(components::compact_switch_visual(
+                        c,
+                        entry.enabled,
+                        c.good,
+                        false,
+                        false,
+                    ))
+            } else {
+                strip.child(subtitle("本机代理未配置", c))
+            }
+        }
+    };
+
+    let mut alerts = col().flex_none().gap(px(6.)).px(px(12.));
+    let mut has_alert = false;
+    if waiting {
+        has_alert = true;
+        alerts = alerts.child(render_alert_banner(
+            "tray-alert-verify",
+            "circle-alert",
+            "有 VPN 等待验证或证书确认",
+            c,
+        ));
+    }
+    if unresolved > 0 {
+        has_alert = true;
+        alerts = alerts.child(render_alert_banner(
+            "tray-alert-conflicts",
+            "route",
+            format!("有 {unresolved} 项路由冲突待处理"),
+            c,
+        ));
+    }
+
+    let section_bar = (total > 0).then(|| {
+        let filter_chip = |label: SharedString, active: bool| {
+            row()
+                .h(px(20.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .bg(if active {
+                    rgb(c.elevated)
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if active {
+                    rgb(c.border_glow)
+                } else {
+                    rgba(0x00000000)
+                })
+                .child(text(label, 10.5, if active { c.ink } else { c.muted }))
+        };
+        row()
+            .flex_none()
+            .h(px(SECTION_H))
+            .px(px(14.))
+            .justify_between()
+            .child(
+                text(format!("VPN 连接 · {total}"), 11., c.muted).font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .when(total >= FILTER_THRESHOLD && online > 0, |r| {
+                        r.child(
+                            row()
+                                .gap(px(2.))
+                                .p(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgb(c.base))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .child(filter_chip("全部".into(), true))
+                                .child(filter_chip(format!("在线 {online}").into(), false)),
+                        )
+                    })
+                    .when(total >= SEARCH_BUTTON_THRESHOLD, |r| {
+                        r.child(
+                            row()
+                                .size(px(22.))
+                                .justify_center()
+                                .rounded(px(6.))
+                                .child(icon("search", 12., c.sub)),
+                        )
+                    }),
+            )
+    });
+
+    let mut list = col().flex_1().min_h_0().p(px(4.)).gap(px(0.));
+    let mut prev_expanded = false;
+    for (idx, p) in view.config.profiles.iter().enumerate() {
+        let phase = view.phase(p.id);
+        let has_approval = view.approval_notice(p.id).is_some();
+        let expanded = phase != Phase::Offline || has_approval;
+        let color = if has_approval { c.warn } else { c.state(phase) };
+        let (prx, ptx) = telemetry.profile_rates(p.id);
+        let sub_line = if has_approval {
+            SubLine::Approval
+        } else if phase == Phase::Ready && (prx > 1.0 || ptx > 1.0) {
+            SubLine::LiveRates(prx, ptx)
+        } else if let Some(s) = view.sessions.get(&p.id).filter(|s| s.phase == Phase::Ready)
+            && (s.received > 0 || s.sent > 0)
+        {
+            SubLine::ConnectedBytes(s.received, s.sent)
+        } else {
+            SubLine::Phase(view.phase_label(p.id))
+        };
+        let waiting = phase == Phase::Waiting || has_approval;
+        let stopping = phase == Phase::Stopping;
+        let switch_active = phase.active() && !waiting && !stopping;
+        let switch_accent = if phase == Phase::Ready {
+            c.good
+        } else {
+            c.cyan
+        };
+        if idx > 0 {
+            list = list.child(render_row_separator(c, prev_expanded || expanded));
+        }
+        list = list.child(
+            row()
+                .flex_none()
+                .w_full()
+                .h(px(if expanded {
+                    ROW_ACTIVE_H
+                } else {
+                    ROW_COMPACT_H
+                }))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(7.))
+                .bg(if expanded {
+                    rgb(c.soft(color))
+                } else {
+                    rgba(0x00000000)
+                })
+                .child(render_row_info(
+                    p.id,
+                    p.alias.clone(),
+                    p.protocol.label(),
+                    protocol_icon(p.protocol),
+                    color,
+                    expanded,
+                    sub_line,
+                    c,
+                ))
+                .child(components::compact_switch_visual(
+                    c,
+                    switch_active,
+                    switch_accent,
+                    waiting,
+                    stopping,
+                )),
+        );
+        prev_expanded = expanded;
+    }
+
+    let grouped_list = col()
+        .flex_1()
+        .min_h_0()
+        .mx(px(12.))
+        .mb(px(10.))
+        .rounded(px(10.))
+        .bg(rgb(c.surface_alt))
+        .border_1()
+        .border_color(rgb(c.line))
+        .child(list);
+
+    let footer = row()
+        .flex_none()
+        .h(px(FOOTER_H))
+        .px(px(10.))
+        .gap(px(4.))
+        .rounded_b(px(12.))
+        .bg(rgb(c.rail))
+        .border_t_1()
+        .border_color(rgb(c.line))
+        .child(render_footer_item(
+            "tray-open-main",
+            "layout-dashboard",
+            "主窗口",
+            c,
+        ))
+        .child(render_footer_item(
+            "tray-open-diagnose",
+            "activity",
+            "诊断",
+            c,
+        ))
+        .child(render_footer_item("tray-open-prefs", "settings", "设置", c))
+        .child(div().flex_1())
+        .child(
+            row()
+                .size(px(28.))
+                .justify_center()
+                .rounded(px(7.))
+                .child(icon("power", 13., c.bad)),
+        );
+
+    col()
+        .w(px(POPOVER_WIDTH))
+        .h_full()
+        .gap(px(0.))
+        .rounded(px(13.))
+        .bg(rgb(c.card))
+        .border_1()
+        .border_color(rgb(c.border_glow))
+        .shadow(c.card_shadow())
+        .child(header)
+        .child(line(c))
+        .child(global_strip)
+        .when(has_alert, |d| d.child(alerts.mb(px(8.))))
+        .when_some(section_bar, |d, bar| d.child(bar))
+        .child(grouped_list)
+        .child(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{POPOVER_WIDTH, TrayPopover, popover_height};
+    use crate::{
+        backend::{Action, Client, ready_status},
+        ui::Telemetry,
+    };
+    use gpui_kit::{
+        AppContext, SharedString, TestAppContext, base::Root, px, size, test::TestWindowExt,
+    };
+    use pagalink_contracts::{Profile, Settings};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    #[gpui_kit::test]
+    fn popover_toggles_vpns_jumps_to_conflicts_and_closes_on_escape(cx: &mut TestAppContext) {
+        let mut cfg = Settings::default();
+        let [a, b] = crate::desktop::demo(&mut cfg);
+        cfg.tunnel_enabled = cfg!(target_os = "macos");
+        let (client, rx) = Client::for_test(cfg);
+        client.test_status(ready_status(a, 1, vec![]));
+        client.test_resumable(b, true);
+
+        let opened = Rc::new(RefCell::new(None));
+        let closed = Rc::new(Cell::new(0usize));
+        let opened_ref = opened.clone();
+        let closed_ref = closed.clone();
+
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(380.)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    Telemetry::shared(),
+                    Rc::new(move |dest, _| {
+                        *opened_ref.borrow_mut() = Some(dest);
+                    }),
+                    Rc::new(move |_, _| {
+                        closed_ref.set(closed_ref.get() + 1);
+                    }),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("tray-toggle-{a}")), cx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Stop(id)) if id == a));
+
+            w.click(SharedString::from(format!("tray-toggle-{b}")), cx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::Start { profile, password: None, .. }) if profile == b
+            ));
+
+            w.press("escape", cx);
+            assert_eq!(closed.get(), 1);
+        })
+        .unwrap();
+        assert!(opened.borrow().is_none());
+    }
+
+    #[gpui_kit::test]
+    fn popover_handles_many_vpns_filtering_and_exact_height(cx: &mut TestAppContext) {
+        let mut cfg = Settings::default();
+        for i in 0..8 {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("节点 {i}");
+            cfg.profiles.push(p);
+        }
+        crate::backend::prepare_entries(&mut cfg);
+        let online_ids = [cfg.profiles[0].id, cfg.profiles[1].id];
+        let offline_id = cfg.profiles[2].id;
+        let (client, _rx) = Client::for_test(cfg);
+        let offline_h = popover_height(&client.view());
+        for id in online_ids {
+            client.test_status(ready_status(id, 1, vec![]));
+        }
+        let online_h = popover_height(&client.view());
+        assert!(
+            online_h > offline_h,
+            "online={online_h} offline={offline_h}"
+        );
+        assert!(online_h <= 540., "online_h={online_h}");
+
+        let closed = Rc::new(Cell::new(0usize));
+        let closed_ref = closed.clone();
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(online_h)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    Telemetry::shared(),
+                    Rc::new(|_, _| {}),
+                    Rc::new(move |_, _| {
+                        closed_ref.set(closed_ref.get() + 1);
+                    }),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{}", online_ids[0])))
+                    .is_some()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{offline_id}")))
+                    .is_some()
+            );
+
+            w.click("tray-filter-online", cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{}", online_ids[0])))
+                    .is_some()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{offline_id}")))
+                    .is_none()
+            );
+
+            w.click("tray-filter-all", cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{offline_id}")))
+                    .is_some()
+            );
+
+            w.press("escape", cx);
+            assert_eq!(closed.get(), 1);
+        })
+        .unwrap();
+    }
+}

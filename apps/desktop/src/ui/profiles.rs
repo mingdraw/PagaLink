@@ -215,7 +215,7 @@ impl Dashboard {
                 .children(Protocol::SUPPORTED.chunks(3).map(|group| {
                     row()
                         .flex_1()
-                        .min_w(px(388.))
+                        .min_w(px(408.))
                         .gap(px(8.))
                         .children(group.iter().map(|&p| {
                             btn(
@@ -230,15 +230,15 @@ impl Dashboard {
                         }))
                 }));
         let capabilities = self.protocol.plugin().capabilities;
+        let viewport_h = f32::from(window.viewport_size().height);
+        let compact = (520.0..660.0).contains(&viewport_h);
         let mut form = card(c)
-            .when(window.viewport_size().height < px(660.), |form| {
-                form.gap(px(8.)).py(px(12.))
-            })
+            .when(compact, |form| form.gap(px(7.)).py(px(10.)).px(px(14.)))
             .child(self.input("VPN 名称", &self.fields[0], c).w_full())
             .child(
                 col()
-                    .gap(px(6.))
-                    .child(title("VPN 类型", 13., c.ink))
+                    .gap(px(5.))
+                    .child(title("VPN 类型", 12.5, c.ink))
                     .child(radios),
             )
             .child(self.protocol_fields(c, cx))
@@ -290,19 +290,36 @@ impl Dashboard {
             move |s, w, cx| s.submit_profile(id, w, cx),
         );
         col()
-            .child(header(
-                if id.is_some() {
-                    "编辑连接"
-                } else {
-                    "添加 VPN"
-                },
-                if id.is_some_and(|id| v.phase(id).active()) {
-                    "仅修改空闲保活可保持连接。修改其他资料会先断开当前会话。"
-                } else {
-                    "保存后点击「连接」完成认证。每个 VPN 独立运行，同类型的连接也可以同时在线。"
-                },
-                c,
-            ))
+            .when(compact, |d| d.gap(px(6.)))
+            .child(
+                col()
+                    .gap(px(if compact { 1. } else { 2. }))
+                    .child(
+                        title(
+                            if id.is_some() {
+                                "编辑连接"
+                            } else {
+                                "添加 VPN"
+                            },
+                            if compact { 18. } else { 22. },
+                            c.ink,
+                        )
+                        .font_weight(FontWeight::BOLD)
+                        .truncate(),
+                    )
+                    .child(
+                        text(
+                            if id.is_some_and(|id| v.phase(id).active()) {
+                                "仅修改空闲保活可保持连接。修改其他资料会先断开当前会话。"
+                            } else {
+                                "保存后点击「连接」完成认证。每个 VPN 独立运行，同类型的连接也可以同时在线。"
+                            },
+                            if compact { 12. } else { 12.5 },
+                            c.sub,
+                        )
+                        .when(compact, |d| d.truncate()),
+                    ),
+            )
             .child(form.child(line(c)).child(actions))
     }
     #[cfg(all(feature = "visual-check", debug_assertions))]
@@ -569,120 +586,124 @@ impl Dashboard {
                 "默认保存此 VPN 的登录账号，下次连接时自动填入。",
             ),
         };
-        col()
-            .child(header(heading,description,c))
-            .child(
-                card(c)
-                    .gap(px(13.))
-                    .child(
-                        row().child(profile_icon(p, c)).child(
-                            col()
-                                .gap_0()
-                                .child(title(p.alias.clone(), 18., c.ink))
-                                .child(subtitle(info, c)),
-                        ),
-                    )
-                    .child(line(c))
-                    .when(capabilities.probe == GatewayProbe::LoginMethods, |form| form.child(self.selected_realm(p, c, cx)))
-                    .when(!p.protocol.uses_key(),|f|f.child(self.input("登录账号",&self.fields[0],c)))
-                    .when(p.protocol.uses_key(), |f|f.child(row()
-                        .child(subtitle(connection::identity_label(p.protocol),c))
-                        .child(title(p.username.clone(),14.,c.ink).min_w_0().truncate())))
-                    .when(matches!(p.protocol,Protocol::FortiClient|Protocol::AnyConnect) && !p.realm.is_empty(), |f| f.child(row()
-                        .child(subtitle(if p.protocol == Protocol::AnyConnect {"用户组"} else {"认证域"},c))
-                        .child(title(p.realm.clone(),14.,c.ink).min_w_0().truncate())))
-                    .when(email_with_domain, |form| form.child(text(
-                        format!("账号中已有 @，登录时仍会追加所选认证域的后缀 @{suffix}。"),13.,c.warn)))
-                    .child(
-                        self.labeled_input(
-                            if p.protocol.uses_key() {p.protocol.secret_label()} else {"VPN 登录密码"},
-                            &self.fields[1],
-                            Input::new(&self.fields[1])
-                                .id("login-password")
-                                .mask_toggle(),
-                            c,
-                        ),
-                    )
-                    .when(switched, |form| {
-                        form.child(text(
-                            "更换账号或认证域后会清除旧凭据、手动路由与路由偏好，并停用该 VPN 的固定映射。",
-                            13.,
-                            c.warn,
-                        ))
-                    })
-                    .when(node && !v.temporary, |form| {
-                        form.child(subtitle("登录成功后自动加密保存设备身份，下次连接时直接复用。可在「设置与日志」移除。", c))
-                    })
-                    .when(!v.temporary && !node, |form| {
-                        form.child(row().child(btn(
-                            cx,
-                            c,
-                            "remember",
-                            if self.remember {
-                                "square-check"
-                            } else {
-                                "square"
-                            },
-                            if relay {"记住访问令牌"} else {"记住密码"},
-                            Style::Link,
-                            move |s, _, _| {
-                                s.remember = !s.remember;
-                                if !capabilities.resume && !s.remember { s.auto_connect = false; }
-                            },
-                        )).child(btn(
-                            cx, c, "auto-connect",
-                            if self.auto_connect { "square-check" } else { "square" },
-                            "自动连接", Style::Link, move |s, _, _| {
-                                s.auto_connect = !s.auto_connect;
-                                if !capabilities.resume && s.auto_connect { s.remember = true; }
-                            },
-                        ))).child(subtitle(if relay {
-                            "开启自动连接后会保存访问令牌。每次连接都核对证书指纹，并尝试访问指定的验证目标。"
-                        } else if !capabilities.resume {
-                            "自动连接会记住密码。下次点击连接时自动登录，仍需完成网关要求的验证。"
-                        } else if once {
-                            "此证书仅本次信任，无法保存会话。下次连接仍需确认证书。"
+        components::sheet_frame(
+            heading,
+            description,
+            c.cyan,
+            c,
+            col()
+                .gap(px(13.))
+                .child(
+                    row().child(profile_icon(p, c)).child(
+                        col()
+                            .gap_0()
+                            .child(title(p.alias.clone(), 17., c.ink))
+                            .child(subtitle(info, c).font_family(mono_font())),
+                    ),
+                )
+                .child(line(c))
+                .when(capabilities.probe == GatewayProbe::LoginMethods, |form| form.child(self.selected_realm(p, c, cx)))
+                .when(!p.protocol.uses_key(),|f|f.child(self.input("登录账号",&self.fields[0],c)))
+                .when(p.protocol.uses_key(), |f|f.child(row()
+                    .child(subtitle(connection::identity_label(p.protocol),c))
+                    .child(title(p.username.clone(),14.,c.ink).font_family(mono_font()).min_w_0().truncate())))
+                .when(matches!(p.protocol,Protocol::FortiClient|Protocol::AnyConnect) && !p.realm.is_empty(), |f| f.child(row()
+                    .child(subtitle(if p.protocol == Protocol::AnyConnect {"用户组"} else {"认证域"},c))
+                    .child(title(p.realm.clone(),14.,c.ink).min_w_0().truncate())))
+                .when(email_with_domain, |form| form.child(text(
+                    format!("账号中已有 @，登录时仍会追加所选认证域的后缀 @{suffix}。"),13.,c.warn)))
+                .child(
+                    self.labeled_input(
+                        if p.protocol.uses_key() {p.protocol.secret_label()} else {"VPN 登录密码"},
+                        &self.fields[1],
+                        Input::new(&self.fields[1])
+                            .id("login-password")
+                            .mask_toggle(),
+                        c,
+                    ),
+                )
+                .when(switched, |form| {
+                    form.child(text(
+                        "更换账号或认证域后会清除旧凭据、手动路由与路由偏好，并停用该 VPN 的固定映射。",
+                        13.,
+                        c.warn,
+                    ))
+                })
+                .when(node && !v.temporary, |form| {
+                    form.child(subtitle("登录成功后自动加密保存设备身份，下次连接时直接复用。可在「设置与日志」移除。", c))
+                })
+                .when(!v.temporary && !node, |form| {
+                    form.child(row().child(btn(
+                        cx,
+                        c,
+                        "remember",
+                        if self.remember {
+                            "square-check"
                         } else {
-                            "加密保存会话和网关的终端识别信息。下次先恢复会话，网关要求验证时再提示。"
-                        }, c))
-                    })
-                    .child(form_actions(
-                        cx, c, Page::Details(id), "cancel-login", ("login", "power", "登录并连接"),
-                        move |s, w, cx| s.submit_login(id, w, cx),
-                    )),
-            )
+                            "square"
+                        },
+                        if relay {"记住访问令牌"} else {"记住密码"},
+                        Style::Link,
+                        move |s, _, _| {
+                            s.remember = !s.remember;
+                            if !capabilities.resume && !s.remember { s.auto_connect = false; }
+                        },
+                    )).child(btn(
+                        cx, c, "auto-connect",
+                        if self.auto_connect { "square-check" } else { "square" },
+                        "自动连接", Style::Link, move |s, _, _| {
+                            s.auto_connect = !s.auto_connect;
+                            if !capabilities.resume && s.auto_connect { s.remember = true; }
+                        },
+                    ))).child(subtitle(if relay {
+                        "开启自动连接后会保存访问令牌。每次连接都核对证书指纹，并尝试访问指定的验证目标。"
+                    } else if !capabilities.resume {
+                        "自动连接会记住密码。下次点击连接时自动登录，仍需完成网关要求的验证。"
+                    } else if once {
+                        "此证书仅本次信任，无法保存会话。下次连接仍需确认证书。"
+                    } else {
+                        "加密保存会话和网关的终端识别信息。下次先恢复会话，网关要求验证时再提示。"
+                    }, c))
+                })
+                .child(form_actions(
+                    cx, c, Page::Details(id), "cancel-login", ("login", "power", "登录并连接"),
+                    move |s, w, cx| s.submit_login(id, w, cx),
+                )),
+        )
     }
     pub(super) fn delete(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
         let name = v.profile(id).map_or("", |p| &p.alias);
-        col()
-            .child(header("删除连接", format!("确认删除「{name}」？"), c))
-            .child(
-                card(c)
-                    .child(text(
-                        "将断开此 VPN，移除相关路由、TCP 映射和保存的登录凭据。其他 VPN 保持运行。",
-                        14.,
-                        c.ink,
-                    ))
-                    .child(
-                        cancel_row(cx, c, "cancel-delete", Page::Details(id)).child(btn(
-                            cx,
-                            c,
-                            "delete",
-                            "trash",
-                            "确认删除",
-                            Style::Danger,
-                            move |s, _, _| {
-                                let mut config = s.client.view().copy_config();
-                                config.profiles.retain(|p| p.id != id);
-                                config.idle_targets.remove(&id);
-                                config.entries.retain(|e| e.kind.profile() != Some(id));
-                                config.rules.retain(|r| r.profile != id);
-                                s.selected.remove(&id);
-                                s.save(config, Page::Home);
-                            },
-                        )),
-                    ),
-            )
+        components::sheet_frame(
+            "删除连接",
+            format!("确认删除「{name}」？"),
+            c.bad,
+            c,
+            col()
+                .child(text(
+                    "将断开此 VPN，移除相关路由、TCP 映射和保存的登录凭据。其他 VPN 保持运行。",
+                    14.,
+                    c.ink,
+                ))
+                .child(
+                    cancel_row(cx, c, "cancel-delete", Page::Details(id)).child(btn(
+                        cx,
+                        c,
+                        "delete",
+                        "trash",
+                        "确认删除",
+                        Style::Danger,
+                        move |s, _, _| {
+                            let mut config = s.client.view().copy_config();
+                            config.profiles.retain(|p| p.id != id);
+                            config.idle_targets.remove(&id);
+                            config.entries.retain(|e| e.kind.profile() != Some(id));
+                            config.rules.retain(|r| r.profile != id);
+                            s.selected.remove(&id);
+                            s.save(config, Page::Home);
+                        },
+                    )),
+                ),
+        )
     }
     pub(super) fn details(
         &mut self,
@@ -698,76 +719,193 @@ impl Dashboard {
         let state = v.sessions.get(&id);
         let phase = v.phase(id);
         let info = connection::connection_info(p);
+        let back_node = row().id("back-overview");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let back_node = gpui_kit::test::TestSupportExt::test_support(back_node);
+        let back_chip = back_node
+            .flex_none()
+            .h(px(22.))
+            .px(px(7.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(c.tint)))
+            .role(Role::Button)
+            .aria_label("连接概览")
+            .child(icon("chevron-left", 12., c.cyan))
+            .child(text("连接概览", 11.5, c.cyan).font_weight(FontWeight::MEDIUM))
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.go(Page::Home, w, cx);
+                cx.notify();
+            }));
         let mut panel = col().child(
-            row()
-                .child(profile_icon(p, c))
-                .child(header(p.alias.clone(), info, c))
-                .child(btn(
-                    cx,
-                    c,
-                    "edit",
-                    "pencil",
-                    "编辑",
-                    Style::Normal,
-                    move |s, w, cx| s.go(Page::Edit(Some(id)), w, cx),
+            col()
+                .gap(px(6.))
+                .child(row().flex_wrap().gap(px(6.)).child(back_chip).when(
+                    v.config.profiles.len() > 1,
+                    |r| {
+                        r.child(div().w(px(1.)).h(px(12.)).bg(rgb(c.line)))
+                            .children(v.config.profiles.iter().map(|item| {
+                                let pid = item.id;
+                                let active = pid == id;
+                                let p_phase = v.phase(pid);
+                                let p_color = if v.approval_notice(pid).is_some() {
+                                    c.warn
+                                } else {
+                                    c.state(p_phase)
+                                };
+                                row()
+                                    .id(SharedString::from(format!("switch-vpn-{pid}")))
+                                    .flex_none()
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .gap(px(5.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(rgb(if active { c.edge(c.blue) } else { c.line }))
+                                    .bg(rgb(if active { c.tint } else { c.surface_alt }))
+                                    .hover(move |s| {
+                                        s.bg(rgb(if active { c.tint } else { c.elevated }))
+                                    })
+                                    .role(Role::Button)
+                                    .aria_label(item.alias.clone())
+                                    .child(components::glow_dot(p_color, p_phase == Phase::Ready))
+                                    .child(
+                                        text(
+                                            item.alias.clone(),
+                                            11.5,
+                                            if active { c.ink } else { c.sub },
+                                        )
+                                        .font_weight(
+                                            if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            },
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        if pid != id {
+                                            s.go(Page::Details(pid), w, cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                            }))
+                    },
                 ))
-                .child(btn(
-                    cx,
-                    c,
-                    "connect",
-                    "power",
-                    if matches!(phase, Phase::Ready | Phase::Degraded) {
-                        "断开连接"
-                    } else if phase.active() {
-                        "取消连接"
-                    } else {
-                        "连接"
-                    },
-                    if phase.active() {
-                        Style::Normal
-                    } else {
-                        Style::Primary
-                    },
-                    move |s, w, cx| {
-                        if phase.active() {
-                            s.send(Action::Stop(id));
-                        } else {
-                            s.login_check = None;
-                            s.connect(id, w, cx);
-                        }
-                    },
-                )),
+                .child(
+                    row()
+                        .child(profile_icon(p, c))
+                        .child(header(p.alias.clone(), info, c))
+                        .child(btn(
+                            cx,
+                            c,
+                            "edit",
+                            "pencil",
+                            "编辑",
+                            Style::Normal,
+                            move |s, w, cx| s.go(Page::Edit(Some(id)), w, cx),
+                        ))
+                        .child(btn(
+                            cx,
+                            c,
+                            "connect",
+                            "power",
+                            if matches!(phase, Phase::Ready | Phase::Degraded) {
+                                "断开连接"
+                            } else if phase.active() {
+                                "取消连接"
+                            } else {
+                                "连接"
+                            },
+                            if phase.active() {
+                                Style::Normal
+                            } else {
+                                Style::Primary
+                            },
+                            move |s, w, cx| {
+                                if phase.active() {
+                                    s.send(Action::Stop(id));
+                                } else {
+                                    s.login_check = None;
+                                    s.connect(id, w, cx);
+                                }
+                            },
+                        )),
+                ),
         );
-        let mut status = card(c).gap(px(10.));
+        let mut status = col().gap(px(10.));
         let mut state_line = row().flex_wrap().child(status_badge(v, id, c));
         if let Some(s) = state {
             if let Some(start) = s.since {
                 let seconds = start.elapsed().as_secs();
                 state_line = state_line.child(
-                    row().gap(px(4.)).child(icon("clock", 13., c.sub)).child(
-                        subtitle(
-                            format!(
-                                "{:02}:{:02}:{:02}",
-                                seconds / 3600,
-                                seconds / 60 % 60,
-                                seconds % 60
-                            ),
-                            c,
-                        )
-                        .font_family(mono_font()),
-                    ),
+                    row()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(c.surface_alt))
+                        .child(icon("clock", 12., c.cyan))
+                        .child(
+                            subtitle(
+                                format!(
+                                    "{:02}:{:02}:{:02}",
+                                    seconds / 3600,
+                                    seconds / 60 % 60,
+                                    seconds % 60
+                                ),
+                                c,
+                            )
+                            .font_family(mono_font()),
+                        ),
                 );
             }
             if s.attempts > 0 {
                 state_line = state_line.child(subtitle(format!("重连 {} 次", s.attempts), c));
             }
+            let (rx_rate, tx_rate) = self
+                .telemetry
+                .lock()
+                .map(|t| t.profile_rates(id))
+                .unwrap_or((0.0, 0.0));
             state_line = state_line
                 .child(div().flex_1())
-                .child(subtitle(format!("{} 个活动连接", s.flows), c))
-                .child(icon("arrow-up-right", 14., c.sub))
-                .child(title(bytes(s.sent), 13., c.ink))
-                .child(icon("arrow-down-left", 14., c.sub))
-                .child(title(bytes(s.received), 13., c.ink));
+                .child(
+                    badge(format!("{} 活动连接", s.flows), c.sub, c.surface_alt)
+                        .font_family(mono_font()),
+                )
+                .child(icon("arrow-up-right", 13.5, c.violet))
+                .child(
+                    title(
+                        if tx_rate > 1.0 {
+                            format!("{} ({})", bytes(s.sent), telemetry::format_rate(tx_rate))
+                        } else {
+                            bytes(s.sent)
+                        },
+                        12.5,
+                        c.ink,
+                    )
+                    .font_family(mono_font()),
+                )
+                .child(icon("arrow-down-left", 13.5, c.cyan))
+                .child(
+                    title(
+                        if rx_rate > 1.0 {
+                            format!(
+                                "{} ({})",
+                                bytes(s.received),
+                                telemetry::format_rate(rx_rate)
+                            )
+                        } else {
+                            bytes(s.received)
+                        },
+                        12.5,
+                        c.ink,
+                    )
+                    .font_family(mono_font()),
+                );
         }
         status = status.child(state_line).child(line(c));
         let can_inspect = p.gateway_probe() != GatewayProbe::None && !phase.active();
@@ -1021,7 +1159,23 @@ impl Dashboard {
         } else {
             self.challenge = None;
         }
-        panel = panel.child(status);
+        let border = match phase {
+            Phase::Ready => c.edge(c.good),
+            Phase::Failed | Phase::ForcedOffline | Phase::Unsupported => c.edge(c.bad),
+            _ => c.line,
+        };
+        let status_py = if w.viewport_size().height <= px(620.) {
+            12.
+        } else {
+            18.
+        };
+        panel = panel.child(
+            card(c)
+                .border_color(rgb(border))
+                .p_0()
+                .gap_0()
+                .child(status.px(px(18.)).py(px(status_py))),
+        );
         if self.login_check.is_some() {
             panel = panel.child(self.methods_panel(p, v, c, cx));
         }

@@ -93,13 +93,15 @@ impl<'a> Span<'a> {
 
 pub(super) fn route_header(c: Colors, source_width: f32) -> Div {
     row()
-        .bg(rgb(c.base))
-        .h(px(30.))
-        .px(px(10.))
-        .rounded(px(6.))
-        .child(title("目标地址", 12., c.sub).flex_1())
-        .child(title("端口", 12., c.sub).w(px(84.)))
-        .child(title("来源", 12., c.sub).w(px(source_width)))
+        .bg(rgb(c.surface_alt))
+        .border_1()
+        .border_color(rgb(c.line))
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .child(title("目标地址", 11.5, c.muted).flex_1())
+        .child(title("端口", 11.5, c.muted).w(px(88.)))
+        .child(title("来源", 11.5, c.muted).w(px(source_width)))
 }
 
 pub(super) fn route_row(
@@ -114,23 +116,37 @@ pub(super) fn route_row(
     let (label, tint) = source;
     row()
         .id(SharedString::from(id))
-        .px(px(10.))
+        .px(px(12.))
         .border_b_1()
         .border_color(rgb(c.line))
-        .hover(move |s| s.bg(rgb(c.base)))
+        .hover(move |s| s.bg(rgb(c.surface_alt)))
         .child(
             row()
                 .flex_1()
                 .min_w_0()
                 .gap(px(7.))
-                .child(icon(if is_ip { "server" } else { "globe" }, 14., c.sub))
-                .child(text(target, 13., c.ink).min_w_0().truncate()),
+                .child(icon(
+                    if is_ip { "server" } else { "globe" },
+                    13.5,
+                    if is_ip { c.violet } else { c.cyan },
+                ))
+                .child(
+                    text(target, 12.5, c.ink)
+                        .font_family(mono_font())
+                        .min_w_0()
+                        .truncate(),
+                ),
         )
-        .child(text(ports, 13., c.ink).w(px(84.)).truncate())
+        .child(
+            text(ports, 12., c.sub)
+                .font_family(mono_font())
+                .w(px(88.))
+                .truncate(),
+        )
         .child(
             row()
                 .w(px(source_width))
-                .child(badge(label, tint, c.soft(tint)).py(px(1.)).px(px(6.))),
+                .child(badge(label, tint, c.soft(tint)).py(px(1.)).px(px(7.))),
         )
 }
 
@@ -465,7 +481,7 @@ impl Dashboard {
             },
         )
         .gap(px(2.));
-        let mut table = card(c).gap(px(12.)).child(
+        let mut table = card(c).gap(px(8.)).p(px(14.)).child(
             row()
                 .child(
                     div().min_w_0().flex_1().child(
@@ -558,7 +574,7 @@ impl Dashboard {
                     Entry::Preferred(i) => preferences::saved_row(&v.config.rules[i], v, c, cx),
                     Entry::Online(..) => continue,
                 };
-                table = table.child(line(c)).child(item);
+                table = table.child(item);
             }
             return panel.child(table);
         }

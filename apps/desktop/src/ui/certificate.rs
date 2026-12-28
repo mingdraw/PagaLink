@@ -129,10 +129,12 @@ fn certificate_info(
     cx: &mut Ui,
 ) -> Div {
     let mut block = col()
-        .gap(px(3.))
+        .gap(px(4.))
         .px(px(12.))
-        .py(px(9.))
-        .bg(rgb(c.base))
+        .py(px(10.))
+        .bg(rgb(c.surface_alt))
+        .border_1()
+        .border_color(rgb(c.line))
         .rounded(px(8.))
         .child(text(address, 13., c.ink))
         .child(subtitle(expires, c))
@@ -461,23 +463,28 @@ impl Dashboard {
                 move |s, w, cx| s.decide_connection(request, true, w, cx),
             ));
         let panel = col()
-            .w(px(518.))
+            .w(px(520.))
             .max_h(relative(0.94))
-            .p(px(22.))
-            .bg(rgb(c.card))
+            .gap_0()
+            .bg(rgb(c.elevated))
             .border_1()
-            .border_color(rgb(c.line))
-            .rounded(px(16.))
-            .shadow_xl()
+            .border_color(rgb(c.edge(c.warn)))
+            .rounded(px(14.))
+            .shadow(c.card_shadow())
             .child(
-                div()
-                    .id("certificate-scroll")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(content),
-            )
-            .child(line(c))
-            .child(actions);
+                col()
+                    .gap(px(12.))
+                    .p(px(22.))
+                    .child(
+                        div()
+                            .id("certificate-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
+                    .child(line(c))
+                    .child(actions),
+            );
         Some(alert_dialog(
             "connection-certificate",
             heading,

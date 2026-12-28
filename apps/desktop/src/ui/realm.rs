@@ -161,7 +161,7 @@ impl Dashboard {
 
     pub(super) fn realm_panel(&self, p: &Profile, c: Colors, cx: &mut Ui) -> Div {
         let id = p.id;
-        let mut panel = card(c)
+        let mut panel = col()
             .gap(px(14.))
             .child(
                 row().child(profile_icon(p, c)).child(
@@ -220,13 +220,13 @@ impl Dashboard {
                 None => panel = panel.child(subtitle("正在从网关获取认证域…", c)),
             }
         }
-        col()
-            .child(header(
-                "选择认证域",
-                "选择账号所属的认证域后，再输入账号和密码。",
-                c,
-            ))
-            .child(panel.child(line(c)).child(actions))
+        components::sheet_frame(
+            "选择认证域",
+            "选择账号所属的认证域后，再输入账号和密码。",
+            c.cyan,
+            c,
+            panel.child(line(c)).child(actions),
+        )
     }
 
     pub(super) fn selected_realm(&self, p: &Profile, c: Colors, cx: &mut Ui) -> Div {

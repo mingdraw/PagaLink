@@ -1,7 +1,7 @@
 use crate::{
     backend::{Action, Backend, Client},
-    tray::{Destination, Tray},
-    ui::Dashboard,
+    tray::{Destination, Tray, TraySignal},
+    ui::{Dashboard, Telemetry},
 };
 use gpui_kit::{
     component::{Theme, ThemeMode},
@@ -12,10 +12,11 @@ use pagalink_platform::{Store, data_directory};
 use std::{
     cell::Cell,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-gpui_kit::actions!(pagalink, [Quit, ShowMain, CloseMain]);
+gpui_kit::actions!(pagalink, [Quit, ShowMain, CloseMain, OpenPalette]);
 
 // Compile-time opt-in. A normal user profile is never eligible for rendering.
 fn preview() -> bool {
@@ -71,6 +72,12 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         dashboard.update(cx, |d, cx| {
             if let Some(client) = client {
                 *d = Dashboard::new(client, w, cx);
+                if matches!(
+                    name,
+                    "overview-live" | "overview-dark" | "overview-grid-dark"
+                ) {
+                    d.seed_preview_telemetry();
+                }
             }
             d.go(page, w, cx);
             match name {
@@ -106,6 +113,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         }
         if name == "text-captcha" {
             dashboard.update(cx, |d, cx| d.preview_text_captcha(w, cx));
+            w.render_frame(cx);
+        }
+        if name == "command-palette" {
+            dashboard.update(cx, |d, cx| d.preview_palette(w, cx));
             w.render_frame(cx);
         }
         if name == "logs" {
@@ -690,12 +701,281 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     consent.test_status(status);
     capture("certificate-dialog", Page::Details(id), Some(consent));
     capture("overview-dark", Page::Home, Some(dark_client));
+    let grid_client = {
+        use pagalink_contracts::{Channel, Pattern, Resource, wire::Snapshot};
+        let second = view.config.profiles[1].id;
+        let mut p1 = Profile::demo(false);
+        p1.id = id;
+        p1.alias = "公司".into();
+        p1.protocol = Protocol::ATrust;
+        p1.gateway = "https://vpn.example.com".into();
+        p1.device_id = Some(Uuid::new_v4());
+        let mut p2 = Profile::demo(false);
+        p2.id = second;
+        p2.alias = "生产集群".into();
+        p2.protocol = Protocol::EasyConnect;
+        p2.gateway = "https://192.0.2.10:4430".into();
+        let mut p3 = Profile::demo(false);
+        p3.id = Uuid::new_v4();
+        p3.alias = "测试环境".into();
+        p3.protocol = Protocol::EasyConnect;
+        p3.gateway = "https://198.51.100.12:4430".into();
+        let mut p4 = Profile::demo(false);
+        p4.id = Uuid::new_v4();
+        p4.alias = "家庭".into();
+        p4.protocol = Protocol::Tailscale;
+        p4.gateway = TAILSCALE_CONTROL.into();
+        p4.username = "home-mac".into();
+        p4.options = ConnectionOptions::Tailnet {
+            headscale: false,
+            accept_routes: false,
+        };
+        let mut p5 = Profile::demo(false);
+        p5.id = Uuid::new_v4();
+        p5.alias = "研发网关".into();
+        p5.protocol = Protocol::FortiClient;
+        p5.gateway = "https://vpn.example.test:10443".into();
+        p5.realm = "staff".into();
+        let mut p6 = Profile::demo(false);
+        p6.id = Uuid::new_v4();
+        p6.alias = "分支节点".into();
+        p6.protocol = Protocol::ATrust;
+        p6.gateway = "https://edge.example.com".into();
+        p6.device_id = Some(Uuid::new_v4());
+        let profiles = vec![p1, p2, p3, p4, p5, p6];
+        for p in &profiles {
+            p.validate().unwrap();
+        }
+        let mut cfg = Settings::default();
+        cfg.appearance = Appearance::Dark;
+        cfg.tunnel_enabled = cfg!(target_os = "macos");
+        cfg.profiles = profiles;
+        let client = detached(cfg);
+        client.test_plugins(view.plugins.clone());
+        if cfg!(target_os = "macos") {
+            client.test_tunnel(pagalink_tun::Status::Running);
+        }
+        let route = |addr: &str| Resource {
+            pattern: Pattern::parse(addr).unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::NativeTcp,
+        };
+        for (owner, res) in [
+            (id, vec![route("code.example.com")]),
+            (second, vec![route("code.example.com")]),
+        ] {
+            let mut online = view.sessions[&owner].clone();
+            online.last_grants = res.len();
+            online.snapshot = Some(Arc::new(Snapshot {
+                revision: 3,
+                refresh_epoch: 0,
+                resources: res.into(),
+            }));
+            online.opened = 8;
+            online.received = 4_199_218;
+            online.sent = 456_706;
+            online.flows = 2;
+            client.test_status(online);
+        }
+        let resumable: Vec<Uuid> = client
+            .view()
+            .config
+            .profiles
+            .iter()
+            .take(4)
+            .map(|p| p.id)
+            .collect();
+        for pid in resumable {
+            client.test_resumable(pid, true);
+        }
+        client
+    };
+    capture("overview-grid-dark", Page::Home, Some(grid_client));
+    capture("settings-many-dark", Page::Preferences, None);
+    capture("command-palette", Page::Home, None);
     capture("disconnect-all-dark", Page::Home, None);
     capture("plugins-dark", Page::Plugins, None);
     capture("routes-dark", Page::Rules, None);
     capture("settings-dark", Page::Preferences, None);
     config.appearance = Appearance::Dark;
     capture("login-dark", Page::Login(id), Some(detached(config)));
+}
+
+#[cfg(all(feature = "visual-check", debug_assertions))]
+struct PopoverPreview {
+    view: crate::backend::View,
+    telemetry: Arc<Mutex<Telemetry>>,
+    dark: bool,
+}
+
+#[cfg(all(feature = "visual-check", debug_assertions))]
+impl Render for PopoverPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::tray::popover::preview_card(
+            &self.view,
+            &self.telemetry.lock().unwrap(),
+            self.dark,
+            cx,
+        )
+    }
+}
+
+#[cfg(all(feature = "visual-check", debug_assertions))]
+fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_client: Client) {
+    use gpui_kit::test::TestWindowExt;
+    use pagalink_contracts::{
+        Channel, ConnectionOptions, Pattern, Protocol, Resource, Uuid, wire::Snapshot,
+    };
+    let dir = std::path::PathBuf::from("target/visual-check").join(
+        if std::env::args().any(|a| a == "--small") {
+            "small"
+        } else {
+            "normal"
+        },
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    let mut a = Profile::demo(false);
+    a.id = base_view.config.profiles[0].id;
+    a.alias = "公司".into();
+    a.protocol = Protocol::ATrust;
+    a.gateway = "https://vpn.example.com".into();
+    a.device_id = Some(Uuid::new_v4());
+    let mut b = Profile::demo(false);
+    b.id = base_view.config.profiles[1].id;
+    b.alias = "生产集群".into();
+    b.protocol = Protocol::EasyConnect;
+    b.gateway = "https://192.0.2.10:4430".into();
+    let mut p3 = Profile::demo(false);
+    p3.id = Uuid::new_v4();
+    p3.alias = "测试环境".into();
+    p3.protocol = Protocol::EasyConnect;
+    p3.gateway = "https://198.51.100.12:4430".into();
+    let mut p4 = Profile::demo(false);
+    p4.id = Uuid::new_v4();
+    p4.alias = "家庭".into();
+    p4.protocol = Protocol::Tailscale;
+    p4.gateway = pagalink_contracts::TAILSCALE_CONTROL.into();
+    p4.username = "home-mac".into();
+    p4.options = ConnectionOptions::Tailnet {
+        headscale: false,
+        accept_routes: false,
+    };
+    let mut p5 = Profile::demo(false);
+    p5.id = Uuid::new_v4();
+    p5.alias = "研发网关".into();
+    p5.protocol = Protocol::FortiClient;
+    p5.gateway = "https://vpn.example.test:10443".into();
+    p5.realm = "staff".into();
+    let mut p6 = Profile::demo(false);
+    p6.id = Uuid::new_v4();
+    p6.alias = "分支节点".into();
+    p6.protocol = Protocol::ATrust;
+    p6.gateway = "https://edge.example.com".into();
+    p6.device_id = Some(Uuid::new_v4());
+    let profiles = vec![a.clone(), b.clone(), p3, p4, p5, p6];
+    for p in &profiles {
+        p.validate().unwrap();
+    }
+
+    let mut cfg = Settings::default();
+    cfg.profiles = profiles.clone();
+    cfg.tunnel_enabled = cfg!(target_os = "macos");
+    let client = Client::for_test(cfg).0;
+    if cfg!(target_os = "macos") {
+        client.test_tunnel(pagalink_tun::Status::Running);
+    }
+    let route = |addr: &str| Resource {
+        pattern: Pattern::parse(addr).unwrap(),
+        first: 443,
+        last: 443,
+        channel: Channel::NativeTcp,
+    };
+    for (p, res) in [
+        (&a, vec![route("code.example.com")]),
+        (&b, vec![route("code.example.com")]),
+    ] {
+        let mut s = base_view.sessions[&p.id].clone();
+        s.last_grants = res.len();
+        s.snapshot = Some(Arc::new(Snapshot {
+            revision: 3,
+            refresh_epoch: 0,
+            resources: res.into(),
+        }));
+        s.received = 4_199_218;
+        s.sent = 456_706;
+        client.test_status(s);
+    }
+    let live_view = (*client.view()).clone();
+    let live_telemetry = Telemetry::shared();
+    live_telemetry.lock().unwrap().seed_preview(&[a.id, b.id]);
+
+    let mut offline_cfg = Settings::default();
+    offline_cfg.profiles = profiles;
+    offline_cfg.tunnel_enabled = false;
+    let offline_client = Client::for_test(offline_cfg).0;
+    if cfg!(target_os = "macos") {
+        offline_client.test_service(pagalink_tun::ServiceState::Missing);
+    }
+    let offline_view = (*offline_client.view()).clone();
+    let offline_telemetry = Telemetry::shared();
+
+    let w = crate::tray::popover::POPOVER_WIDTH;
+    let cases = [
+        (
+            "tray-popover-dark",
+            true,
+            live_view.clone(),
+            live_telemetry.clone(),
+        ),
+        ("tray-popover", false, live_view, live_telemetry),
+        (
+            "tray-popover-offline-dark",
+            true,
+            offline_view,
+            offline_telemetry,
+        ),
+    ];
+    cx.spawn(async move |cx| {
+        for (name, dark, v, t) in cases {
+            let h = crate::tray::popover::popover_height(&v);
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(w), px(h)),
+                ))),
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                ..Default::default()
+            };
+            let task = cx.update(|cx| {
+                set_theme(dark, cx);
+                gpui_kit::open_window(options, cx, move |_, cx| {
+                    cx.new(|_| PopoverPreview {
+                        view: v,
+                        telemetry: t,
+                        dark,
+                    })
+                })
+            });
+            if let Ok((handle, _)) = task.await {
+                let save_path = dir.join(format!("{name}.png"));
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, win, cx| {
+                        win.render_frame(cx);
+                        let pixels = win.render_to_image().expect("render popover preview");
+                        println!("rendered {name} {}x{}", pixels.width(), pixels.height());
+                        pixels.save(save_path).unwrap();
+                        win.remove_window();
+                    });
+                });
+            }
+        }
+        quit_client.quit();
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -835,9 +1115,24 @@ pub fn run() -> pagalink_contracts::Result<()> {
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);
     let opening = Rc::new(Cell::new(None));
+    let main_window: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
+    let popover_window: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
+    let last_popover_dismiss: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let telemetry = Telemetry::shared();
     let reopened = client.clone();
     let pending = opening.clone();
-    app.on_reopen(move |cx| show(cx, reopened.clone(), pending.clone(), Destination::Main));
+    let reopen_main = main_window.clone();
+    let reopen_tel = telemetry.clone();
+    app.on_reopen(move |cx| {
+        show(
+            cx,
+            reopened.clone(),
+            reopen_tel.clone(),
+            opening_clone(&pending),
+            reopen_main.clone(),
+            Destination::Main,
+        )
+    });
     app.run(move |cx| {
         gpui_kit::init(cx);
         let power = client.clone();
@@ -866,15 +1161,36 @@ pub fn run() -> pagalink_contracts::Result<()> {
         .detach();
         let c = client.clone();
         let pending = opening.clone();
-        cx.on_action(move |_: &ShowMain, cx| show(cx, c.clone(), pending.clone(), Destination::Main));
-        cx.on_action(|_: &CloseMain, cx| {
-            if let Some(w) = cx.windows().first() {
+        let show_main_handle = main_window.clone();
+        let show_main_tel = telemetry.clone();
+        cx.on_action(move |_: &ShowMain, cx| {
+            show(
+                cx,
+                c.clone(),
+                show_main_tel.clone(),
+                pending.clone(),
+                show_main_handle.clone(),
+                Destination::Main,
+            )
+        });
+        let close_main_handle = main_window.clone();
+        cx.on_action(move |_: &CloseMain, cx| {
+            if let Some(w) = close_main_handle.get() {
                 let _ = w.update(cx, |_, window, _| window.remove_window());
             }
         });
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", CloseMain, None),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-k"
+                } else {
+                    "ctrl-k"
+                },
+                OpenPalette,
+                None,
+            ),
         ]);
         cx.set_menus([Menu {
             name: "PagaLink".into(),
@@ -886,21 +1202,39 @@ pub fn run() -> pagalink_contracts::Result<()> {
             ],
         }]);
         let fallback = client.clone();
-        cx.on_window_closed(move |cx, _| {
-            if !cx.windows().is_empty() {
+        let closed_main = main_window.clone();
+        let closed_popover = popover_window.clone();
+        let closed_at = last_popover_dismiss.clone();
+        cx.on_window_closed(move |cx, id| {
+            if closed_popover.get().is_some_and(|h| h.window_id() == id) {
+                closed_popover.set(None);
+                closed_at.set(Some(Instant::now()));
+                return;
+            }
+            if closed_main.get().is_some_and(|h| h.window_id() == id) {
+                closed_main.set(None);
+            }
+            if closed_main.get().is_some() {
                 return;
             }
             if !can_hide.load(std::sync::atomic::Ordering::Acquire) {
                 fallback.quit();
             } else {
-                // Only closing the last window enters tray mode. Minimizing the
-                // window or switching to another application keeps the Dock icon.
+                // Only closing the last main window enters tray mode. Minimizing
+                // or opening the popover keeps the Dock policy independent.
                 #[cfg(target_os = "macos")]
                 cx.set_activation_policy(ActivationPolicy::Accessory);
             }
         })
         .detach();
-        show(cx, client.clone(), opening.clone(), Destination::Main);
+        show(
+            cx,
+            client.clone(),
+            telemetry.clone(),
+            opening.clone(),
+            main_window.clone(),
+            Destination::Main,
+        );
         if smoke.is_none() {
             let _ = client.send(Action::Update(crate::update::Command::Startup));
         }
@@ -927,10 +1261,13 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 let ticked = wait_signal(&updates, timer).await;
                 let view = client.view();
                 let tray_ok = tray_online.load(std::sync::atomic::Ordering::Acquire);
-                let reveal = tray.as_mut().and_then(|t| t.poll(&client, &view)).or_else(|| {
-                    view.node_question.as_ref().filter(|q| {
-                        last_view.node_question.as_ref().map(|old| old.id) != Some(q.id)
-                    }).map(|_| Destination::Main)
+                let tray_signal = tray.as_mut().and_then(|t| t.poll(&client, &view)).or_else(|| {
+                    view.node_question
+                        .as_ref()
+                        .filter(|q| {
+                            last_view.node_question.as_ref().map(|old| old.id) != Some(q.id)
+                        })
+                        .map(|_| TraySignal::Open(Destination::Main))
                 });
                 let done = cx.update(|cx| {
                     if view.stopped {
@@ -946,14 +1283,14 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         return true;
                     }
                     if !reported && let Some(count) = smoke
-                        && tray_ok && !cx.windows().is_empty() && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0)
+                        && tray_ok && main_window.get().is_some() && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0)
                         && view.sessions.len() == count && view.ports.is_empty()
                         && view.sessions.values().all(|s|s.phase == pagalink_contracts::Phase::Ready) {
                         reported = true;
                         println!("Local ready observation {} ms",launched.elapsed().as_millis());
                     }
                     if verify_reopen && !close_started && start.elapsed() > Duration::from_millis(900)
-                        && tray_ok && let Some(handle) = cx.windows().first().copied()
+                        && tray_ok && let Some(handle) = main_window.get()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Ready)
                         && view.sessions.len() == 2 {
                         live_before.extend(view.sessions.values().map(|s| (s.id,s.pid)));
@@ -962,20 +1299,37 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         // Drive the same wake path while tray-hidden, without
                         // actually suspending the computer or touching utun.
                         client.system_sleep(true);
-                    } else if verify_reopen && close_started && !slept && cx.windows().is_empty()
+                    } else if verify_reopen && close_started && !slept && main_window.get().is_none()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Preparing && s.snapshot.is_some()) {
                         slept = true;
                         client.system_sleep(false);
-                    } else if verify_reopen && slept && !reopened && cx.windows().is_empty()
+                    } else if verify_reopen && slept && !reopened && main_window.get().is_none()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Ready && s.snapshot.as_ref().is_some_and(|snap|snap.refresh_epoch>0)) {
                         reopened = true;
                         #[cfg(target_os="macos")]
                         assert!(tray.as_ref().is_some_and(Tray::vpn_badge_visible), "missing live VPN tray indicator");
                         println!("Tray-hidden sleep and wake revalidated both demo sessions");
-                        show(cx, client.clone(), opening.clone(), Destination::Main);
+                        show(cx, client.clone(), telemetry.clone(), opening.clone(), main_window.clone(), Destination::Main);
                         let _ = client.send(Action::ReadPluginVersions);
-                    } else if let Some(destination) = reveal {
-                        show(cx, client.clone(), opening.clone(), destination);
+                    } else if let Some(signal) = tray_signal {
+                        match signal {
+                            TraySignal::Open(destination) => {
+                                show(cx, client.clone(), telemetry.clone(), opening.clone(), main_window.clone(), destination);
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            TraySignal::TogglePopover(anchor) => {
+                                toggle_popover(
+                                    cx,
+                                    client.clone(),
+                                    telemetry.clone(),
+                                    opening.clone(),
+                                    main_window.clone(),
+                                    popover_window.clone(),
+                                    last_popover_dismiss.clone(),
+                                    anchor,
+                                );
+                            }
+                        }
                     }
                     if verify_reopen && reopened && !verifying
                         && view.plugins.read_at.is_some() && let Some(pair) = view.demo_pair() {
@@ -986,8 +1340,14 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         apply_appearance(appearance, cx);
                     }
                     if !std::sync::Arc::ptr_eq(&view, &last_view) {
-                        for handle in cx.windows() {
+                        if let Ok(mut t) = telemetry.lock() {
+                            t.record(&view);
+                        }
+                        if let Some(handle) = main_window.get() {
                             let _ = handle.update(cx, |_, w, cx| refresh_view(&last_view, &view, w, cx));
+                        }
+                        if let Some(handle) = popover_window.get() {
+                            let _ = handle.update(cx, |_, w, _| w.refresh());
                         }
                         last_view = view.clone();
                     } else if ticked && client.tick_needed() && !cx.windows().is_empty() {
@@ -1005,7 +1365,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         if ready == count && verified || start.elapsed() > Duration::from_secs(12) {
                             checked = tray_ok && ready == count && view.ports.is_empty()
                                 && verified
-                                && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0) && !cx.windows().is_empty()
+                                && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0) && main_window.get().is_some()
                                 && (!verify_reopen || (reopened && live_before.iter().all(|(key, pid)|
                                     view.sessions.get(&key.profile).is_some_and(|s| s.id == *key && s.pid == *pid))));
                             if checked && verify_reopen {
@@ -1013,8 +1373,11 @@ pub fn run() -> pagalink_contracts::Result<()> {
                                 println!("Main window restored with both original session processes, same-address markers and echoes verified");
                                 #[cfg(all(feature="visual-check",debug_assertions))]
                                 if preview() {
-                                    let handle = cx.windows()[0];
-                                    handle.update(cx, |_, w, cx| render_demo(&view,w,cx)).unwrap();
+                                    if let Some(handle) = main_window.get() {
+                                        handle.update(cx, |_, w, cx| render_demo(&view,w,cx)).unwrap();
+                                    }
+                                    render_popover_previews(cx, &view, client.clone());
+                                    return false;
                                 }
                             }
                             client.quit();
@@ -1031,6 +1394,10 @@ pub fn run() -> pagalink_contracts::Result<()> {
     });
     backend.join();
     Ok(())
+}
+
+fn opening_clone(cell: &Rc<Cell<Option<Destination>>>) -> Rc<Cell<Option<Destination>>> {
+    cell.clone()
 }
 pub(crate) fn refresh_view(
     old: &crate::backend::View,
@@ -1077,10 +1444,119 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
     set_theme(dark, cx);
 }
 
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn toggle_popover(
+    cx: &mut App,
+    client: Client,
+    telemetry: Arc<Mutex<Telemetry>>,
+    opening: Rc<Cell<Option<Destination>>>,
+    main_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    popover_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    last_dismiss: Rc<Cell<Option<Instant>>>,
+    anchor: Option<Bounds<Pixels>>,
+) {
+    if let Some(handle) = popover_window.get() {
+        let _ = handle.update(cx, |_, w, _| w.remove_window());
+        popover_window.set(None);
+        return;
+    }
+    if last_dismiss
+        .get()
+        .is_some_and(|when| when.elapsed() < Duration::from_millis(220))
+    {
+        return;
+    }
+    let view = client.view();
+    let width = px(crate::tray::popover::POPOVER_WIDTH);
+    let height = px(crate::tray::popover::popover_height(&view));
+    let display_bounds = cx
+        .primary_display()
+        .map(|d| d.visible_bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))));
+    let margin = px(8.);
+    let (x, y) = if let Some(rect) = anchor {
+        let desired_x = rect.center().x - width / 2.;
+        let desired_y = if cfg!(target_os = "macos") {
+            rect.bottom() + px(6.)
+        } else {
+            rect.top() - height - px(6.)
+        };
+        let min_x = display_bounds.left() + margin;
+        let max_x = (display_bounds.right() - width - margin).max(min_x);
+        let min_y = display_bounds.top() + margin;
+        let max_y = (display_bounds.bottom() - height - margin).max(min_y);
+        (desired_x.clamp(min_x, max_x), desired_y.clamp(min_y, max_y))
+    } else {
+        let min_x = display_bounds.left() + margin;
+        let max_x = (display_bounds.right() - width - margin).max(min_x);
+        let y = if cfg!(target_os = "macos") {
+            display_bounds.top() + px(6.)
+        } else {
+            (display_bounds.bottom() - height - margin).max(display_bounds.top() + margin)
+        };
+        (max_x, y)
+    };
+    let bounds = Bounds::new(point(x, y), size(width, height));
+    apply_appearance(view.config.appearance, cx);
+    let options = WindowOptions {
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: if cfg!(target_os = "macos") {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        is_resizable: false,
+        is_minimizable: false,
+        is_movable: false,
+        focus: true,
+        show: true,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let open_client = client.clone();
+    let open_tel = telemetry.clone();
+    let open_pending = opening.clone();
+    let open_main = main_window.clone();
+    let on_open: Rc<dyn Fn(Destination, &mut App)> = Rc::new(move |dest, cx| {
+        show(
+            cx,
+            open_client.clone(),
+            open_tel.clone(),
+            open_pending.clone(),
+            open_main.clone(),
+            dest,
+        );
+    });
+    let close_cell = popover_window.clone();
+    let close_at = last_dismiss.clone();
+    let on_close: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, _| {
+        close_cell.set(None);
+        close_at.set(Some(Instant::now()));
+        window.remove_window();
+    });
+    let result = gpui_kit::open_window(options, cx, move |w, cx| {
+        cx.new(|cx| {
+            crate::tray::popover::TrayPopover::new(client, telemetry, on_open, on_close, w, cx)
+        })
+    });
+    cx.spawn(async move |cx| {
+        if let Ok((handle, _)) = result.await {
+            let _ = cx;
+            popover_window.set(Some(handle.into()));
+        }
+    })
+    .detach();
+}
+
 fn show(
     cx: &mut App,
     client: Client,
+    telemetry: Arc<Mutex<Telemetry>>,
     opening: Rc<Cell<Option<Destination>>>,
+    main_window: Rc<Cell<Option<AnyWindowHandle>>>,
     destination: Destination,
 ) {
     if opening.get().is_some() {
@@ -1090,13 +1566,13 @@ fn show(
         return;
     }
     #[cfg(target_os = "macos")]
-    if cx.windows().is_empty() {
+    if main_window.get().is_none() {
         cx.set_activation_policy(ActivationPolicy::Regular);
     }
     if !preview() {
         cx.activate(true);
     }
-    if let Some(handle) = cx.windows().first().copied() {
+    if let Some(handle) = main_window.get() {
         let _ = handle.update(cx, |root, w, cx| {
             w.activate_window();
             if destination != Destination::Main
@@ -1123,22 +1599,32 @@ fn show(
             cx,
         ))),
         window_min_size: Some(size(px(860.), px(600.))),
+        window_background: if cfg!(target_os = "macos") {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         titlebar: Some(TitlebarOptions {
             title: Some("PagaLink".into()),
-            ..Default::default()
+            appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(16.), px(20.))),
         }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         ..Default::default()
     };
     let pending = opening.clone();
     let result = gpui_kit::open_window(options, cx, move |w, cx| {
         cx.new(|cx| {
-            let mut dashboard = Dashboard::new(client, w, cx);
+            let mut dashboard = Dashboard::with_telemetry(client, telemetry, w, cx);
             dashboard.open_from_tray(pending.take().unwrap_or(Destination::Main), w, cx);
             dashboard
         })
     });
     cx.spawn(async move |cx| {
         let opened = result.await;
+        if let Ok((handle, _)) = &opened {
+            main_window.set(Some((*handle).into()));
+        }
         #[cfg(all(feature = "visual-check", debug_assertions))]
         if preview()
             && let Ok((_, d)) = &opened

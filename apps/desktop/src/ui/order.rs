@@ -1,11 +1,9 @@
 use super::*;
 
-// The index is only for drawing the insertion line. Commands always use IDs,
-// including when two VPNs have the same name or sessions refresh mid-drag.
+// Commands always use IDs, including when two VPNs have the same name or sessions refresh mid-drag.
 struct VpnDrag {
     profile: Uuid,
     version: u64,
-    index: usize,
 }
 
 struct Preview {
@@ -15,8 +13,7 @@ struct Preview {
     dashboard: WeakEntity<Dashboard>,
 }
 
-// Limit auto-scroll to the list under the pointer. The sidebar may also be
-// used while editing a VPN, in which case the form must stay put.
+// Limit auto-scroll to the overview card grid while dragging.
 pub(super) fn scroll_edge(list: &ScrollHandle, pointer: Point<Pixels>) -> bool {
     let bounds = list.bounds();
     if !bounds.contains(&pointer) {
@@ -42,9 +39,7 @@ impl Render for Preview {
         if let Some(dashboard) = self.dashboard.upgrade() {
             let d = dashboard.read(cx);
             let pointer = window.mouse_position();
-            if scroll_edge(&d.nav_scroll, pointer)
-                || (d.page == Page::Home && scroll_edge(&d.scroll, pointer))
-            {
+            if d.page == Page::Home && scroll_edge(&d.scroll, pointer) {
                 window.on_next_frame(|w, cx| {
                     if cx.has_active_drag() {
                         w.refresh();
@@ -64,10 +59,10 @@ impl Render for Preview {
                     .py(px(6.))
                     .gap(px(6.))
                     .max_w(px(220.))
-                    .bg(rgb(c.card))
+                    .bg(rgb(c.elevated))
                     .border_1()
-                    .border_color(rgb(c.blue))
-                    .child(icon("grip-vertical", 14., c.blue))
+                    .border_color(rgb(c.cyan))
+                    .child(icon("grip-vertical", 14., c.cyan))
                     .child(title(self.name.clone(), 13., c.ink).min_w_0().truncate()),
             )
     }
@@ -105,7 +100,6 @@ pub(super) fn source(
     let drag = VpnDrag {
         profile,
         version: view.version,
-        index,
     };
     let dashboard = cx.weak_entity();
     node.on_drag(drag, move |_, offset, _, cx| {
@@ -121,7 +115,7 @@ pub(super) fn source(
 pub(super) fn target<R: InteractiveElement>(
     row: R,
     target: Uuid,
-    index: usize,
+    _index: usize,
     c: Colors,
     cx: &mut Ui,
 ) -> R {
@@ -129,12 +123,7 @@ pub(super) fn target<R: InteractiveElement>(
         if drag.profile == target {
             return style;
         }
-        let style = style.bg(rgb(c.tint)).border_color(rgb(c.blue));
-        if drag.index < index {
-            style.border_b_2()
-        } else {
-            style.border_t_2()
-        }
+        style.bg(rgb(c.tint)).border_2().border_color(rgb(c.cyan))
     })
     .on_drop(cx.listener(move |s, drag: &VpnDrag, _, cx| {
         if drag.profile != target && s.pending.is_none() {

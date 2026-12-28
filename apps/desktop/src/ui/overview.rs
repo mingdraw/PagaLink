@@ -25,13 +25,35 @@ pub(super) struct BatchDialog {
     pub(super) previous: Option<FocusHandle>,
 }
 
+const MIN_CARD_W: f32 = 300.;
+const CARD_GAP: f32 = 12.;
+const CARD_H: f32 = 114.;
+
+/// Pick how many VPN cards fit cleanly on one row without squeezing names or actions.
+pub(super) fn vpn_grid_columns(content_width: f32, count: usize) -> usize {
+    let fit = (((content_width + CARD_GAP) / (MIN_CARD_W + CARD_GAP)).floor() as usize).max(1);
+    fit.min(count.max(1))
+}
+
+fn compact_host(gateway: &str) -> &str {
+    let trimmed = gateway.trim();
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+}
+
 // Keep the interactive views alive across counter updates, including between
-// mouse-down and mouse-up. GPUI can then repaint a hovered row independently.
+// mouse-down and mouse-up. GPUI can then repaint a hovered card independently.
 pub(super) struct Overview {
     frame: Arc<View>,
     colors: Colors,
     unresolved: usize,
-    sidebar: Entity<Part>,
+    viewport_w: f32,
+    topbar_h: f32,
+    maximized: bool,
+    topbar: Entity<Part>,
     rows: Vec<Entity<Part>>,
     can_connect: bool,
 }
@@ -52,36 +74,59 @@ impl Render for Part {
         self.dashboard
             .update(cx, |dashboard, cx| {
                 let Some(parts) = &dashboard.overview else {
-                    return div();
+                    return div().into_any_element();
                 };
                 let v = &parts.frame;
                 match self.row {
-                    Some(i) => dashboard.vpn_row(v, i, parts.can_connect, parts.colors, cx),
-                    None => dashboard.nav(v, parts.unresolved, parts.colors, cx),
+                    Some(i) => dashboard
+                        .vpn_row(v, i, parts.can_connect, parts.colors, cx)
+                        .into_any_element(),
+                    None => dashboard.topbar(
+                        v,
+                        parts.unresolved,
+                        parts.viewport_w,
+                        parts.topbar_h,
+                        parts.maximized,
+                        parts.colors,
+                        cx,
+                    ),
                 }
             })
-            .unwrap_or_else(|_| div())
+            .unwrap_or_else(|_| div().into_any_element())
     }
 }
 
 impl Overview {
     #[cfg(test)]
     pub(super) fn paint_counts(&self, cx: &App) -> Vec<usize> {
-        std::iter::once(&self.sidebar)
+        std::iter::once(&self.topbar)
             .chain(&self.rows)
             .map(|p| p.read(cx).draws)
             .collect()
     }
-    pub(super) fn sidebar(&self) -> AnyElement {
-        self.sidebar
+    pub(super) fn topbar(&self) -> AnyElement {
+        self.topbar
             .clone()
-            .cached(StyleRefinement::default().w(px(202.)).h_full().flex_none())
+            .cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(px(self.topbar_h))
+                    .flex_none(),
+            )
             .into_any_element()
     }
 }
 
 impl Dashboard {
-    pub(super) fn prepare_overview(&mut self, v: &Arc<View>, c: Colors, cx: &mut Ui) -> usize {
+    pub(super) fn prepare_overview(
+        &mut self,
+        v: &Arc<View>,
+        c: Colors,
+        viewport_w: f32,
+        topbar_h: f32,
+        maximized: bool,
+        cx: &mut Ui,
+    ) -> usize {
         let unresolved = self
             .overview
             .as_ref()
@@ -105,9 +150,18 @@ impl Dashboard {
             && parts.colors.dark == c.dark
             && Arc::ptr_eq(&parts.frame.config, &v.config)
         {
+            let size_changed = (parts.viewport_w - viewport_w).abs() > 0.5
+                || (parts.topbar_h - topbar_h).abs() > 0.5
+                || parts.maximized != maximized;
             parts.frame = v.clone();
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
+            parts.viewport_w = viewport_w;
+            parts.topbar_h = topbar_h;
+            parts.maximized = maximized;
+            if size_changed {
+                App::notify(cx, parts.topbar.entity_id());
+            }
         } else {
             let dashboard = cx.weak_entity();
             let mut part = |row| {
@@ -122,8 +176,11 @@ impl Dashboard {
                 frame: v.clone(),
                 colors: c,
                 unresolved,
+                viewport_w,
+                topbar_h,
+                maximized,
                 can_connect,
-                sidebar: part(None),
+                topbar: part(None),
                 rows: (0..v.config.profiles.len())
                     .map(|i| part(Some(i)))
                     .collect(),
@@ -136,6 +193,9 @@ impl Dashboard {
     /// reordering profiles. Full invalidation is still required for structural
     /// changes. Traffic only affects the totals and the corresponding rows.
     pub(crate) fn refresh_view(&self, old: &View, new: &View, w: &mut Window, cx: &mut Ui) {
+        if let Ok(mut telemetry) = self.telemetry.lock() {
+            telemetry.record(new);
+        }
         let Some(parts) = &self.overview else {
             return w.refresh();
         };
@@ -193,12 +253,23 @@ impl Dashboard {
     }
 
     fn log_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+        const AUTO_COLLAPSE_THRESHOLD: usize = 3;
+        let count = v.config.profiles.len();
+        let expanded = self
+            .logs_expanded
+            .unwrap_or(count <= AUTO_COLLAPSE_THRESHOLD);
         let mut logs = card(c)
             .gap(px(10.))
             .child(
                 row()
                     .child(title("日志目录", 16., c.ink))
                     .child(badge("保留 7 天", c.blue, c.tint))
+                    .when(count > 0, |r| {
+                        r.child(
+                            badge(format!("{count} 个 VPN"), c.sub, c.surface_alt)
+                                .font_family(mono_font()),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(btn(
                         cx,
@@ -208,7 +279,27 @@ impl Dashboard {
                         "打开 logs",
                         Style::Normal,
                         |s, _, cx| s.open_logs(None, cx),
-                    )),
+                    ))
+                    .when(count > 0, |r| {
+                        let label = if expanded {
+                            "收起".to_owned()
+                        } else {
+                            format!("展开 ({count})")
+                        };
+                        r.child(btn(
+                            cx,
+                            c,
+                            "toggle-logs",
+                            if expanded {
+                                "chevron-left"
+                            } else {
+                                "chevron-right"
+                            },
+                            label,
+                            Style::Normal,
+                            move |s, _, _| s.logs_expanded = Some(!expanded),
+                        ))
+                    }),
             )
             .child(subtitle(
                 "每个 VPN 按 UTC 日期单独记录。反馈问题时，只需分享对应日期的日志。",
@@ -221,37 +312,62 @@ impl Dashboard {
                 c.bad,
             ));
         }
-        if v.config.profiles.is_empty() {
-            logs = logs.child(subtitle("添加 VPN 后会在这里列出对应文件夹。", c));
+        if count == 0 {
+            return logs.child(subtitle("添加 VPN 后会在这里列出对应文件夹。", c));
         }
-        for profile in &v.config.profiles {
+        if !expanded {
+            return logs;
+        }
+        let log_row = |profile: &Profile, cx: &mut Ui| {
             let id = profile.id;
             let path = format!("logs/{}", Folder::of(profile).name());
-            logs = logs.child(line(c)).child(
-                row()
-                    .child(icon("folder", 16., c.blue))
-                    .child(
-                        title(profile.alias.clone(), 13., c.ink)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        text(path, 12., c.sub)
-                            .font_family(mono_font())
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(btn(
-                        cx,
-                        c,
-                        format!("open-log-{id}"),
-                        "folder-open",
-                        "打开目录",
-                        Style::Link,
-                        move |s, _, cx| s.open_logs(Some(id), cx),
-                    )),
-            );
+            row()
+                .child(icon("folder", 16., c.blue))
+                .child(
+                    title(profile.alias.clone(), 13., c.ink)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    text(path, 12., c.sub)
+                        .font_family(mono_font())
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(btn(
+                    cx,
+                    c,
+                    format!("open-log-{id}"),
+                    "folder-open",
+                    "打开目录",
+                    Style::Link,
+                    move |s, _, cx| s.open_logs(Some(id), cx),
+                ))
+        };
+        if count > 6 {
+            let mut scroller = col()
+                .id("logs-scroll")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .px(px(10.))
+                .py(px(4.))
+                .gap(px(0.))
+                .rounded(px(8.))
+                .bg(rgb(c.surface_alt))
+                .border_1()
+                .border_color(rgb(c.line));
+            for (idx, profile) in v.config.profiles.iter().enumerate() {
+                if idx > 0 {
+                    scroller = scroller.child(line(c));
+                }
+                scroller = scroller.child(log_row(profile, cx).py(px(4.)));
+            }
+            logs = logs.child(scroller);
+        } else {
+            for profile in &v.config.profiles {
+                logs = logs.child(line(c)).child(log_row(profile, cx));
+            }
         }
         logs
     }
@@ -342,41 +458,45 @@ impl Dashboard {
             ),
         };
         let panel = col()
-            .w(px(428.))
-            .gap(px(18.))
-            .p(px(22.))
-            .bg(rgb(c.card))
+            .w(px(436.))
+            .gap_0()
+            .bg(rgb(c.elevated))
             .border_1()
-            .border_color(rgb(c.line))
-            .rounded(px(16.))
-            .shadow_xl()
+            .border_color(rgb(c.edge(color)))
+            .rounded(px(14.))
+            .shadow(c.card_shadow())
             .child(
-                row()
-                    .child(mark(symbol, color, c.soft(color)))
-                    .child(title(heading, 19., c.ink)),
-            )
-            .child(text(message, 14., c.ink))
-            .child(
-                row()
-                    .justify_end()
-                    .child(btn(
-                        cx,
-                        c,
-                        "cancel-batch",
-                        "",
-                        "取消",
-                        Style::Normal,
-                        Self::cancel_batch,
-                    ))
-                    .child(btn(
-                        cx,
-                        c,
-                        "confirm-batch",
-                        symbol,
-                        label,
-                        style,
-                        Self::confirm_batch,
-                    )),
+                col()
+                    .gap(px(16.))
+                    .p(px(22.))
+                    .child(
+                        row()
+                            .child(mark(symbol, color, c.soft(color)))
+                            .child(title(heading, 18., c.ink)),
+                    )
+                    .child(text(message, 13.5, c.sub))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(btn(
+                                cx,
+                                c,
+                                "cancel-batch",
+                                "",
+                                "取消",
+                                Style::Normal,
+                                Self::cancel_batch,
+                            ))
+                            .child(btn(
+                                cx,
+                                c,
+                                "confirm-batch",
+                                symbol,
+                                label,
+                                style,
+                                Self::confirm_batch,
+                            )),
+                    ),
             );
         Some(alert_dialog(
             "overview-batch",
@@ -417,22 +537,32 @@ impl Dashboard {
             self.go(Page::Login(id), w, cx);
         }
     }
-    pub(super) fn home(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn home(
+        &self,
+        v: &View,
+        viewport_w: f32,
+        pad_x: f32,
+        pad_y: f32,
+        pinned: bool,
+        c: Colors,
+        cx: &mut Ui,
+    ) -> Div {
         let online = v
             .sessions
             .values()
             .filter(|s| v.phase(s.id.profile) == Phase::Ready)
             .count();
         let count = v.config.profiles.len();
-        let mut column = col().child(
+        let mut column = col().gap(px(12.)).child(
             row()
+                .flex_none()
                 .justify_between()
                 .child(header(
                     "连接概览",
                     if count == 0 {
-                        "添加 VPN 后，可在这里管理连接和网络入口。".into()
+                        "添加 VPN 后，可在这里监控实时吞吐并管理多内网入口。".into()
                     } else {
-                        format!("{online} 个 VPN 在线，共 {count} 个连接")
+                        format!("{online} / {count} 个 VPN 在线  ·  按目标地址独立分流")
                     },
                     c,
                 ))
@@ -446,62 +576,71 @@ impl Dashboard {
                     |s, w, cx| s.go(Page::Edit(None), w, cx),
                 )),
         );
-        column = column.child(self.global_entry(v, c, cx));
         if count == 0 {
+            column = column.child(self.global_entry(v, c, cx));
             return column
                 .child(
-                    card(c)
-                        .items_center()
-                        .py(px(30.))
-                        .gap(px(12.))
-                        .child(
-                            row()
-                                .gap(px(14.))
-                                .child(mark("database", c.blue, c.tint).size(px(44.)))
-                                .child(icon("ellipsis", 18., c.sub))
-                                .child(brand(60.))
-                                .child(icon("ellipsis", 18., c.sub))
-                                .child(mark("globe", c.good, c.soft(c.good)).size(px(44.))),
-                        )
-                        .child(
-                            col()
-                                .gap(px(8.))
-                                .items_center()
-                                .mt(px(10.))
-                                .child(title("在一个窗口连接多个内网", 19., c.ink))
-                                .child(text(
-                                    "每个 VPN 独立登录，按域名、IP 和端口分配流量。",
-                                    14.,
-                                    c.sub,
-                                )),
-                        )
-                        .child(row().mt(px(6.)).child(btn(
-                            cx,
-                            c,
-                            "first",
-                            "plus",
-                            "添加第一个连接",
-                            Style::Primary,
-                            |s, w, cx| s.go(Page::Edit(None), w, cx),
-                        ))),
+                    card(c).border_color(rgb(c.border_glow)).p_0().child(
+                        col()
+                            .items_center()
+                            .py(px(30.))
+                            .px(px(24.))
+                            .gap(px(12.))
+                            .child(
+                                row()
+                                    .gap(px(14.))
+                                    .child(mark("database", c.cyan, c.soft(c.cyan)).size(px(44.)))
+                                    .child(icon("ellipsis", 18., c.muted))
+                                    .child(brand(58.))
+                                    .child(icon("ellipsis", 18., c.muted))
+                                    .child(mark("globe", c.good, c.soft(c.good)).size(px(44.))),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .mt(px(8.))
+                                    .child(title("多内网并发控制中心", 20., c.ink))
+                                    .child(text(
+                                        "每个 VPN 独立运行隔离会话，同域名同 IP 也能精确选路。",
+                                        13.5,
+                                        c.sub,
+                                    )),
+                            )
+                            .child(row().mt(px(6.)).child(btn(
+                                cx,
+                                c,
+                                "first",
+                                "plus",
+                                "添加第一个连接",
+                                Style::Primary,
+                                |s, w, cx| s.go(Page::Edit(None), w, cx),
+                            ))),
+                    ),
                 )
                 .child(
                     card(c)
-                        .gap(px(12.))
-                        .child(title("支持的连接类型", 15., c.ink))
+                        .gap(px(10.))
+                        .child(title("支持的连接协议", 14., c.ink))
                         .children(Protocol::SUPPORTED.chunks(3).map(|group| {
-                            row().children(group.iter().map(|&protocol| {
+                            row().gap(px(10.)).children(group.iter().map(|&protocol| {
                                 row()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(icon(protocol_icon(protocol), 17., c.blue))
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(c.surface_alt))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .child(icon(protocol_icon(protocol), 16., c.cyan))
                                     .child(text(
                                         if protocol == Protocol::Tailscale {
                                             "Tailscale / Headscale"
                                         } else {
                                             protocol.label()
                                         },
-                                        14.,
+                                        13.,
                                         c.ink,
                                     ))
                             }))
@@ -509,167 +648,688 @@ impl Dashboard {
                 )
                 .child(
                     row()
-                        .child(icon("info", 15., c.sub))
+                        .child(icon("info", 14., c.muted))
                         .child(subtitle("协议接入处于实验阶段，具体网关兼容性需验证。", c)),
                 );
         }
+        let content_w = (viewport_w - pad_x * 2.).max(320.);
         let received = v.sessions.values().map(|s| s.received).sum::<u64>();
         let sent = v.sessions.values().map(|s| s.sent).sum::<u64>();
         let flows = v.sessions.values().map(|s| s.flows).sum::<usize>();
-        let mut metrics = row().gap_0();
-        for (label, value, symbol, fg) in [
-            (
-                "在线路由",
-                v.live_route_count().to_string(),
-                "route",
-                c.blue,
-            ),
-            ("活动连接", flows.to_string(), "activity", c.blue),
-            ("已接收", bytes(received), "arrow-down-left", c.good),
-            ("已发送", bytes(sent), "arrow-up-right", c.good),
-        ] {
-            if label != "在线路由" {
-                metrics = metrics.child(div().w(px(1.)).h(px(38.)).bg(rgb(c.line)));
-            }
-            let cell = col()
-                .flex_1()
-                .min_w_0()
-                .px(px(16.))
-                .py(px(6.))
-                .gap(px(3.))
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(icon(symbol, 14., fg))
-                        .child(text(label, 12., c.sub)),
+        let total_opened = v.sessions.values().map(|s| s.opened).sum::<u64>();
+        let live_routes = v.live_route_count();
+        let (rx_rate, tx_rate, peak_rx, series) = self
+            .telemetry
+            .lock()
+            .map(|t| {
+                let (rx, tx) = t.total_rates();
+                let (pr, _) = t.peak_rates();
+                (rx, tx, pr, t.series())
+            })
+            .unwrap_or((0.0, 0.0, 0.0, vec![]));
+        let narrow_hero = content_w < 960.;
+        let telemetry_card = col()
+            .flex_1()
+            .min_w_0()
+            .gap_0()
+            .rounded(px(12.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(c.line))
+            .shadow(c.card_shadow())
+            .child(
+                col()
+                    .w_full()
+                    .flex_1()
+                    .px(px(if narrow_hero { 12. } else { 14. }))
+                    .py(px(12.))
+                    .gap(px(6.))
+                    .justify_between()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .justify_between()
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(5.))
+                                    .child(icon(
+                                        "activity",
+                                        if narrow_hero { 13. } else { 14. },
+                                        c.cyan,
+                                    ))
+                                    .child(title(
+                                        "实时吞吐",
+                                        if narrow_hero { 12.5 } else { 13.5 },
+                                        c.ink,
+                                    ))
+                                    .when(!narrow_hero, |r| {
+                                        r.child(
+                                            badge(
+                                                if online > 0 { "LIVE" } else { "空闲" },
+                                                if online > 0 { c.good } else { c.muted },
+                                                c.soft(if online > 0 { c.good } else { c.muted }),
+                                            )
+                                            .font_family(mono_font())
+                                            .px(px(6.))
+                                            .py(px(1.)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(if narrow_hero { 6. } else { 10. }))
+                                    .child(
+                                        text(
+                                            format!("↓ {}", telemetry::format_rate(rx_rate)),
+                                            if narrow_hero { 10. } else { 11.5 },
+                                            c.cyan,
+                                        )
+                                        .font_family(mono_font()),
+                                    )
+                                    .child(
+                                        text(
+                                            format!("↑ {}", telemetry::format_rate(tx_rate)),
+                                            if narrow_hero { 10. } else { 11.5 },
+                                            c.violet,
+                                        )
+                                        .font_family(mono_font()),
+                                    ),
+                            ),
+                    )
+                    .child(components::sparkline(series, 64., c))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .justify_between()
+                            .child(
+                                text(
+                                    if narrow_hero {
+                                        format!("累计 ↓ {}", bytes(received))
+                                    } else {
+                                        format!("累计 ↓ {}  ↑ {}", bytes(received), bytes(sent))
+                                    },
+                                    if narrow_hero { 10. } else { 10.5 },
+                                    c.sub,
+                                )
+                                .font_family(mono_font())
+                                .truncate(),
+                            )
+                            .child(
+                                text(
+                                    format!("峰值 ↓ {}", telemetry::format_rate(peak_rx)),
+                                    if narrow_hero { 10. } else { 10.5 },
+                                    c.sub,
+                                )
+                                .font_family(mono_font())
+                                .truncate(),
+                            ),
+                    ),
+            );
+        let dist_w = if content_w >= 1440. {
+            312.
+        } else if content_w >= 1200. {
+            280.
+        } else if content_w >= 960. {
+            256.
+        } else {
+            220.
+        };
+        let entry_w = if content_w >= 1440. {
+            412.
+        } else if content_w >= 1200. {
+            388.
+        } else if content_w >= 960. {
+            360.
+        } else {
+            308.
+        };
+        let palette = [c.cyan, c.good, c.violet, c.blue];
+        let (dist_badge, center_val, center_lbl, slices, legend_items, footer_left, footer_right) =
+            if online > 0 {
+                let mut entries: Vec<(String, f64, u64, usize)> = v
+                    .config
+                    .profiles
+                    .iter()
+                    .filter_map(|p| {
+                        let s = v.sessions.get(&p.id).filter(|s| s.phase == Phase::Ready)?;
+                        let (prx, ptx) = self
+                            .telemetry
+                            .lock()
+                            .map(|t| t.profile_rates(p.id))
+                            .unwrap_or((0.0, 0.0));
+                        let grants = s.snapshot.as_ref().map_or(0, |snap| snap.resources.len());
+                        Some((p.alias.clone(), prx + ptx, s.received + s.sent, grants))
+                    })
+                    .collect();
+                let total_rate: f64 = entries.iter().map(|e| e.1).sum();
+                let total_vol: u64 = entries.iter().map(|e| e.2).sum();
+                let mode = if total_rate > 1.0 {
+                    0
+                } else if total_vol > 0 {
+                    1
+                } else {
+                    2
+                };
+                let mut scored: Vec<(String, f64, String)> = entries
+                    .drain(..)
+                    .map(|(name, rate, vol, grants)| {
+                        let (score, label) = match mode {
+                            0 => (rate, telemetry::format_rate(rate)),
+                            1 => (vol as f64, bytes(vol)),
+                            _ => (grants.max(1) as f64, format!("{grants} 路")),
+                        };
+                        (name, score, label)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let sum: f64 = scored.iter().map(|e| e.1).sum::<f64>().max(1.0);
+                let mut folded: Vec<(String, f64, String)> =
+                    scored.iter().take(3).cloned().collect();
+                if scored.len() > 3 {
+                    let rest: f64 = scored[3..].iter().map(|e| e.1).sum();
+                    let label = match mode {
+                        0 => telemetry::format_rate(rest),
+                        1 => bytes(rest as u64),
+                        _ => format!("{} 项", scored.len() - 3),
+                    };
+                    folded.push(("其他".to_owned(), rest, label));
+                }
+                let slices = folded
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| ((e.1 / sum) as f32, palette[i % palette.len()]))
+                    .collect::<Vec<_>>();
+                let legend = folded
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(i, e)| {
+                        (
+                            e.0.clone(),
+                            e.2.clone(),
+                            (e.1 / sum) as f32,
+                            palette[i % palette.len()],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    format!("{online} 路活跃"),
+                    format!("{online}/{count}"),
+                    "在线",
+                    slices,
+                    legend,
+                    format!("在线路由 {live_routes}"),
+                    format!("累计建连 {total_opened}"),
                 )
-                .child(title(value, 19., c.ink).truncate());
-            metrics = metrics.child(if label == "在线路由" {
-                cell.id("metric-routes")
-                    .mx(px(4.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(c.base)))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.go(Page::Rules, w, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
             } else {
-                cell.into_any_element()
-            });
+                let mut groups: Vec<(&'static str, usize)> = Vec::new();
+                for p in &v.config.profiles {
+                    let lbl = p.protocol.label();
+                    if let Some(item) = groups.iter_mut().find(|(k, _)| *k == lbl) {
+                        item.1 += 1;
+                    } else {
+                        groups.push((lbl, 1));
+                    }
+                }
+                groups.sort_by(|a, b| b.1.cmp(&a.1));
+                let proto_count = groups.len();
+                let mut folded: Vec<(String, usize)> = groups
+                    .iter()
+                    .take(3)
+                    .map(|&(k, n)| (k.to_owned(), n))
+                    .collect();
+                if groups.len() > 3 {
+                    let rest: usize = groups[3..].iter().map(|&(_, n)| n).sum();
+                    folded.push(("其他".to_owned(), rest));
+                }
+                let sum = count.max(1) as f32;
+                let slices = folded
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, n))| (*n as f32 / sum, palette[i % palette.len()]))
+                    .collect::<Vec<_>>();
+                let legend = folded
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(i, (k, n))| {
+                        (
+                            k.clone(),
+                            n.to_string(),
+                            *n as f32 / sum,
+                            palette[i % palette.len()],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let forward_count = v
+                    .config
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e.kind, EntryKind::Forward { .. }))
+                    .count();
+                (
+                    format!("{proto_count} 种协议"),
+                    count.to_string(),
+                    "配置",
+                    slices,
+                    legend,
+                    format!("分流规则 {}", v.config.rules.len()),
+                    format!("固定映射 {forward_count}"),
+                )
+            };
+
+        let mut legend_col = col().flex_1().min_w_0().gap(px(5.)).justify_center();
+        for (name, val, frac, color) in legend_items {
+            let w_frac = frac.clamp(0.06, 1.0);
+            legend_col = legend_col.child(
+                col()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(5.))
+                            .justify_between()
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(color)),
+                                    )
+                                    .child(text(name, 10.5, c.ink).truncate()),
+                            )
+                            .child(text(val, 10.5, c.sub).flex_none().font_family(mono_font())),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(2.5))
+                            .rounded_full()
+                            .bg(rgb(c.surface_alt))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(w_frac))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            ),
+                    ),
+            );
         }
-        column = column.child(card(c).px(px(2.)).py(px(7.)).child(metrics));
+
+        let dist_node = col().id("hero-distribution");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let dist_node = gpui_kit::test::TestSupportExt::test_support(dist_node);
+        let distribution_card = dist_node
+            .w(px(dist_w))
+            .flex_none()
+            .gap_0()
+            .rounded(px(12.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(c.line))
+            .shadow(c.card_shadow())
+            .child(
+                col()
+                    .w_full()
+                    .flex_1()
+                    .px(px(if narrow_hero { 11. } else { 14. }))
+                    .py(px(12.))
+                    .gap(px(6.))
+                    .justify_between()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .justify_between()
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(5.))
+                                    .child(icon(
+                                        "blocks",
+                                        if narrow_hero { 13. } else { 14. },
+                                        c.violet,
+                                    ))
+                                    .child(title(
+                                        "通道分布",
+                                        if narrow_hero { 12.5 } else { 13.5 },
+                                        c.ink,
+                                    )),
+                            )
+                            .child(
+                                text(dist_badge, 10., c.muted)
+                                    .font_family(mono_font())
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_1()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(components::donut_ring(
+                                slices,
+                                if narrow_hero { 54. } else { 62. },
+                                center_val,
+                                center_lbl,
+                                c,
+                            ))
+                            .child(legend_col),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .justify_between()
+                            .child(
+                                text(footer_left, 10.5, c.sub)
+                                    .font_family(mono_font())
+                                    .truncate(),
+                            )
+                            .child(
+                                text(footer_right, 10.5, c.sub)
+                                    .font_family(mono_font())
+                                    .truncate(),
+                            ),
+                    ),
+            );
+
         let parts = self.overview.as_ref().expect("nonempty overview");
+        let total_bytes = received.saturating_add(sent);
+        let (rx_share, tx_share) = if total_bytes > 0 {
+            let rx = received as f32 / total_bytes as f32;
+            (rx, 1.0 - rx)
+        } else {
+            (0.0, 0.0)
+        };
+        let online_tile = components::metric_tile(
+            "shield-check",
+            "在线 VPN",
+            format!("{online} / {count}"),
+            if online > 0 { c.good } else { c.muted },
+            components::GaugeBar::single(online as f32 / count.max(1) as f32, c.good),
+            c,
+        );
+        let routes_tile = components::metric_tile(
+            "route",
+            "在线路由",
+            live_routes.to_string(),
+            c.cyan,
+            components::GaugeBar::single(if live_routes > 0 { 1.0 } else { 0.0 }, c.cyan),
+            c,
+        )
+        .id("metric-routes")
+        .cursor_pointer()
+        .hover(move |s| s.border_color(rgb(c.edge(c.cyan))))
+        .on_click(cx.listener(|s, _, w, cx| {
+            s.go(Page::Rules, w, cx);
+            cx.notify();
+        }));
+        let flows_tile = components::metric_tile(
+            "activity",
+            "活动连接",
+            flows.to_string(),
+            c.blue,
+            components::GaugeBar::single(if flows > 0 { 1.0 } else { 0.0 }, c.blue),
+            c,
+        );
+        let traffic_tile = components::metric_tile(
+            "database",
+            "累计流量",
+            bytes(total_bytes),
+            c.violet,
+            components::GaugeBar::split(rx_share, c.cyan, tx_share, c.violet),
+            c,
+        )
+        .id("metric-traffic");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let traffic_tile = gpui_kit::test::TestSupportExt::test_support(traffic_tile);
+
+        column = column
+            .child(
+                row()
+                    .flex_none()
+                    .w_full()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .child(telemetry_card)
+                    .child(distribution_card)
+                    .child(
+                        div()
+                            .w(px(entry_w))
+                            .flex_none()
+                            .child(self.global_entry(v, c, cx)),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(online_tile)
+                    .child(routes_tile)
+                    .child(flows_tile)
+                    .child(traffic_tile),
+            );
+
         let can_connect = parts.can_connect;
         let start = if self.selected.is_empty() {
             "连接全部".into()
         } else {
             format!("连接所选 ({})", self.selected.len())
         };
-        let mut section = card(c).gap_0().child(
-            row()
-                .mb(px(12.))
-                .child(title("VPN 连接", 16., c.ink))
-                .child(btn(
-                    cx,
-                    c,
-                    "open-unified",
-                    "route",
-                    "查看路由",
-                    Style::Link,
-                    |s, w, cx| s.go(Page::Rules, w, cx),
-                ))
-                .child(div().flex_1())
-                .child(
-                    row()
-                        .when(
-                            v.config.profiles.iter().any(|p| v.phase(p.id).active()),
-                            |r| {
-                                r.child(btn(
-                                    cx,
-                                    c,
-                                    "all-off",
-                                    "unplug",
-                                    "全部断开",
-                                    Style::Normal,
-                                    |s, w, cx| s.ask_batch(BatchAction::Disconnect, w, cx),
-                                ))
-                            },
-                        )
-                        .when(can_connect, |r| {
+        let matrix_header = row()
+            .flex_none()
+            .w_full()
+            .px(px(2.))
+            .gap(px(8.))
+            .child(title("VPN 连接矩阵", 15.5, c.ink))
+            .child(
+                badge(
+                    format!("{online}/{count}"),
+                    if online > 0 { c.good } else { c.muted },
+                    c.soft(if online > 0 { c.good } else { c.muted }),
+                )
+                .font_family(mono_font()),
+            )
+            .child(btn(
+                cx,
+                c,
+                "open-unified",
+                "route",
+                "查看路由",
+                Style::Link,
+                |s, w, cx| s.go(Page::Rules, w, cx),
+            ))
+            .child(div().flex_1())
+            .child(
+                row()
+                    .when(
+                        v.config.profiles.iter().any(|p| v.phase(p.id).active()),
+                        |r| {
                             r.child(btn(
                                 cx,
                                 c,
-                                "all-on",
-                                "play",
-                                start,
-                                Style::Primary,
-                                |s, w, cx| {
-                                    if s.selected.is_empty() {
-                                        s.ask_batch(BatchAction::Connect, w, cx);
-                                    } else {
-                                        s.parallel(&s.client.view(), w, cx);
-                                    }
-                                },
+                                "all-off",
+                                "unplug",
+                                "全部断开",
+                                Style::Normal,
+                                |s, w, cx| s.ask_batch(BatchAction::Disconnect, w, cx),
                             ))
-                        }),
-                ),
-        );
-        for (index, part) in parts.rows.iter().enumerate() {
-            // Two text lines (23 + 20), vertical padding (8) and the drop
-            // target's top/bottom gutters. Keep the hit area in the cache.
-            let height = if index + 1 == count { 63. } else { 75. };
-            section = section.child(line(c)).child(
-                part.clone().cached(
-                    StyleRefinement::default()
-                        .w_full()
-                        .h(px(height))
-                        .flex_none(),
-                ),
+                        },
+                    )
+                    .when(can_connect, |r| {
+                        r.child(btn(
+                            cx,
+                            c,
+                            "all-on",
+                            "play",
+                            start,
+                            Style::Primary,
+                            |s, w, cx| {
+                                if s.selected.is_empty() {
+                                    s.ask_batch(BatchAction::Connect, w, cx);
+                                } else {
+                                    s.parallel(&s.client.view(), w, cx);
+                                }
+                            },
+                        ))
+                    }),
             );
+
+        let cols = vpn_grid_columns(content_w, count);
+        let mut grid = col().w_full().gap(px(CARD_GAP));
+        for chunk in parts.rows.chunks(cols) {
+            let mut r = row().w_full().gap(px(CARD_GAP));
+            for part in chunk {
+                r = r.child(
+                    part.clone()
+                        .cached(StyleRefinement::default().flex_1().min_w_0().h(px(CARD_H))),
+                );
+            }
+            for _ in chunk.len()..cols {
+                r = r.child(div().flex_1().min_w_0());
+            }
+            grid = grid.child(r);
         }
-        column.child(section)
+        if pinned {
+            let matrix_scroll = div()
+                .id("vpn-matrix-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(grid.pb(px(pad_y)));
+            column
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(matrix_header)
+                .child(matrix_scroll)
+        } else {
+            column.child(
+                col()
+                    .w_full()
+                    .gap(px(10.))
+                    .mt(px(2.))
+                    .child(matrix_header)
+                    .child(grid),
+            )
+        }
     }
 
-    fn vpn_row(&self, v: &View, index: usize, can_connect: bool, c: Colors, cx: &mut Ui) -> Div {
+    fn vpn_row(
+        &self,
+        v: &View,
+        index: usize,
+        _can_connect: bool,
+        c: Colors,
+        cx: &mut Ui,
+    ) -> Stateful<Div> {
         let count = v.config.profiles.len();
         let p = &v.config.profiles[index];
         let id = p.id;
         let phase = v.phase(id);
         let problem = v.connection_error(id);
         let approval = v.approval_notice(id);
-        let detail_color = if approval.is_some() {
-            c.warn
+        let border_color = if phase == Phase::Ready {
+            c.edge(c.good)
+        } else if phase == Phase::Waiting || approval.is_some() {
+            c.edge(c.warn)
         } else if problem.is_some() {
-            c.bad
+            c.edge(c.bad)
         } else {
-            c.sub
+            c.line
         };
-        let detail = if let Some((_, message)) = approval {
-            message.to_owned()
+        let (rx_rate, tx_rate) = self
+            .telemetry
+            .lock()
+            .map(|t| t.profile_rates(id))
+            .unwrap_or((0.0, 0.0));
+        let meta = if let Some((label, _)) = approval {
+            text(label, 11., c.warn).font_family(mono_font()).truncate()
         } else if let Some(message) = &problem {
-            message.clone()
+            text(message.clone(), 11., c.bad)
+                .font_family(mono_font())
+                .truncate()
         } else if let Some(s) = v.sessions.get(&id).filter(|s| s.phase == Phase::Ready)
             && let Some(snapshot) = s.snapshot.as_ref()
         {
-            if s.sent > 0 || s.received > 0 {
-                format!(
-                    "{}  ·  {} 项路由  ·  ↓ {}  ↑ {}",
-                    p.protocol.label(),
-                    snapshot.resources.len(),
-                    bytes(s.received),
-                    bytes(s.sent)
+            if rx_rate > 1.0 || tx_rate > 1.0 {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .truncate()
+                    .child(
+                        text(
+                            format!("↓ {}", telemetry::format_rate(rx_rate)),
+                            11.,
+                            c.cyan,
+                        )
+                        .font_family(mono_font()),
+                    )
+                    .child(
+                        text(
+                            format!("↑ {}", telemetry::format_rate(tx_rate)),
+                            11.,
+                            c.violet,
+                        )
+                        .font_family(mono_font()),
+                    )
+            } else if s.sent > 0 || s.received > 0 {
+                text(
+                    format!(
+                        "{} 路由 · ↓ {} ↑ {}",
+                        snapshot.resources.len(),
+                        bytes(s.received),
+                        bytes(s.sent)
+                    ),
+                    11.,
+                    c.sub,
                 )
+                .font_family(mono_font())
+                .truncate()
             } else {
-                format!(
-                    "{}  ·  {} 项路由",
-                    p.protocol.label(),
-                    snapshot.resources.len()
+                text(
+                    format!("{} 项在线路由", snapshot.resources.len()),
+                    11.,
+                    c.sub,
                 )
+                .font_family(mono_font())
+                .truncate()
             }
+        } else if phase.active() {
+            text(v.phase_label(id), 11., c.state(phase))
+                .font_family(mono_font())
+                .truncate()
         } else {
-            p.protocol.label().to_owned()
+            let host = compact_host(&p.gateway);
+            text(
+                if host.is_empty() {
+                    "点击连接".to_owned()
+                } else {
+                    host.to_owned()
+                },
+                11.,
+                c.sub,
+            )
+            .font_family(mono_font())
+            .truncate()
         };
         let check = if self.selected.contains(&id) {
             "square-check"
@@ -681,7 +1341,7 @@ impl Dashboard {
             .cursor_pointer()
             .flex_1()
             .min_w_0()
-            .gap(px(9.))
+            .gap(px(8.))
             .when(count > 1, |r| r.child(order::grip(c)))
             .child(profile_icon(p, c))
             .child(
@@ -689,42 +1349,13 @@ impl Dashboard {
                     .flex_1()
                     .min_w_0()
                     .gap_0()
-                    .child(title(p.alias.clone(), 15., c.ink).truncate())
-                    .child(text(detail, 12., detail_color).truncate()),
+                    .child(title(p.alias.clone(), 14., c.ink).truncate())
+                    .child(
+                        text(p.protocol.label(), 11., c.muted)
+                            .font_family(mono_font())
+                            .truncate(),
+                    ),
             );
-        // GPUI needs a stateful hitbox to invalidate hover immediately,
-        // even when no traffic update would otherwise redraw this row.
-        let mut r = row()
-            .id(("overview-row", index))
-            .w_full()
-            .gap(px(11.))
-            .rounded(px(8.))
-            .px(px(6.))
-            .py(px(4.))
-            .hover(move |s| s.bg(rgb(c.base)))
-            .when(can_connect && phase.active(), |r| r.child(div().w(px(30.))))
-            .when(!phase.active(), |r| {
-                r.child(btn(
-                    cx,
-                    c,
-                    format!("check{id}"),
-                    check,
-                    "",
-                    Style::Link,
-                    move |s, _, cx| {
-                        if !s.selected.insert(id) {
-                            s.selected.remove(&id);
-                        }
-                        if let Some(part) =
-                            s.overview.as_ref().and_then(|parts| parts.rows.get(index))
-                        {
-                            App::notify(cx, part.entity_id());
-                        }
-                    },
-                ))
-            })
-            .child(order::source(identity, v, index, c, cx))
-            .child(status_badge(v, id, c).mr(px(8.)));
         let action = if phase == Phase::Waiting {
             "去验证"
         } else if phase.active() {
@@ -732,18 +1363,71 @@ impl Dashboard {
         } else {
             "连接"
         };
-        r = r
-            .child(btn(
+        let top_tier = row()
+            .w_full()
+            .flex_1()
+            .min_w_0()
+            .px(px(13.))
+            .pt(px(11.))
+            .pb(px(8.))
+            .gap(px(8.))
+            .child(order::source(identity, v, index, c, cx))
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(4.))
+                    .child(status_badge(v, id, c))
+                    .child(btn(
+                        cx,
+                        c,
+                        format!("go{id}"),
+                        "chevron-right",
+                        "",
+                        Style::Link,
+                        move |s, w, cx| s.go(Page::Details(id), w, cx),
+                    )),
+            );
+        let bottom_tier = row()
+            .w_full()
+            .h(px(42.))
+            .flex_none()
+            .px(px(12.))
+            .gap(px(8.))
+            .justify_between()
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .when(!phase.active(), |r| {
+                        r.child(btn(
+                            cx,
+                            c,
+                            format!("check{id}"),
+                            check,
+                            "",
+                            Style::Link,
+                            move |s, _, cx| {
+                                if !s.selected.insert(id) {
+                                    s.selected.remove(&id);
+                                }
+                                if let Some(part) =
+                                    s.overview.as_ref().and_then(|parts| parts.rows.get(index))
+                                {
+                                    App::notify(cx, part.entity_id());
+                                }
+                            },
+                        ))
+                    })
+                    .child(div().flex_1().min_w_0().child(meta)),
+            )
+            .child(components::toggle_pill(
                 cx,
                 c,
                 format!("start{id}"),
-                "",
+                phase.active() && phase != Phase::Waiting,
+                phase == Phase::Waiting,
                 action,
-                if phase.active() && phase != Phase::Waiting {
-                    Style::Normal
-                } else {
-                    Style::Primary
-                },
                 move |s, w, cx| {
                     if phase == Phase::Waiting {
                         s.go(Page::Details(id), w, cx);
@@ -753,23 +1437,28 @@ impl Dashboard {
                         s.connect(id, w, cx);
                     }
                 },
-            ))
-            .child(btn(
-                cx,
-                c,
-                format!("go{id}"),
-                "chevron-right",
-                "",
-                Style::Link,
-                move |s, w, cx| s.go(Page::Details(id), w, cx),
             ));
-        // Include the whitespace beside the divider in the drop target.
-        let slot = div()
+        let card_node = col()
+            .id(("overview-row", index))
             .w_full()
-            .pt(px(12.))
-            .when(index + 1 < count, |d| d.pb(px(12.)))
-            .child(r);
-        order::target(slot, id, index, c, cx)
+            .h_full()
+            .gap_0()
+            .rounded(px(12.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(border_color))
+            .shadow(c.card_shadow())
+            .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
+            .child(top_tier)
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(12.))
+                    .h(px(1.))
+                    .bg(theme::rgba_hex(c.line, if c.dark { 0x70 } else { 0x99 })),
+            )
+            .child(bottom_tier);
+        order::target(card_node, id, index, c, cx)
     }
 
     pub(super) fn preferences(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
@@ -854,20 +1543,62 @@ impl Dashboard {
                 )),
             );
         panel = panel.child(self.update_card(v, c, cx)).child(prefs);
-        let mut creds = card(c).child(title("登录凭据", 16., c.ink)).child(subtitle(
-            if cfg!(target_os = "macos") {
-                "各 VPN 的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
-            } else {
-                "按登录时的选择保存密码、访问令牌或会话。Tailscale 登录后自动保存设备身份。不会保存验证码或预授权密钥。"
-            },
-            c,
-        ));
-        if v.saved.is_empty() && v.resumable.is_empty() && v.terminal_only.is_empty() {
+        const AUTO_COLLAPSE_THRESHOLD: usize = 3;
+        let saved_profiles: Vec<_> = v
+            .config
+            .profiles
+            .iter()
+            .filter(|p| v.has_credentials(p.id))
+            .collect();
+        let cred_count = saved_profiles.len();
+        let creds_expanded = self
+            .creds_expanded
+            .unwrap_or(cred_count <= AUTO_COLLAPSE_THRESHOLD);
+        let mut creds = card(c)
+            .child(
+                row()
+                    .child(title("登录凭据", 16., c.ink))
+                    .when(cred_count > 0, |r| {
+                        r.child(
+                            badge(format!("{cred_count} 项"), c.sub, c.surface_alt)
+                                .font_family(mono_font()),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(cred_count > 0, |r| {
+                        let label = if creds_expanded {
+                            "收起".to_owned()
+                        } else {
+                            format!("展开 ({cred_count})")
+                        };
+                        r.child(btn(
+                            cx,
+                            c,
+                            "toggle-creds",
+                            if creds_expanded {
+                                "chevron-left"
+                            } else {
+                                "chevron-right"
+                            },
+                            label,
+                            Style::Normal,
+                            move |s, _, _| s.creds_expanded = Some(!creds_expanded),
+                        ))
+                    }),
+            )
+            .child(subtitle(
+                if cfg!(target_os = "macos") {
+                    "各 VPN 的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
+                } else {
+                    "按登录时的选择保存密码、访问令牌或会话。Tailscale 登录后自动保存设备身份。不会保存验证码或预授权密钥。"
+                },
+                c,
+            ));
+        if cred_count == 0 {
             creds = creds.child(text("没有保存的登录凭据", 13., c.sub));
-        }
-        for p in v.config.profiles.iter().filter(|p| v.has_credentials(p.id)) {
-            let id = p.id;
-            creds = creds.child(
+        } else if creds_expanded {
+            let cred_row = |p: &Profile, cx: &mut Ui| {
+                let id = p.id;
                 row()
                     .justify_between()
                     .child(
@@ -884,8 +1615,29 @@ impl Dashboard {
                         "移除登录凭据",
                         Style::Danger,
                         move |s, _, _| s.send(Action::Forget(id)),
-                    )),
-            );
+                    ))
+            };
+            if cred_count > 6 {
+                let mut scroller = col()
+                    .id("creds-scroll")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(c.surface_alt))
+                    .border_1()
+                    .border_color(rgb(c.line));
+                for p in saved_profiles {
+                    scroller = scroller.child(cred_row(p, cx));
+                }
+                creds = creds.child(scroller);
+            } else {
+                for p in saved_profiles {
+                    creds = creds.child(cred_row(p, cx));
+                }
+            }
         }
         panel = panel.child(creds);
         let report = card(c)
@@ -905,13 +1657,13 @@ impl Dashboard {
             )
             .child(subtitle("仅本机预览显示 VPN 名称，复制时会替换为编号。", c))
             .child(
-                text(v.report_preview(), 13., c.sub)
+                text(v.report_preview(), 12.5, c.sub)
                     .font_family(mono_font())
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(c.line))
                     .p(px(14.))
-                    .bg(rgb(c.base)),
+                    .bg(rgb(c.surface_alt)),
             );
         panel = panel.child(report).child(self.log_card(v, c, cx));
         let mut about = row().justify_between().child(subtitle(

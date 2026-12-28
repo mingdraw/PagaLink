@@ -100,22 +100,45 @@ impl ksni::Tray for Indicator {
             Self::item(&self.state.summary(), None),
         ];
         for vpn in &self.state.vpns {
-            let detail = if vpn.phase == Phase::Waiting {
-                "去验证"
-            } else {
-                "查看详情"
+            let marker = match vpn.phase {
+                Phase::Ready => "●",
+                Phase::Waiting => "◐",
+                _ => "○",
             };
-            let mut submenu = vec![Self::item(
-                &format!("{}  ·  {detail}", vpn.protocol),
-                page(Page::Details(vpn.id)),
-            )];
-            if let Some((label, command)) = vpn.action(self.state.version) {
-                submenu.push(Self::item(label, Some(command)));
+            let escaped = vpn.name.replace('_', "__");
+            if vpn.phase == Phase::Waiting {
+                items.push(Self::item(
+                    &format!("{marker} {escaped}  ·  {}（去验证）", vpn.label),
+                    page(Page::Details(vpn.id)),
+                ));
+            } else if let Some((action_label, command)) = vpn.action(self.state.version) {
+                items.push(Self::item(
+                    &format!("{marker} {escaped}  ·  {}（{action_label}）", vpn.label),
+                    Some(command),
+                ));
+            } else {
+                items.push(Self::item(
+                    &format!("{marker} {escaped}  ·  {}", vpn.label),
+                    page(Page::Details(vpn.id)),
+                ));
             }
+        }
+        if !self.state.vpns.is_empty() {
+            let details: Vec<_> = self
+                .state
+                .vpns
+                .iter()
+                .map(|vpn| {
+                    Self::item(
+                        &format!("{}  ·  {}", vpn.name.replace('_', "__"), vpn.protocol),
+                        page(Page::Details(vpn.id)),
+                    )
+                })
+                .collect();
             items.push(
                 SubMenu {
-                    label: format!("{}  ·  {}", vpn.name.replace('_', "__"), vpn.label),
-                    submenu,
+                    label: "查看 VPN 详情".into(),
+                    submenu: details,
                     ..Default::default()
                 }
                 .into(),
@@ -195,7 +218,7 @@ impl Tray {
         self.online.clone()
     }
 
-    pub fn poll(&mut self, client: &Client, view: &View) -> Option<Destination> {
+    pub fn poll(&mut self, client: &Client, view: &View) -> Option<TraySignal> {
         let mut show = None;
         while let Ok(command) = self.events.try_recv() {
             if !dispatch(command, client, view, &mut show) {
@@ -210,6 +233,6 @@ impl Tray {
             *state = next;
             true
         });
-        show
+        show.map(TraySignal::Open)
     }
 }

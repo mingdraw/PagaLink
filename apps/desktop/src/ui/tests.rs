@@ -456,8 +456,11 @@ fn dragging_either_list_updates_both_without_opening_details_or_resetting_forms(
         let content = cx.new(|cx| Dashboard::new(client.clone(), w, cx));
         Root::new(content, w, cx)
     });
-    let nav = |id| SharedString::from(format!("vpn-{id}"));
     let home = |id| SharedString::from(format!("detail{id}"));
+    let pos = |w: &Window, id| {
+        let bounds = w.find(home(id)).bounds();
+        (bounds.top(), bounds.left())
+    };
     let wait_for = |first| {
         let start = std::time::Instant::now();
         while client.view().config.profiles[0].id != first {
@@ -474,23 +477,13 @@ fn dragging_either_list_updates_both_without_opening_details_or_resetting_forms(
         w.drag_to(home(a), home(b), cx);
         wait_for(b);
         w.render_frame(cx);
-        assert!(w.find(nav(b)).bounds().top() < w.find(nav(a)).bounds().top());
-        assert!(w.find(home(b)).bounds().top() < w.find(home(a)).bounds().top());
+        assert!(pos(w, b) < pos(w, a));
         assert_eq!(w.find("all-on").label(), Some("连接所选 (1)"));
-        w.drag_to(nav(a), nav(b), cx);
+        w.drag_to(home(a), home(b), cx);
         wait_for(a);
         w.render_frame(cx);
-        assert!(w.find(nav(a)).bounds().top() < w.find(nav(b)).bounds().top());
-        assert!(w.find(home(a)).bounds().top() < w.find(home(b)).bounds().top());
-        w.click("add", cx);
-        w.click("VPN 名称", cx);
-        w.input("未保存的名称", cx);
-        w.drag_to(nav(b), nav(a), cx);
-        wait_for(b);
-        w.render_frame(cx);
-        assert_eq!(w.find("VPN 名称").value(), Some("未保存的名称"));
-        assert_eq!(client.view().version, 0);
-        w.click(nav(a), cx);
+        assert!(pos(w, a) < pos(w, b));
+        w.click(home(a), cx);
         assert!(w.find("edit").visible());
     })
     .unwrap();
@@ -554,19 +547,116 @@ fn long_lists_scroll_at_their_own_edges_only(cx: &mut TestAppContext) {
             .clone()
             .downcast::<Dashboard>()
             .unwrap();
-        let d = main.read(cx);
-        for (list, other) in [(&d.nav_scroll, &d.scroll), (&d.scroll, &d.nav_scroll)] {
-            let bounds = list.bounds();
-            let top = point(bounds.center().x, bounds.top() + px(1.));
-            let bottom = point(bounds.center().x, bounds.bottom() - px(1.));
-            assert!(!scroll_edge(list, top));
-            assert!(!scroll_edge(list, bounds.center()));
-            assert!(!scroll_edge(other, bottom));
-            assert!(scroll_edge(list, bottom));
-            assert!(list.offset().y < px(0.));
-            assert!(scroll_edge(list, top));
-            assert_eq!(list.offset().y, px(0.));
+        let list = main.read(cx).scroll.clone();
+        let bounds = list.bounds();
+        let top = point(bounds.center().x, bounds.top() + px(1.));
+        let bottom = point(bounds.center().x, bounds.bottom() - px(1.));
+        let traffic_top = w.find("metric-traffic").bounds().top();
+        assert!(!scroll_edge(&list, top));
+        assert!(!scroll_edge(&list, bounds.center()));
+        assert!(scroll_edge(&list, bottom));
+        assert!(list.offset().y < px(0.));
+        w.render_frame(cx);
+        assert_eq!(w.find("metric-traffic").bounds().top(), traffic_top);
+        assert!(scroll_edge(&list, top));
+        assert_eq!(list.offset().y, px(0.));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn vpn_card_grid_adapts_columns_to_window_width(cx: &mut TestAppContext) {
+    use super::overview::vpn_grid_columns;
+    assert_eq!(vpn_grid_columns(452., 6), 1);
+    assert_eq!(vpn_grid_columns(812., 6), 2);
+    assert_eq!(vpn_grid_columns(1032., 6), 3);
+    assert_eq!(vpn_grid_columns(1392., 6), 4);
+    assert_eq!(vpn_grid_columns(1572., 6), 5);
+    assert_eq!(vpn_grid_columns(1892., 6), 6);
+    assert_eq!(vpn_grid_columns(1032., 2), 2);
+
+    let make_config = || {
+        let mut cfg = Settings::default();
+        for i in 0..6 {
+            let mut p = Profile::demo(i % 2 == 0);
+            p.alias = format!("环境 {i}");
+            cfg.profiles.push(p);
         }
+        crate::backend::prepare_entries(&mut cfg);
+        cfg
+    };
+
+    for (width, expected_cols) in [
+        (860., 2usize),
+        (1080., 3usize),
+        (1440., 4usize),
+        (1720., 5usize),
+    ] {
+        let cfg = make_config();
+        let ids: Vec<_> = cfg.profiles.iter().map(|p| p.id).collect();
+        mount(cx, width, 720., cfg, |w, _, rx, _| {
+            assert!(w.find("hero-distribution").visible());
+            assert!(w.find("metric-traffic").visible());
+            assert!(w.try_find("metric-conflicts").is_none());
+            let row0_top = w
+                .find(SharedString::from(format!("detail{}", ids[0])))
+                .bounds()
+                .top();
+            for &id in &ids[1..expected_cols] {
+                let top = w
+                    .find(SharedString::from(format!("detail{id}")))
+                    .bounds()
+                    .top();
+                assert_eq!(
+                    top, row0_top,
+                    "width={width} expected {expected_cols} columns"
+                );
+            }
+            let next_top = w
+                .find(SharedString::from(format!("detail{}", ids[expected_cols])))
+                .bounds()
+                .top();
+            assert!(
+                next_top > row0_top,
+                "width={width} expected card {expected_cols} on next row"
+            );
+            assert!(rx.is_empty());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn preferences_collapse_credentials_and_logs_when_many_vpns(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    for i in 0..6 {
+        let mut p = Profile::demo(i % 2 == 0);
+        p.alias = format!("节点 {i}");
+        cfg.profiles.push(p);
+    }
+    crate::backend::prepare_entries(&mut cfg);
+    let first = cfg.profiles[0].id;
+    let ids: Vec<_> = cfg.profiles.iter().map(|p| p.id).collect();
+    mount(cx, 1080., 1200., cfg, |w, client, rx, cx| {
+        for id in ids {
+            client.test_resumable(id, true);
+        }
+        w.click("prefs", cx);
+        let forget = SharedString::from(format!("forget{first}"));
+        let open_log = SharedString::from(format!("open-log-{first}"));
+        assert!(w.find("toggle-creds").visible());
+        assert!(w.find("toggle-logs").visible());
+        assert!(w.try_find(forget.clone()).is_none());
+        assert!(w.try_find(open_log.clone()).is_none());
+
+        w.click("toggle-creds", cx);
+        assert!(w.find(forget.clone()).visible());
+        w.click("toggle-creds", cx);
+        assert!(w.try_find(forget).is_none());
+
+        w.click("toggle-logs", cx);
+        assert!(w.find(open_log.clone()).visible());
+        w.click("toggle-logs", cx);
+        assert!(w.try_find(open_log).is_none());
         assert!(rx.is_empty());
     });
 }
@@ -3449,4 +3539,65 @@ fn details_filter_updates_immediately_enter_submits_forms_and_error_dismisses(
         ));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn topbar_double_click_covers_empty_titlebar_without_blocking_controls(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseUpEvent, point};
+    let mut cfg = Settings::default();
+    crate::desktop::demo(&mut cfg);
+    mount(cx, 1120., 800., cfg, |w, _, _, cx| {
+        w.render_frame(cx);
+        let topbar = w.find("topbar").bounds();
+        let brand = w.find("brand-home").bounds();
+        let home_tab = w.find("layout-dashboard").bounds();
+        let prefs_tab = w.find("prefs").bounds();
+        let palette_btn = w.find("open-palette").bounds();
+        let left_gap = point((brand.right() + home_tab.left()) / 2., topbar.center().y);
+        let right_gap = point(
+            (prefs_tab.right() + palette_btn.left()) / 2.,
+            topbar.center().y,
+        );
+        assert!(topbar.contains(&left_gap) && topbar.contains(&right_gap));
+        assert!(brand.right() < left_gap.x && left_gap.x < home_tab.left());
+        assert!(prefs_tab.right() < right_gap.x && right_gap.x < palette_btn.left());
+        let modifiers = w.modifiers();
+        let clicks: &[usize] = if cfg!(target_os = "linux") {
+            &[1]
+        } else {
+            &[1, 2]
+        };
+        for position in [left_gap, right_gap] {
+            for &click_count in clicks {
+                w.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers,
+                        click_count,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+                w.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers,
+                        click_count,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+            }
+        }
+        assert!(w.try_find("open-unified").is_some());
+        w.click("route", cx);
+        assert!(w.try_find("open-unified").is_none());
+        w.click("brand-home", cx);
+        assert!(w.try_find("open-unified").is_some());
+    });
 }

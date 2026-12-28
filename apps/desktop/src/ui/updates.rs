@@ -151,7 +151,9 @@ impl Dashboard {
                 .gap(px(8.))
                 .rounded(px(8.))
                 .p(px(14.))
-                .bg(rgb(c.base))
+                .bg(rgb(c.surface_alt))
+                .border_1()
+                .border_color(rgb(c.line))
                 .child(actions);
             if let UpdatePhase::Downloading(percent) = status.phase {
                 detail = detail.child(

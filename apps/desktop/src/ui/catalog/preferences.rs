@@ -56,15 +56,38 @@ fn destination(span: Span<'_>, c: Colors) -> Div {
     row()
         .min_w_0()
         .flex_1()
-        .gap(px(7.))
-        .child(icon(if is_ip { "server" } else { "globe" }, 14., c.sub))
-        .child(text(span.pattern.to_string(), 14., c.ink).min_w_0())
-        .child(subtitle(format!("·  {}", span.ports()), c).flex_none())
+        .gap(px(8.))
+        .child(
+            row()
+                .flex_none()
+                .size(px(26.))
+                .justify_center()
+                .rounded(px(7.))
+                .bg(rgb(c.soft(if is_ip { c.violet } else { c.cyan })))
+                .child(icon(
+                    if is_ip { "server" } else { "globe" },
+                    13.5,
+                    if is_ip { c.violet } else { c.cyan },
+                )),
+        )
+        .child(
+            title(span.pattern.to_string(), 13.5, c.ink)
+                .font_family(mono_font())
+                .min_w_0()
+                .truncate(),
+        )
+        .child(
+            badge(format!("TCP {}", span.ports()), c.sub, c.card)
+                .font_family(mono_font())
+                .border_1()
+                .border_color(rgb(c.line)),
+        )
 }
 
 pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Div {
     let item = &v.conflicts.items[index];
-    let mut options = row().gap(px(7.)).flex_wrap();
+    let unresolved = item.selected.is_none();
+    let mut options = row().gap(px(8.)).flex_wrap();
     for p in v
         .config
         .profiles
@@ -73,14 +96,47 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
     {
         let rule = item.preference(p.id);
         let selected = item.selected == Some(p.id);
-        options = options.child(btn(
-            cx,
-            c,
-            format!("prefer-{index}-{}", p.id),
-            if selected { "check" } else { "" },
-            p.alias.clone(),
-            if selected { Style::On } else { Style::Normal },
-            move |s, _, _| {
+        let border = if selected {
+            c.edge(c.cyan)
+        } else {
+            c.border_glow
+        };
+        let bg = if selected { c.tint } else { c.card };
+        let node = row().id(SharedString::from(format!("prefer-{index}-{}", p.id)));
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let node = gpui_kit::test::TestSupportExt::test_support(node);
+        let choice = node
+            .role(Role::Button)
+            .aria_label(p.alias.clone())
+            .cursor_pointer()
+            .flex_none()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .hover(move |s| s.bg(rgb(c.elevated)))
+            .child(icon(
+                if selected {
+                    "check"
+                } else {
+                    protocol_icon(p.protocol)
+                },
+                13.,
+                if selected { c.cyan } else { c.sub },
+            ))
+            .child(title(
+                p.alias.clone(),
+                12.5,
+                if selected { c.ink } else { c.sub },
+            ))
+            .when(selected, |r| {
+                r.child(badge("生效", c.good, c.soft(c.good)).py(px(0.5)))
+            })
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.error = None;
                 let view = s.client.view();
                 let Some(current) = view
                     .conflicts
@@ -89,19 +145,20 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
                     .find(|r| r.same_scope(&rule) && r.owners.contains(&rule.profile))
                 else {
                     s.error = Some("路由已更新，请重新选择".into());
+                    cx.notify();
                     return;
                 };
-                // A broader saved preference may already choose this VPN.
-                // Clicking its check mark must not silently add a narrower rule.
                 if current.selected == Some(rule.profile) {
+                    cx.notify();
                     return;
                 }
                 let mut cfg = view.copy_config();
                 cfg.rules.retain(|r| !current.same_scope(r));
                 cfg.rules.push(rule.clone());
                 s.save_at(view.version, cfg, Page::Rules);
-            },
-        ));
+                cx.notify();
+            }));
+        options = options.child(choice);
     }
     let state = if item.selected.is_some() {
         state_chip("已选择", c.good, c)
@@ -109,27 +166,43 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
         state_chip("待选择", c.warn, c)
     };
     col()
-        .gap(px(8.))
+        .gap(px(7.))
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .bg(rgb(c.surface_alt))
+        .border_1()
+        .border_color(rgb(if unresolved { c.edge(c.warn) } else { c.line }))
         .child(
             row()
                 .child(destination(Span::conflict(item), c))
                 .child(state),
         )
-        .child(options)
+        .child(
+            row()
+                .gap(px(8.))
+                .child(subtitle("首选 VPN", c).flex_none())
+                .child(options.flex_1()),
+        )
 }
 
 pub(super) fn saved_row(rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
     let span = Span::preferred(rule).expect("catalog indexes only validated preferences");
     let alias = v.profile(rule.profile).map_or("", |p| &p.alias);
     let (label, color) = match v.live_grants(rule.profile) {
-        None => ("等待上线", c.sub),
+        None => ("等待上线", c.muted),
         Some(s) if s.iter().any(|r| Span::grant(r).covers(span)) => ("生效中", c.good),
         Some(s) if s.iter().any(|r| Span::grant(r).overlaps(span)) => ("部分匹配", c.warn),
         Some(_) => ("无匹配路由", c.sub),
     };
     let key = rule.id;
     col()
-        .gap(px(6.))
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(10.))
+        .bg(rgb(c.surface_alt))
+        .border_1()
+        .border_color(rgb(c.line))
         .child(
             row()
                 .child(destination(span, c))
@@ -138,7 +211,7 @@ pub(super) fn saved_row(rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
         .child(
             row()
                 .child(
-                    text(format!("首选 VPN  ·  {alias}"), 13., c.ink)
+                    text(format!("首选 VPN  ·  {alias}"), 12.5, c.sub)
                         .min_w_0()
                         .flex_1()
                         .truncate(),

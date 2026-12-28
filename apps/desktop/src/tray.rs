@@ -2,6 +2,8 @@ use crate::{
     backend::{Action, Client, View},
     ui::Page,
 };
+#[cfg(not(target_os = "linux"))]
+use gpui_kit::{Bounds, Pixels};
 use gpui_kit::{SvgRenderer, SvgSize, size};
 use image_codec::RgbaImage;
 use pagalink_contracts::{Phase, Uuid, wire::SessionId};
@@ -10,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(not(target_os = "linux"))]
 use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 
 #[cfg(target_os = "linux")]
@@ -20,6 +22,12 @@ mod linux;
 pub use linux::Tray;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(
+    not(target_os = "linux"),
+    test,
+    all(feature = "visual-check", debug_assertions)
+))]
+pub(crate) mod popover;
 
 #[cfg(not(target_os = "linux"))]
 pub struct Tray {
@@ -29,6 +37,7 @@ pub struct Tray {
     #[cfg(target_os = "windows")]
     symbol: RgbaImage,
     events: async_channel::Receiver<MenuEvent>,
+    clicks: async_channel::Receiver<TrayIconEvent>,
     state: MenuState,
     commands: HashMap<MenuId, Command>,
 }
@@ -96,12 +105,26 @@ impl Badge {
 pub(crate) enum Destination {
     Main,
     Page(Page),
+    #[cfg(any(
+        not(target_os = "linux"),
+        test,
+        all(feature = "visual-check", debug_assertions)
+    ))]
+    Conflicts,
     Connect(Uuid, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TraySignal {
+    Open(Destination),
+    #[cfg(not(target_os = "linux"))]
+    TogglePopover(Option<Bounds<Pixels>>),
 }
 
 #[derive(Clone, Copy)]
 enum Command {
     Show(Destination),
+    #[cfg(any(target_os = "linux", test))]
     Stop(SessionId),
     StopAll,
     Exit,
@@ -118,6 +141,7 @@ struct Vpn {
 }
 
 impl Vpn {
+    #[cfg(any(target_os = "linux", test))]
     fn action(&self, version: u64) -> Option<(&'static str, Command)> {
         match self.phase {
             Phase::Stopping => None,
@@ -179,47 +203,16 @@ impl MenuState {
             entry
         };
         let page = |p| Command::Show(Destination::Page(p));
+        let can_stop = self
+            .vpns
+            .iter()
+            .any(|vpn| vpn.phase.active() && vpn.phase != Phase::Stopping);
         menu.append_items(&[
             &item("显示 PagaLink", Command::Show(Destination::Main), true),
             &MenuItem::new(&self.entrance, false, None),
-            &PredefinedMenuItem::separator(),
             &MenuItem::new(self.summary(), false, None),
-        ])
-        .ok()?;
-        for vpn in &self.vpns {
-            // Native menu titles interpret '&' as the mnemonic prefix.
-            let title = format!("{}  ·  {}", vpn.name.replace('&', "&&"), vpn.label);
-            let submenu = Submenu::new(title, true);
-            let detail = if vpn.phase == Phase::Waiting {
-                "去验证"
-            } else {
-                "查看详情"
-            };
-            submenu
-                .append(&item(
-                    &format!("{}  ·  {detail}", vpn.protocol),
-                    page(Page::Details(vpn.id)),
-                    true,
-                ))
-                .ok()?;
-            if let Some((label, command)) = vpn.action(self.version) {
-                submenu.append(&item(label, command, true)).ok()?;
-            }
-            menu.append(&submenu).ok()?;
-        }
-        if self.vpns.is_empty() {
-            menu.append(&item("添加 VPN…", page(Page::Edit(None)), true))
-                .ok()?;
-        } else {
-            let can_stop = self
-                .vpns
-                .iter()
-                .any(|vpn| vpn.phase.active() && vpn.phase != Phase::Stopping);
-            menu.append(&item("断开全部连接", Command::StopAll, can_stop))
-                .ok()?;
-        }
-        menu.append_items(&[
             &PredefinedMenuItem::separator(),
+            &item("断开全部连接", Command::StopAll, can_stop),
             &item("统一路由", page(Page::Rules), true),
             &item("路由诊断", page(Page::Diagnose), true),
             &item("设置与日志", page(Page::Preferences), true),
@@ -256,11 +249,12 @@ pub(crate) fn render_symbol(renderer: &SvgRenderer) -> Option<RgbaImage> {
 fn dispatch(
     command: Command,
     client: &Client,
-    view: &View,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_variables))] view: &View,
     show: &mut Option<Destination>,
 ) -> bool {
     match command {
         Command::Show(destination) => *show = Some(destination),
+        #[cfg(any(target_os = "linux", test))]
         Command::Stop(session) => {
             if view
                 .sessions
@@ -299,7 +293,9 @@ impl Tray {
         let state = MenuState::read(&client.view());
         let (menu, commands) = state.menu()?;
         let wake = client.wake_sender();
+        let click_wake = wake.clone();
         let (tx, events) = async_channel::bounded(16);
+        let (click_tx, clicks) = async_channel::bounded(8);
         let pixels = render_symbol(renderer)?;
         #[cfg(target_os = "windows")]
         let symbol = pixels.clone();
@@ -309,6 +305,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_icon(Icon::from_rgba(pixels.into_raw(), width, height).ok()?)
             .with_icon_as_template(true)
+            .with_menu_on_left_click(false)
             .with_tooltip("PagaLink")
             .with_menu(Box::new(menu))
             .build()
@@ -317,6 +314,19 @@ impl Tray {
             let _ = tx.try_send(event);
             let _ = wake.try_send(());
         }));
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                let _ = click_tx.try_send(event);
+                let _ = click_wake.try_send(());
+            }
+        }));
         Some(Self {
             #[cfg(target_os = "macos")]
             dot: macos::Dot::attach(&icon, state.badge),
@@ -324,11 +334,13 @@ impl Tray {
             symbol,
             icon,
             events,
+            clicks,
             state,
             commands,
         })
     }
-    pub fn poll(&mut self, client: &Client, view: &View) -> Option<Destination> {
+    pub fn poll(&mut self, client: &Client, view: &View) -> Option<TraySignal> {
+        let mut signal = None;
         let mut show = None;
         while let Ok(event) = self.events.try_recv() {
             let Some(&command) = self.commands.get(&event.id) else {
@@ -336,6 +348,15 @@ impl Tray {
             };
             if !dispatch(command, client, view, &mut show) {
                 return None;
+            }
+        }
+        if let Some(dest) = show {
+            signal = Some(TraySignal::Open(dest));
+        }
+        while let Ok(event) = self.clicks.try_recv() {
+            if signal.is_none() {
+                let anchor = self.anchor_from_event(&event);
+                signal = Some(TraySignal::TogglePopover(anchor));
             }
         }
         let state = MenuState::read(view);
@@ -360,7 +381,31 @@ impl Tray {
             self.commands = commands;
             self.state = state;
         }
-        show
+        signal
+    }
+
+    fn anchor_from_event(&self, event: &TrayIconEvent) -> Option<Bounds<Pixels>> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = event;
+            return macos::anchor_rect(&self.icon);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let TrayIconEvent::Click { rect, .. } = event {
+                return Some(Bounds::new(
+                    gpui_kit::point(
+                        gpui_kit::px(rect.position.x as f32),
+                        gpui_kit::px(rect.position.y as f32),
+                    ),
+                    gpui_kit::size(
+                        gpui_kit::px(rect.size.width as f32),
+                        gpui_kit::px(rect.size.height as f32),
+                    ),
+                ));
+            }
+            None
+        }
     }
 }
 

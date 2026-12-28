@@ -325,7 +325,7 @@ impl Dashboard {
         cx: &mut Ui,
     ) -> Div {
         let back = profile.map_or(Page::Home, Page::Details);
-        let mut content = card(c).child(self.input("本机监听端口", &self.fields[0], c));
+        let mut content = col().child(self.input("本机监听端口", &self.fields[0], c));
         if profile.is_some() {
             content = content
                 .child(self.input("目标地址与端口", &self.fields[1], c))
@@ -347,35 +347,36 @@ impl Dashboard {
                 c,
             ));
         }
-        col()
-            .child(header(
-                if profile.is_some() {
-                    "配置 TCP 映射"
-                } else {
-                    "配置本机代理"
-                },
-                "仅监听 127.0.0.1，不会替换系统代理。",
-                c,
-            ))
-            .when_some(profile.filter(|_| edit.is_none()), |panel, id| {
-                panel.child(row().child(btn(
+        components::sheet_frame(
+            if profile.is_some() {
+                "配置 TCP 映射"
+            } else {
+                "配置本机代理"
+            },
+            "仅监听 127.0.0.1，不会替换系统代理。",
+            c.cyan,
+            c,
+            col()
+                .when_some(profile.filter(|_| edit.is_none()), |panel, id| {
+                    panel.child(row().child(btn(
+                        cx,
+                        c,
+                        "back-rule",
+                        "route",
+                        "改为添加域名或 IP 路由",
+                        Style::Link,
+                        move |s, w, cx| s.go(Page::Rule(id), w, cx),
+                    )))
+                })
+                .child(content.child(form_actions(
                     cx,
                     c,
-                    "back-rule",
-                    "route",
-                    "改为添加域名或 IP 路由",
-                    Style::Link,
-                    move |s, w, cx| s.go(Page::Rule(id), w, cx),
-                )))
-            })
-            .child(content.child(form_actions(
-                cx,
-                c,
-                back,
-                "back-map",
-                ("save-map", "check", "保存"),
-                move |s, w, cx| s.submit_mapping(profile, edit, w, cx),
-            )))
+                    back,
+                    "back-map",
+                    ("save-map", "check", "保存"),
+                    move |s, w, cx| s.submit_mapping(profile, edit, w, cx),
+                ))),
+        )
     }
 
     fn tunnel_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
@@ -387,31 +388,34 @@ impl Dashboard {
         let (message, color) = match v.tun {
             Status::Off if enabled && !ready => ("等待组件就绪", c.warn),
             Status::Off if enabled => ("启动中", c.warn),
-            Status::Off => ("未启用", c.sub),
+            Status::Off => ("未启用", c.muted),
             Status::Authorizing => ("启动中", c.warn),
             Status::Recovering => ("恢复中", c.warn),
             Status::Running | Status::Full => ("已启用", c.good),
             Status::Fallback(_) => ("已回退", c.warn),
             Status::Failed(_) => ("启动失败", c.bad),
         };
-        let mut head = row()
-            .flex_wrap()
-            .child(mark("network", c.blue, c.tint))
-            .child(title("虚拟网卡", 16., c.ink))
-            .child(state_chip(message, color, c))
-            .child(div().flex_1())
-            .child(self.capture_modes(full, fallback, c, cx));
-        if matches!(v.tun, Status::Failed(_)) {
-            head = head.child(btn(
-                cx,
-                c,
-                "retry-tunnel",
-                "refresh-cw",
-                "重试",
-                Style::Link,
-                |s, _, _| s.send(Action::RetryTunnel),
-            ));
-        }
+        let border_color = match v.tun {
+            Status::Running | Status::Full => c.edge(c.good),
+            Status::Fallback(_) | Status::Authorizing | Status::Recovering => c.edge(c.warn),
+            Status::Failed(_) => c.edge(c.bad),
+            Status::Off => c.line,
+        };
+        let failed = matches!(v.tun, Status::Failed(_));
+        let install_in_header = !(ready || enabled)
+            && !v.temporary
+            && !v.service.busy()
+            && !failed
+            && matches!(v.service, ServiceState::Missing | ServiceState::Update);
+        let mut head = row().w_full().gap(px(8.)).justify_between().child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .child(icon("network", 14., color))
+                .child(title("虚拟网卡", 13.5, c.ink).flex_none())
+                .child(state_chip(message, color, c)),
+        );
         if ready || enabled {
             head = head.child(btn(
                 cx,
@@ -430,40 +434,77 @@ impl Dashboard {
                     s.save(cfg, Page::Home);
                 },
             ));
+        } else if install_in_header {
+            let label = match v.service {
+                ServiceState::Missing => "安装组件",
+                _ => "更新组件",
+            };
+            head = head.child(btn(
+                cx,
+                c,
+                "install-service",
+                "plus",
+                label,
+                Style::Primary,
+                |s, _, _| s.send(Action::TunnelService(ServiceAction::Install)),
+            ));
         }
-        let mut panel = card(c).gap(px(8.)).child(head);
+        let mut body = col()
+            .flex_1()
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(8.))
+            .justify_between()
+            .child(head)
+            .child(
+                row()
+                    .w_full()
+                    .child(self.capture_modes(full, fallback, c, cx)),
+            );
         let (description, color) = match v.service {
             ServiceState::Checking => ("正在检查网卡组件…", c.sub),
-            ServiceState::Missing => (
-                "首次使用需手动安装网卡组件。安装后启停无需再次授权。",
-                c.sub,
-            ),
+            ServiceState::Missing => ("首次使用需手动安装组件，安装后启停无需再次授权。", c.sub),
             ServiceState::Update => ("网卡组件与当前版本或用户不匹配，请手动更新。", c.warn),
             ServiceState::Installing => ("正在安装网卡组件，请确认系统授权。", c.warn),
             ServiceState::Removing => ("正在卸载网卡组件，请确认系统授权。", c.warn),
-            ServiceState::Ready if full => (
-                "接管所有 TCP 和 UDP 流量，未匹配 VPN 的连接沿用原网络出口。",
-                c.sub,
-            ),
+            ServiceState::Ready if full => {
+                ("接管全部 TCP/UDP 流量，非 VPN 连接沿用原出口。", c.sub)
+            }
             ServiceState::Ready => ("仅接管 VPN 路由和域名，普通外网沿用原网络。", c.sub),
             ServiceState::Unavailable => (
                 "请从完整的 PagaLink.app 启动，检查网卡组件与应用签名。",
                 c.warn,
             ),
         };
-        let mut service = row()
-            .min_h(px(24.))
-            .child(text(description, 12.5, color).flex_1().min_w_0());
+        let mut footer = row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(text(description, 11.5, color).flex_1().min_w_0());
+        if failed {
+            footer = footer.child(btn(
+                cx,
+                c,
+                "retry-tunnel",
+                "refresh-cw",
+                "重试",
+                Style::Link,
+                |s, _, _| s.send(Action::RetryTunnel),
+            ));
+        }
         if !v.temporary && !v.service.busy() {
-            let failed = matches!(v.tun, Status::Failed(_));
-            if matches!(v.service, ServiceState::Missing | ServiceState::Update) || failed {
+            if !install_in_header
+                && (matches!(v.service, ServiceState::Missing | ServiceState::Update) || failed)
+            {
                 let label = match (v.service, enabled) {
                     (ServiceState::Missing, true) => "安装并启用",
                     (ServiceState::Missing, false) => "安装组件",
                     (_, true) => "更新并启用",
                     _ => "更新组件",
                 };
-                service = service.child(btn(
+                footer = footer.child(btn(
                     cx,
                     c,
                     "install-service",
@@ -474,7 +515,7 @@ impl Dashboard {
                 ));
             }
             if !enabled && matches!(v.service, ServiceState::Ready | ServiceState::Update) {
-                service = service.child(btn(
+                footer = footer.child(btn(
                     cx,
                     c,
                     "remove-service",
@@ -485,7 +526,7 @@ impl Dashboard {
                 ));
             }
             if v.service == ServiceState::Unavailable {
-                service = service.child(btn(
+                footer = footer.child(btn(
                     cx,
                     c,
                     "inspect-service",
@@ -496,17 +537,26 @@ impl Dashboard {
                 ));
             }
         }
-        panel = panel.child(service);
+        body = body.child(footer);
         match v.tun {
-            Status::Failed(err) => panel = panel.child(text(err, 13., c.bad)),
-            Status::Fallback(err) => panel = panel.child(text(err, 13., c.warn)),
+            Status::Failed(err) => body = body.child(text(err, 11.5, c.bad)),
+            Status::Fallback(err) => body = body.child(text(err, 11.5, c.warn)),
             _ => {}
         }
-        panel
+        col()
+            .w_full()
+            .h_full()
+            .gap_0()
+            .rounded(px(12.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(border_color))
+            .shadow(c.card_shadow())
+            .child(body)
     }
 
     fn capture_modes(&self, full: bool, fallback: bool, c: Colors, cx: &mut Ui) -> Div {
-        segments(
+        segments_fill(
             c,
             cx,
             full,
@@ -538,7 +588,10 @@ impl Dashboard {
         if cfg!(target_os = "macos") {
             return self.tunnel_card(v, c, cx);
         }
-        let mut socket = card(c).child(title("本机代理", 16., c.ink));
+        let mut socket = card(c)
+            .h_full()
+            .p(px(14.))
+            .child(title("本机代理", 16., c.ink));
         if let Some(e) = v.config.entries.iter().find(|e| e.kind.profile().is_none()) {
             socket = socket.child(self.entry_row(e, v, c, cx));
         } else {
@@ -660,35 +713,41 @@ impl Dashboard {
                 move |s, w, cx| s.go(Page::Mapping(Some(id), None), w, cx),
             ));
         }
-        col()
-            .child(header(if self.editing_rule.is_some() {"编辑路由"} else {"添加路由"}, format!("目标 VPN   ·   {alias}"), c))
-            .child(
-                card(c)
-                    .gap(px(16.))
-                    .child(kinds)
-                    .child(subtitle(
-                        match self.rule_kind {
-                            RuleKind::Confirmed => "其他 VPN 也确认拥有该目标时，会提示冲突。",
-                            RuleKind::Manual if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的 IPv4 或网段。建议同时指定允许访问的端口。",
-                            RuleKind::Manual => "仅在网关未下发 TCP 资源或可用网段时生效。请填写已获准的 IPv4 或网段。",
-                            _ if protocol == Some(Protocol::Tailscale) => "只绑定已发布的节点名、节点 IP 或获准子网。此规则不会为设备新增访问权限。",
-                            _ if protocol == Some(Protocol::PagaGateway) => "域名交给远端客户端解析并核对允许列表。添加新 IP 时请选择「手动 IP 路由」。",
-                            _ if manual_ip => "域名和 *.corp.test 由此 VPN 解析。绑定 IP 时需已有可用路由，网关未下发网段时请选择「手动 IP 路由」。",
-                            _ => "aTrust 已发布的域名由授权节点处理。其他域名需网关提供可用的内网 DNS，并授权解析后的 IP 和端口。",
-                        },
-                        c,
-                    ))
-                    .child(self.input(if self.rule_kind == RuleKind::Manual {"IPv4 地址或网段"} else {"域名、子域名或 IPv4 网段"}, &self.fields[0], c))
-                    .child(self.input("限定 TCP 端口（可选）", &self.fields[1], c))
-                    .child(subtitle(
-                        "规则只决定归属。实际访问仍需通过所选 VPN 的资源授权。",
-                        c,
-                    ))
-                    .child(form_actions(
-                        cx, c, Page::Details(id), "cancel-rule", ("save-rule", "check", "保存规则"),
-                        move |s, w, cx| s.submit_rule(id, w, cx),
-                    )),
-            )
+        components::sheet_frame(
+            if self.editing_rule.is_some() {
+                "编辑路由"
+            } else {
+                "添加路由"
+            },
+            format!("目标 VPN   ·   {alias}"),
+            c.cyan,
+            c,
+            col()
+                .gap(px(14.))
+                .child(kinds)
+                .child(subtitle(
+                    match self.rule_kind {
+                        RuleKind::Confirmed => "其他 VPN 也确认拥有该目标时，会提示冲突。",
+                        RuleKind::Manual if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的 IPv4 或网段。建议同时指定允许访问的端口。",
+                        RuleKind::Manual => "仅在网关未下发 TCP 资源或可用网段时生效。请填写已获准的 IPv4 或网段。",
+                        _ if protocol == Some(Protocol::Tailscale) => "只绑定已发布的节点名、节点 IP 或获准子网。此规则不会为设备新增访问权限。",
+                        _ if protocol == Some(Protocol::PagaGateway) => "域名交给远端客户端解析并核对允许列表。添加新 IP 时请选择「手动 IP 路由」。",
+                        _ if manual_ip => "域名和 *.corp.test 由此 VPN 解析。绑定 IP 时需已有可用路由，网关未下发网段时请选择「手动 IP 路由」。",
+                        _ => "aTrust 已发布的域名由授权节点处理。其他域名需网关提供可用的内网 DNS，并授权解析后的 IP 和端口。",
+                    },
+                    c,
+                ))
+                .child(self.input(if self.rule_kind == RuleKind::Manual {"IPv4 地址或网段"} else {"域名、子域名或 IPv4 网段"}, &self.fields[0], c))
+                .child(self.input("限定 TCP 端口（可选）", &self.fields[1], c))
+                .child(subtitle(
+                    "规则只决定归属。实际访问仍需通过所选 VPN 的资源授权。",
+                    c,
+                ))
+                .child(form_actions(
+                    cx, c, Page::Details(id), "cancel-rule", ("save-rule", "check", "保存规则"),
+                    move |s, w, cx| s.submit_rule(id, w, cx),
+                )),
+        )
     }
 
     pub(super) fn diagnose(&mut self, v: &View, c: Colors, cx: &mut Ui) -> Div {
@@ -780,34 +839,63 @@ impl Dashboard {
                 Err(_) if local => "当前局域网与 Tailscale 子网重叠，普通访问保留本地直连。可指定 VPN 检查远端同址服务。".into(),
                 Err(e) => e.to_string(),
             };
-            let mut result = card(c)
-                .child(title(format!("预计路径   ·   {target}"), 16., c.ink))
-                .child(text(
-                    policy,
-                    14.,
-                    if local || d.authorization.is_ok() {
-                        c.good
-                    } else {
-                        c.bad
-                    },
-                ))
-                .child(line(c));
+            let ok_path = local || d.authorization.is_ok();
+            let mut result_body = col()
+                .p(px(18.))
+                .gap(px(12.))
+                .child(
+                    row()
+                        .child(title("路由路径追踪", 15., c.ink))
+                        .child(
+                            badge(target.to_string(), c.cyan, c.soft(c.cyan))
+                                .font_family(mono_font()),
+                        )
+                        .child(div().flex_1())
+                        .child(state_chip(
+                            if ok_path {
+                                "路径有效"
+                            } else {
+                                "不可达 / 需处理"
+                            },
+                            if ok_path { c.good } else { c.bad },
+                            c,
+                        )),
+                )
+                .child(
+                    row()
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.soft(if ok_path { c.good } else { c.bad })))
+                        .border_1()
+                        .border_color(rgb(c.edge(if ok_path { c.good } else { c.bad })))
+                        .child(icon(
+                            if ok_path {
+                                "shield-check"
+                            } else {
+                                "circle-alert"
+                            },
+                            15.,
+                            if ok_path { c.good } else { c.bad },
+                        ))
+                        .child(text(policy, 13., if ok_path { c.good } else { c.bad }).flex_1()),
+                );
             if let (Some(session), Ok(revision)) = (
                 route.and_then(|id| v.sessions.get(&id)).map(|s| s.id),
                 d.authorization,
             ) {
-                result = result
+                result_body = result_body
                     .child(self.tcp_diagnosis(target, session, revision, d.recent_tcp, c, cx))
                     .child(line(c));
             } else {
                 self.path_check = None;
             }
-            for (name, value) in [
-                ("选路依据", kind.to_string()),
-                ("目标归属", owner),
-                ("在线资源匹配", owners(&d.advertised_by)),
+            let mut trace_grid = row().gap(px(8.)).flex_wrap();
+            for (name, value, accent) in [
+                ("01 选路依据", kind.to_string(), c.cyan),
+                ("02 目标归属", owner, c.blue),
+                ("03 在线资源匹配", owners(&d.advertised_by), c.violet),
                 (
-                    "域名解析",
+                    "04 域名解析",
                     if ip {
                         "使用传入的 IP".to_string()
                     } else if let Some(id) = route {
@@ -815,38 +903,56 @@ impl Dashboard {
                     } else {
                         "不发起解析".to_string()
                     },
+                    if ok_path { c.good } else { c.muted },
                 ),
             ] {
-                result = result.child(
-                    row()
-                        .child(subtitle(name, c).w(px(110.)))
-                        .child(text(value, 14., c.ink)),
+                trace_grid = trace_grid.child(
+                    col()
+                        .flex_1()
+                        .min_w(px(150.))
+                        .gap(px(4.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.surface_alt))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(text(name, 11., accent).font_family(mono_font()))
+                        .child(title(value, 13., c.ink).truncate()),
                 );
             }
+            result_body = result_body.child(trace_grid);
             for r in v
                 .config
                 .rules
                 .iter()
                 .filter(|r| d.decision.rules.contains(&r.id))
             {
-                result = result.child(subtitle(
-                    format!(
-                        "命中 {}  ·  TCP {}",
-                        r.pattern,
-                        r.port.map_or_else(|| "*".into(), |p| p.to_string())
-                    ),
-                    c,
-                ));
+                result_body = result_body.child(
+                    subtitle(
+                        format!(
+                            "命中规则 {}  ·  TCP {}",
+                            r.pattern,
+                            r.port.map_or_else(|| "*".into(), |p| p.to_string())
+                        ),
+                        c,
+                    )
+                    .font_family(mono_font()),
+                );
             }
-            panel = panel.child(result.child(row().child(btn(
-                cx,
-                c,
-                "configure",
-                "route",
-                "管理归属规则",
-                Style::Link,
-                |s, w, cx| s.go(Page::Rules, w, cx),
-            ))));
+            let result = card(c)
+                .border_color(rgb(c.edge(if ok_path { c.good } else { c.bad })))
+                .p_0()
+                .gap_0()
+                .child(result_body.child(row().child(btn(
+                    cx,
+                    c,
+                    "configure",
+                    "route",
+                    "管理归属规则",
+                    Style::Link,
+                    |s, w, cx| s.go(Page::Rules, w, cx),
+                ))));
+            panel = panel.child(result);
         }
         panel
     }

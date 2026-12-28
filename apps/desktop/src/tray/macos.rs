@@ -1,8 +1,22 @@
 use super::Badge;
+use gpui_kit::{Bounds, Pixels, point, px, size};
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::NSColor;
+use objc2_app_kit::{NSColor, NSScreen};
 use objc2_quartz_core::{CAAutoresizingMask as Mask, CALayer};
 use tray_icon::TrayIcon;
+
+/// Convert the status item's Cocoa bottom-left frame into GPUI top-left logical pixels.
+pub(super) fn anchor_rect(icon: &TrayIcon) -> Option<Bounds<Pixels>> {
+    let mtm = MainThreadMarker::new()?;
+    let window = icon.ns_status_item()?.button(mtm)?.window()?;
+    let frame = window.frame();
+    let screen_height = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    let y = screen_height - frame.origin.y - frame.size.height;
+    Some(Bounds::new(
+        point(px(frame.origin.x as f32), px(y as f32)),
+        size(px(frame.size.width as f32), px(frame.size.height as f32)),
+    ))
+}
 
 /// Leave the status item's template tint and mouse handling to AppKit.
 pub(super) struct Dot(Retained<CALayer>);
