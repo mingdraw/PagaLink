@@ -736,14 +736,14 @@ async fn wait_signal(
 pub fn run() -> pagalink_contracts::Result<()> {
     let launched = Instant::now();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.first().is_some_and(|s| s == "--check-update")
-        && args != ["--check-update", concat!("v", env!("CARGO_PKG_VERSION"))]
+    let check_update = args.first().is_some_and(|s| s == "--check-update");
+    if check_update
+        && (args != ["--check-update", concat!("v", env!("CARGO_PKG_VERSION"))]
+            || crate::update::check_current_layout().is_err())
     {
         return Err(Fault::InvalidProfile);
     }
-    if args == ["--check-plugins"]
-        || args == ["--check-update", concat!("v", env!("CARGO_PKG_VERSION"))]
-    {
+    if args == ["--check-plugins"] || check_update {
         // Used by the packager, including when replacing just one component.
         // Do not open the user's store, take the app lock or start the UI.
         let engine = pagalink_core::Engine::new(&Settings::default())?;

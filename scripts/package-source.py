@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
-from archives import dependency_manifest, place
+from archives import RESOURCES, dependency_manifest, place
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md", "CHANGELOG.md",
@@ -34,6 +34,7 @@ TYPES = {".toml", ".rs", ".md", ".txt", ".xml", ".plist", ".icns", ".ico", ".swi
 
 
 def project_files():
+    extra = set(RESOURCES) - set(TOP)
     for name in TOP:
         yield ROOT / name
     for directory in TREES:
@@ -41,7 +42,10 @@ def project_files():
             if path.is_symlink():
                 raise ValueError(f"review link before packaging: {path.relative_to(ROOT)}")
             if path.is_file() and (path.suffix in TYPES or path.name in {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE"}):
+                extra.discard(path.relative_to(ROOT).as_posix())
                 yield path
+    for name in sorted(extra):
+        yield ROOT / name
 
 
 def copy_offline_sources(root):

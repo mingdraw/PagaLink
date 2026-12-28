@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from archives import expected_files, record
+import archives
+from archives import expected_files, record, resource_list
 from bundles import pack
 import release_assets as assets
 from release_notes import Release, REPO, log_entries, notes, previous, summarize, validate
@@ -206,10 +207,44 @@ class Releases(unittest.TestCase):
                 for system in ("linux", "macos"):
                     self.assertEqual(Target(system, arch).release_dir(), self.work / "release")
 
+    def test_legacy_update_inventory_and_resource_extensions(self):
+        # The deployed v0.1.1 and v0.1.2 updaters embed this exact notice list.
+        # New, optional resources have their own list and never replace a core file.
+        legacy = "\n".join(archives.NOTICES) + "\n"
+        self.assertEqual(hashlib.sha256(legacy.encode()).hexdigest(),
+                         "d82729f8ab493dbedd638200e5f3bd11c29ca114c4f4213003f8d22af818146e")
+        root = self.work.resolve()
+        manifest = root / "packaging/resources.txt"
+        manifest.parent.mkdir()
+        name = "docs/guide.txt"
+        (root / "docs").mkdir()
+        (root / name).write_text("guide", encoding="utf-8")
+        manifest.write_text("# release data\n\n" + name + "\n", encoding="utf-8")
+        self.assertEqual(resource_list(root), (name,))
+        for target in TARGETS:
+            with patch.object(archives, "RESOURCES", ()):
+                base = expected_files(target)
+            self.assertEqual(len(base), {"macos": 29, "linux": 26, "windows": 25}[target.os])
+            with patch.object(archives, "RESOURCES", (name,)):
+                prefix = "Contents/Resources/" if target.mac else "Resources/"
+                self.assertEqual(expected_files(target), base | {prefix + name})
+        (root / "docs/bad.exe").write_bytes(b"MZ")
+        for invalid in (name + "\n" + name, "docs/missing.txt", "docs/../docs/guide.txt",
+                        "docs/bad.exe", "docs/CON.txt", "third_party/ec-compat/LICENSE"):
+            manifest.write_text(invalid, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                resource_list(root)
+
     def test_portable_baseline_is_exact_and_cannot_escape(self):
+        for extra in [(), ("docs/guide.txt",)]:
+            with patch.object(archives, "RESOURCES", extra):
+                self.check_portable_baseline()
+
+    def check_portable_baseline(self):
         for target in (t for t in TARGETS if not t.mac):
-            root = self.work / target.root
-            archive = self.work / self.app.asset(target)
+            work = self.work / ("extended" if archives.RESOURCES else "base")
+            root = work / target.root
+            archive = work / self.app.asset(target)
             for rel in expected_files(target):
                 path = root / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,8 +252,10 @@ class Releases(unittest.TestCase):
                 if rel in target.executables:
                     path.chmod(0o755)
             pack(root, archive, target)
-            output = assets.unpack_base(archive, self.work / "unpacked", target)
+            output = assets.unpack_base(archive, work / "unpacked", target)
             self.assertEqual((output / target.executable).read_bytes(), self.binary(target))
+            for resource in archives.RESOURCES:
+                self.assertEqual((output / "Resources" / resource).read_bytes(), b"fixture")
             if target.os == "windows":
                 with zipfile.ZipFile(archive, "a") as z:
                     record(z, f"{root.name}/../../extra", b"reject")
@@ -228,8 +265,8 @@ class Releases(unittest.TestCase):
                     item.size = 1
                     tar.addfile(item, io.BytesIO(b"!"))
             with self.assertRaises(ValueError):
-                assets.unpack_base(archive, self.work / "untrusted", target)
-            self.assertFalse((self.work / "extra").exists())
+                assets.unpack_base(archive, work / "untrusted", target)
+            self.assertFalse((work / "extra").exists())
 
     def test_inventory_requires_exactly_six_packages_and_checksums_only_those(self):
         folder = self.work / "assets"

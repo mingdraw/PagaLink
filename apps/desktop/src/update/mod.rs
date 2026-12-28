@@ -4,6 +4,7 @@ mod package;
 mod release;
 
 pub use install::confirm_launch;
+pub use package::check_current_layout;
 pub use release::RELEASES;
 use release::{Check, Release};
 use std::{fs::File, sync::Arc};

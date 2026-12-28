@@ -8,7 +8,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from archives import NOTICES, VENDOR_NOTICES, place, read_dependencies, record
+from archives import NOTICES, RESOURCES, VENDOR_NOTICES, place, read_dependencies, record
 from plugins import PLUGINS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +98,7 @@ def shipping_packages(host=None, plugin=None, offline=False):
 def collect(dst, host=None, plugin=None):
     host, packages, owners = shipping_packages(host, plugin)
     dst.mkdir(exist_ok=True, parents=True)
-    for name in NOTICES:
+    for name in (NOTICES if plugin else NOTICES + RESOURCES):
         (dst / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dst / name)
     rows = ["name\tversion\tlicense\trepository\tnotice_files\tcomponents"]

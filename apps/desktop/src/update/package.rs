@@ -1,9 +1,9 @@
-//! Extract only the package layout produced by scripts/archives.py. No archive-provided path
-//! is joined to the staging directory until it has matched a known, exact filename.
+//! Executables and core files have fixed names. Admit bounded, inert resources
+//! during staging only. Each desktop checks its own exact inventory before handoff.
 use super::Result;
 use pagalink_contracts::Protocol;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek},
     path::{Path, PathBuf},
@@ -17,6 +17,14 @@ enum Layout {
 }
 
 impl Layout {
+    fn resources(self) -> &'static str {
+        if self == Self::Mac {
+            "Contents/Resources/"
+        } else {
+            "Resources/"
+        }
+    }
+
     const fn root(self, arm: bool) -> &'static str {
         match (self, arm) {
             (Self::Mac, _) => "PagaLink.app",
@@ -46,6 +54,10 @@ const INVALID: &str = "安装包的目录、文件或架构不符，已停止更
 const LOCATION: &str = "请从可写目录中的完整 PagaLink 应用运行，或前往发布页手动更新。";
 const EXTRA: &str = "应用目录中有额外文件或链接。为保留这些文件，请手动更新。";
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
+const MAX_ADDITIONAL_FILES: usize = 512;
+const MAX_RESOURCE_DEPTH: usize = 10;
+const MAX_RESOURCE_SIZE: u64 = 64 * 1024 * 1024;
+const RESOURCE_LIST: &str = include_str!("../../../../packaging/resources.txt");
 
 pub struct Staged {
     pub work: TempDir,
@@ -54,17 +66,17 @@ pub struct Staged {
 
 fn files(layout: Layout) -> HashMap<String, bool> {
     let mut files = HashMap::new();
-    let (resources, bin, ext) = if layout == Layout::Mac {
+    let (bin, ext) = if layout == Layout::Mac {
         files.insert("Contents/Info.plist".into(), false);
         files.insert("Contents/_CodeSignature/CodeResources".into(), false);
         files.insert("Contents/Resources/PagaLink.icns".into(), false);
         files.insert("Contents/MacOS/PagaLinkTunnel".into(), true);
-        ("Contents/Resources/", "Contents/MacOS/", "")
+        ("Contents/MacOS/", "")
     } else if layout == Layout::Windows {
-        ("Resources/", "", ".exe")
+        ("", ".exe")
     } else {
         files.insert("Resources/PagaLink.png".into(), false);
-        ("Resources/", "", "")
+        ("", "")
     };
     files.insert(format!("{bin}PagaLink{ext}"), true);
     for id in Protocol::SUPPORTED
@@ -78,9 +90,69 @@ fn files(layout: Layout) -> HashMap<String, bool> {
         .lines()
         .chain(["dependencies.tsv", "licenses.zip"])
     {
-        files.insert(format!("{resources}{name}"), false);
+        files.insert(format!("{}{name}", layout.resources()), false);
     }
     files
+}
+
+// The path has to be safe on every supported filesystem, including Windows
+// device names, alternate streams, trailing dots and short-name aliases.
+fn resource_path(layout: Layout, path: &str, directory: bool) -> bool {
+    let Some(relative) = path.strip_prefix(layout.resources()) else {
+        return false;
+    };
+    if relative.len() > 200 || relative.split('/').count() > MAX_RESOURCE_DEPTH {
+        return false;
+    }
+    for part in relative.split('/') {
+        if part.is_empty()
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || !part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap().to_ascii_uppercase();
+        let device_number = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || device_number
+                .is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
+        {
+            return false;
+        }
+    }
+    if directory && relative == "packaging" {
+        return true;
+    }
+    if !["docs", "third_party", "packaging/assets"]
+        .iter()
+        .any(|base| {
+            (directory && relative == *base)
+                || relative
+                    .strip_prefix(base)
+                    .is_some_and(|s| s.starts_with('/'))
+        })
+    {
+        return false;
+    }
+    if directory {
+        return true;
+    }
+    let file = relative.rsplit('/').next().unwrap();
+    if let Some((_, ext)) = file.rsplit_once('.') {
+        const EXTENSIONS: &[&str] = &[
+            "txt", "md", "json", "csv", "tsv", "png", "jpg", "jpeg", "webp", "gif", "ico", "icns",
+            "ttf", "otf",
+        ];
+        EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    } else {
+        matches!(file, "LICENSE" | "NOTICE" | "COPYING" | "COPYRIGHT")
+            || file.starts_with("LICENSE-")
+    }
 }
 
 pub fn current() -> Result<PathBuf> {
@@ -113,9 +185,71 @@ fn regular(path: &Path) -> Result<fs::Metadata> {
     Ok(info)
 }
 
+// A data extension alone must not allow renamed native executables or scripts.
+fn check_data(path: &Path) -> Result<()> {
+    let mut magic = [0; 4];
+    let mut file = File::open(path).map_err(|_| INVALID)?;
+    let n = file.metadata().map_err(|_| INVALID)?.len().min(4) as usize;
+    file.read_exact(&mut magic[..n]).map_err(|_| INVALID)?;
+    if matches!(&magic[..2], b"MZ" | b"#!")
+        || matches!(
+            u32::from_be_bytes(magic),
+            0x7f454c46
+                | 0xfeedface
+                | 0xfeedfacf
+                | 0xcefaedfe
+                | 0xcffaedfe
+                | 0xcafebabe
+                | 0xbebafeca
+                | 0xcafebabf
+                | 0xbfbafeca
+        )
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+// Called by the candidate's --check-update as well as the running updater.
+pub fn check_current_layout() -> Result<()> {
+    check_installed(&current()?, HOST)
+}
+
 // Never delete user files together with the application's old portable directory.
 fn check_installed(root: &Path, layout: Layout) -> Result<()> {
+    check_declared(root, layout, RESOURCE_LIST)
+}
+
+fn check_declared(root: &Path, layout: Layout, list: &str) -> Result<()> {
     let mut expected = files(layout);
+    let mut keys: HashSet<_> = expected.keys().map(|name| name.to_lowercase()).collect();
+    for (i, item) in list
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .enumerate()
+    {
+        let key = format!("{}{item}", layout.resources());
+        if i >= MAX_ADDITIONAL_FILES
+            || !resource_path(layout, &key, false)
+            || !keys.insert(key.to_lowercase())
+        {
+            return Err(INVALID);
+        }
+        expected.insert(key, false);
+    }
+    check_tree(root, layout, expected, false).map(|_| ())
+}
+
+fn check_tree(
+    root: &Path,
+    layout: Layout,
+    mut expected: HashMap<String, bool>,
+    incoming: bool,
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut extra_dirs = 0;
+    let mut extra_files = 0;
     let mut pending = vec![root.to_path_buf()];
     if !regular(root)?.is_dir() {
         return Err(LOCATION);
@@ -128,21 +262,46 @@ fn check_installed(root: &Path, layout: Layout) -> Result<()> {
                 .to_str()
                 .ok_or(EXTRA)?
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if regular(&path)?.is_dir() {
+            let meta = regular(&path)?;
+            if meta.is_dir() {
                 let prefix = format!("{key}/");
                 if !expected.keys().any(|f| f.starts_with(&prefix)) {
-                    return Err(EXTRA);
+                    extra_dirs += 1;
+                    if !incoming
+                        || extra_dirs > MAX_ADDITIONAL_FILES * MAX_RESOURCE_DEPTH
+                        || !resource_path(layout, &key, true)
+                    {
+                        return Err(EXTRA);
+                    }
                 }
                 pending.push(path);
-            } else if expected.remove(&key).is_none() {
-                return Err(EXTRA);
+            } else {
+                if expected.remove(&key).is_none() {
+                    extra_files += 1;
+                    if !incoming
+                        || extra_files > MAX_ADDITIONAL_FILES
+                        || !resource_path(layout, &key, false)
+                    {
+                        return Err(EXTRA);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.mode() & 0o111 != 0 || meta.nlink() != 1 {
+                            return Err(INVALID);
+                        }
+                    }
+                }
+                if incoming {
+                    names.push(key);
+                }
             }
         }
     }
     if !expected.is_empty() {
         return Err(LOCATION);
     }
-    Ok(())
+    Ok(names)
 }
 
 fn architecture(path: &Path, layout: Layout, arm: bool) -> io::Result<bool> {
@@ -180,6 +339,8 @@ struct Extractor<'a> {
     layout: Layout,
     work: &'a Path,
     remaining: HashMap<String, bool>,
+    seen: HashSet<String>,
+    extra: usize,
     budget: u64,
 }
 
@@ -193,15 +354,33 @@ impl<'a> Extractor<'a> {
                 .into_iter()
                 .map(|(name, exe)| (format!("{root}/{name}"), exe))
                 .collect(),
+            seen: HashSet::new(),
+            extra: 0,
             budget: MAX_EXPANDED,
         }
     }
 
-    fn write(&mut self, name: &str, size: u64, source: impl Read) -> Result<()> {
-        let binary = self.remaining.remove(name).ok_or(INVALID)?;
+    fn write(&mut self, name: &str, size: u64, executable: bool, source: impl Read) -> Result<()> {
         if size == 0 || size > self.budget {
             return Err(INVALID);
         }
+        let known = self.remaining.remove(name);
+        if known.is_none() {
+            let (root, relative) = name.split_once('/').ok_or(INVALID)?;
+            self.extra += 1;
+            if root != self.layout.root(ARM)
+                || self.extra > MAX_ADDITIONAL_FILES
+                || size > MAX_RESOURCE_SIZE
+                || executable
+                || !resource_path(self.layout, relative, false)
+            {
+                return Err(INVALID);
+            }
+        }
+        if !self.seen.insert(name.to_lowercase()) {
+            return Err(INVALID);
+        }
+        let binary = known.unwrap_or(false);
         self.budget -= size;
         let dest = self.work.join(name);
         fs::create_dir_all(dest.parent().ok_or(INVALID)?).map_err(|_| LOCATION)?;
@@ -211,6 +390,9 @@ impl<'a> Extractor<'a> {
         }
         if binary && !architecture(&dest, self.layout, ARM).map_err(|_| INVALID)? {
             return Err(INVALID);
+        }
+        if known.is_none() {
+            check_data(&dest)?;
         }
         #[cfg(unix)]
         if binary {
@@ -230,7 +412,8 @@ impl<'a> Extractor<'a> {
 fn extract_zip(file: File, work: &Path) -> Result<()> {
     let mut output = Extractor::new(work, Layout::Windows);
     let mut zip = zip::ZipArchive::new(file).map_err(|_| INVALID)?;
-    if zip.len() != output.remaining.len()
+    if !(output.remaining.len()..=output.remaining.len() + MAX_ADDITIONAL_FILES)
+        .contains(&zip.len())
         || zip.offset() != 0
         || zip.has_duplicate_names()
         || zip.has_overlapping_entries().map_err(|_| INVALID)?
@@ -242,13 +425,11 @@ fn extract_zip(file: File, work: &Path) -> Result<()> {
         let name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| INVALID)?
             .to_owned();
-        if entry.encrypted()
-            || !entry.is_file()
-            || !matches!(entry.unix_mode(), Some(mode) if mode & 0o170000 == 0o100000)
-        {
+        let mode = entry.unix_mode().ok_or(INVALID)?;
+        if entry.encrypted() || !entry.is_file() || mode & 0o170000 != 0o100000 {
             return Err(INVALID);
         }
-        output.write(&name, entry.size(), entry)?;
+        output.write(&name, entry.size(), mode & 0o111 != 0, entry)?;
     }
     output.finish()
 }
@@ -272,6 +453,7 @@ fn extract_tar(file: File, work: &Path) -> Result<()> {
         output.write(
             std::str::from_utf8(&path).map_err(|_| INVALID)?,
             entry.size(),
+            header.mode().map_err(|_| INVALID)? & 0o111 != 0,
             entry,
         )?;
     }
@@ -296,15 +478,16 @@ fn extract_tar(file: File, work: &Path) -> Result<()> {
 fn copy_bundle(volume: &Path, work: &Path) -> Result<()> {
     let layout = Layout::Mac;
     let root = volume.join(layout.root(ARM));
-    check_installed(&root, layout)?;
+    let names = check_tree(&root, layout, files(layout), true)?;
     let mut output = Extractor::new(work, layout);
     // Only the app tree is copied. Ignore the volume's Applications shortcut.
-    for name in files(layout).keys() {
-        let path = root.join(name);
+    for name in names {
+        let path = root.join(&name);
         let file = File::open(&path).map_err(|_| INVALID)?;
         output.write(
             &format!("PagaLink.app/{name}"),
             file.metadata().map_err(|_| INVALID)?.len(),
+            false,
             file,
         )?;
     }
@@ -414,6 +597,9 @@ mod tests {
         data
     }
     fn archive(bad: Option<&str>) -> File {
+        archive_with(bad, &[])
+    }
+    fn archive_with(bad: Option<&str>, extra: &[(&str, u32)]) -> File {
         let mut zip = ZipWriter::new(tempfile::tempfile().unwrap());
         let prefix = Layout::Windows.root(ARM);
         let pe = binary(Layout::Windows, ARM);
@@ -426,9 +612,20 @@ mod tests {
             let data: &[u8] = if exe { &pe } else { b"text" };
             zip.write_all(data).unwrap();
         }
+        for (name, mode) in extra {
+            zip.start_file(
+                format!("{prefix}/{name}"),
+                SimpleFileOptions::default().unix_permissions(*mode),
+            )
+            .unwrap();
+            zip.write_all(b"additional data").unwrap();
+        }
         zip.finish().unwrap()
     }
     fn tarball(bad: Option<tar::EntryType>, arm: bool) -> File {
+        tarball_with(bad, arm, None)
+    }
+    fn tarball_with(bad: Option<tar::EntryType>, arm: bool, extra: Option<(&str, u32)>) -> File {
         let gzip = flate2::write::GzEncoder::new(
             tempfile::tempfile().unwrap(),
             flate2::Compression::fast(),
@@ -448,6 +645,17 @@ mod tests {
                 &mut header,
                 format!("{}/{path}", Layout::Linux.root(ARM)),
                 &data[..],
+            )
+            .unwrap();
+        }
+        if let Some((path, mode)) = extra {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(15);
+            header.set_mode(mode);
+            tar.append_data(
+                &mut header,
+                format!("{}/{path}", Layout::Linux.root(ARM)),
+                &b"additional data"[..],
             )
             .unwrap();
         }
@@ -491,9 +699,127 @@ mod tests {
                 Layout::Linux => extract_tar(tarball(None, ARM), tmp.path()).unwrap(),
             }
             let installed = tmp.path().join(layout.root(ARM));
-            check_installed(&installed, layout).unwrap();
+            check_declared(&installed, layout, "").unwrap();
             fs::write(installed.join("personal.txt"), "keep").unwrap();
-            assert_eq!(check_installed(&installed, layout), Err(EXTRA));
+            assert_eq!(check_declared(&installed, layout, ""), Err(EXTRA));
+        }
+    }
+    #[test]
+    fn new_resources_are_staged_but_only_the_owning_version_accepts_them() {
+        let add = "third_party/new-lib/LICENSE-MIT";
+        for layout in [Layout::Windows, Layout::Mac, Layout::Linux] {
+            let tmp = tempfile::tempdir().unwrap();
+            let name = format!("{}{add}", layout.resources());
+            match layout {
+                Layout::Windows => {
+                    extract_zip(archive_with(None, &[(&name, 0o644)]), tmp.path()).unwrap()
+                }
+                Layout::Linux => {
+                    extract_tar(tarball_with(None, ARM, Some((&name, 0o644))), tmp.path()).unwrap()
+                }
+                Layout::Mac => {
+                    let image = tempfile::tempdir().unwrap();
+                    let root = image.path().join(layout.root(ARM));
+                    for (rel, exe) in files(layout) {
+                        let path = root.join(rel);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(path, if exe { binary(layout, ARM) } else { vec![1] }).unwrap();
+                    }
+                    let path = root.join(&name);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, "additional data").unwrap();
+                    copy_bundle(image.path(), tmp.path()).unwrap();
+                }
+            }
+            let root = tmp.path().join(layout.root(ARM));
+            assert_eq!(fs::read(root.join(&name)).unwrap(), b"additional data");
+            assert_eq!(check_declared(&root, layout, ""), Err(EXTRA));
+            check_declared(&root, layout, add).unwrap();
+            assert!(check_declared(&root, layout, &format!("{add}\n{add}")).is_err());
+            let personal = root.join(layout.resources()).join("personal.txt");
+            fs::write(&personal, "keep").unwrap();
+            assert_eq!(check_declared(&root, layout, add), Err(EXTRA));
+            assert_eq!(fs::read(&personal).unwrap(), b"keep");
+            fs::remove_file(personal).unwrap();
+            fs::remove_file(root.join(&name)).unwrap();
+            assert_eq!(check_declared(&root, layout, add), Err(LOCATION));
+        }
+    }
+    #[test]
+    fn additional_resources_are_bounded_non_executable_and_unambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::Windows;
+        let mut out = Extractor::new(tmp.path(), layout);
+        let root = layout.root(ARM);
+        for path in [
+            "other.txt",
+            "Resources/docs/../other.txt",
+            "Resources/docs/a//b.txt",
+            "Resources/docs/./a.md",
+            "Resources/docs/.hidden.txt",
+            "Resources/docs/COM1.txt",
+            "Resources/docs/NUL/file.txt",
+            "Resources/docs/dir./a.md",
+            "Resources/docs/a:stream.md",
+            "Resources/docs/lib.DLL",
+            "Resources/docs/installer.exe",
+            "Resources/docs/a.ps1",
+            "Resources/docs/file.sh",
+            "Resources/docs/test.pkg",
+            "Resources/bad\\file.md",
+        ] {
+            assert_eq!(
+                out.write(&format!("{root}/{path}"), 1, false, &b"x"[..]),
+                Err(INVALID),
+                "{path}"
+            );
+        }
+        assert!(
+            out.write("foreign/Resources/docs/file.md", 1, false, &b"x"[..])
+                .is_err()
+        );
+        let name = format!("{root}/Resources/docs/说明.md");
+        assert_eq!(
+            out.write(&name, MAX_RESOURCE_SIZE + 1, false, io::empty()),
+            Err(INVALID)
+        );
+        out.write(&name, 1, false, &b"x"[..]).unwrap();
+        assert_eq!(
+            out.write(&name.replace(".md", ".MD"), 1, false, &b"x"[..]),
+            Err(INVALID)
+        );
+        for layout in [Layout::Mac, Layout::Linux, Layout::Windows] {
+            let data = binary(layout, ARM);
+            assert_eq!(
+                out.write(
+                    &format!("{root}/Resources/packaging/assets/{layout:?}.png"),
+                    data.len() as u64,
+                    false,
+                    &data[..]
+                ),
+                Err(INVALID)
+            );
+        }
+        out.extra = MAX_ADDITIONAL_FILES;
+        assert_eq!(
+            out.write(
+                &format!("{root}/Resources/docs/new.png"),
+                1,
+                false,
+                &b"x"[..]
+            ),
+            Err(INVALID)
+        );
+        assert!(out.finish().is_err());
+        let file = "Resources/docs/guide.md";
+        for windows in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let result = if windows {
+                extract_zip(archive_with(None, &[(file, 0o755)]), tmp.path())
+            } else {
+                extract_tar(tarball_with(None, ARM, Some((file, 0o755))), tmp.path())
+            };
+            assert_eq!(result, Err(INVALID));
         }
     }
     #[test]

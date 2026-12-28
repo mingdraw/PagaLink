@@ -2,6 +2,7 @@
 import csv
 import json
 import os
+import re
 import stat
 import zipfile
 from pathlib import PurePosixPath
@@ -13,6 +14,39 @@ VENDOR_NOTICES = {
     "easyconnect": "third_party/ec-compat/",
     "tailscale": "third_party/tailscale-rs/",
 }
+
+
+def resource_list(root):
+    """Read desktop-owned data only. Never resolve an arbitrary build input outside the tree."""
+    names = []
+    seen = {name.casefold() for name in (*NOTICES, "licenses.zip", "dependencies.tsv",
+                                       "PagaLink.icns", "PagaLink.png")}
+    for line in (root / "packaging/resources.txt").read_text(encoding="utf-8").splitlines():
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        path = root / name
+        parts = name.split("/")
+        notice = path.name in {"LICENSE", "COPYING", "NOTICE", "COPYRIGHT"} or (
+            path.name.startswith("LICENSE-") and "." not in path.name)
+        if (not name.startswith(("packaging/assets/", "third_party/", "docs/"))
+                or len(parts) > 10 or len(name.encode()) > 200 or len(names) >= 512
+                or (not notice and path.suffix.lower() not in {
+                    ".txt", ".md", ".json", ".csv", ".tsv", ".png", ".jpg", ".jpeg",
+                    ".webp", ".gif", ".ico", ".icns", ".ttf", ".otf"})
+                or any(not part or part.startswith(".") or part.endswith(".")
+                       or re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[0-9¹²³]", part.split(".")[0], re.I)
+                       or any(not c.isalnum() and c not in "._-" for c in part) for part in parts)
+                or name.casefold() in seen or path.resolve() != path or not path.is_file()
+                or not 0 < path.stat().st_size <= 64 * 1024**2 or path.stat().st_nlink != 1
+                or (os.name != "nt" and path.stat().st_mode & 0o111)):
+            raise ValueError(f"invalid desktop resource: {name}")
+        names.append(name)
+        seen.add(name.casefold())
+    return tuple(names)
+
+
+RESOURCES = resource_list(ROOT)
 
 
 def read_dependencies(resources):
@@ -61,7 +95,7 @@ def dependency_manifest(data):
 
 
 def expected_files(target):
-    resources = {"Resources/" + path for path in (*NOTICES, "licenses.zip", "dependencies.tsv")}
+    resources = {"Resources/" + path for path in (*NOTICES, *RESOURCES, "licenses.zip", "dependencies.tsv")}
     if target.mac:
         resources = {"Contents/" + name for name in resources | {
             "Resources/PagaLink.icns", "_CodeSignature/CodeResources", "Info.plist"}}

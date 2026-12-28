@@ -12,7 +12,7 @@ import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
-from archives import NOTICES, dependency_manifest, read_dependencies, validate_stage
+from archives import NOTICES, RESOURCES, dependency_manifest, read_dependencies, validate_stage
 from bundles import pack as pack_bundle, unpack_base
 from targets import desktop_tag, native
 from notices import TAILSCALE_PATCHES, shipping_packages
@@ -48,6 +48,8 @@ def inventory(z):
 
 
 def verify_notices(resources, component_build=False):
+    for name in RESOURCES:
+        require((resources / name).read_bytes() == (ROOT / name).read_bytes(), f"outdated resource {name}")
     for name in NOTICES:
         require((resources / name).read_bytes() == (ROOT / name).read_bytes(), f"outdated notice {name}")
     rows = read_dependencies(resources)
