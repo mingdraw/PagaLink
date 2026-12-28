@@ -22,6 +22,7 @@ mod tests;
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_QUEUE: usize = MAX_FLOWS * (WINDOW + 4);
+const RELAY_BATCH: usize = WINDOW / 2;
 
 // Only payloads and FIN must use the ordered queue. Keep the much larger
 // control message variants out of its slots and out of pending send futures.
@@ -418,19 +419,23 @@ impl Flow {
         let vectored = socket.vectored;
         let halves = tokio::io::split(socket.stream());
         if vectored {
-            return self.forward::<true>(halves, drain).await;
+            return self.forward::<WINDOW, true>(halves, drain).await;
         }
-        self.forward::<false>(halves, drain).await
+        self.forward::<RELAY_BATCH, false>(halves, drain).await
     }
     pub async fn relay(self, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
-        self.forward::<false>(tokio::io::split(stream), false).await
+        self.forward::<RELAY_BATCH, false>(tokio::io::split(stream), false)
+            .await
     }
     /// Both directions stay in one task, so a local TCP socket can lend its
     /// halves without the allocation and lock required by a generic split.
     pub async fn relay_tcp(self, mut stream: tokio::net::TcpStream) -> Result<()> {
-        self.forward::<false>(stream.split(), false).await
+        // Combine only blocks already queued, without enlarging the batch
+        // or delaying credits for relays that acknowledge each block.
+        self.forward::<RELAY_BATCH, true>(stream.split(), false)
+            .await
     }
-    async fn forward<const VECTORED: bool>(
+    async fn forward<const BATCH: usize, const VECTORED: bool>(
         mut self,
         (mut input, mut output): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
         drain_on_error: bool,
@@ -474,13 +479,7 @@ impl Flow {
             }
         };
         let receive = async {
-            let limit = if self.per_block_credit {
-                1
-            } else if VECTORED {
-                WINDOW
-            } else {
-                WINDOW / 2
-            };
+            let limit = if self.per_block_credit { 1 } else { BATCH };
             let mut batch = Vec::with_capacity(limit);
             while self.rx.recv_many(&mut batch, limit).await > 0 {
                 // Only coalesce data already in the queue. A TLS socket may
@@ -488,7 +487,7 @@ impl Flow {
                 let fin = matches!(batch.last(), Some(None));
                 timeout(WRITE_TIMEOUT, async {
                     if VECTORED && batch.len() > 1 {
-                        write_blocks(&mut output, &batch).await?;
+                        write_blocks::<BATCH>(&mut output, &batch).await?;
                     } else {
                         for block in batch.iter().flatten() {
                             output.write_all(&block.bytes).await?;
@@ -538,13 +537,13 @@ impl Flow {
     }
 }
 // Keep the original buffers until the entire write and flush have completed.
-// A partial TLS write can end in the middle of any slice.
-async fn write_blocks(
+// A partial write can end in the middle of any slice.
+async fn write_blocks<const BATCH: usize>(
     out: &mut (impl AsyncWrite + Unpin),
     batch: &[Option<Block>],
 ) -> std::io::Result<()> {
     use std::io::{ErrorKind, IoSlice};
-    let mut slices = [IoSlice::new(&[]); WINDOW];
+    let mut slices = [IoSlice::new(&[]); BATCH];
     let mut count = 0;
     for block in batch.iter().flatten() {
         slices[count] = IoSlice::new(&block.bytes);

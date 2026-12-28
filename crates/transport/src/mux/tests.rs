@@ -300,24 +300,92 @@ async fn local_tcp_returns_all_credits_and_can_still_send_after_fin() {
     .unwrap();
 }
 
+fn capture_local_writes() -> (Mux, mpsc::Receiver<Message>, mpsc::Receiver<StreamWrite>) {
+    let (control, signals) = mpsc::channel(WINDOW);
+    let (data, writes) = mpsc::channel(WINDOW);
+    let mux = Mux::new(Outbox {
+        control,
+        data,
+        failed: CancellationToken::new(),
+    });
+    (mux, signals, writes)
+}
+
+#[tokio::test]
+async fn local_vectored_short_writes_keep_the_original_credit_boundaries() {
+    timeout(Duration::from_secs(2), async {
+        for each in [false, true] {
+            let (mux, mut signals, mut writes) = capture_local_writes();
+            let mut flow = mux
+                .register(1, Target::new("echo.lab.test", 443).unwrap())
+                .unwrap();
+            if each {
+                flow.acknowledge_each_block();
+            }
+            // Leave room for FIN in the final batch. A three-byte pipe forces
+            // partial writes both within and across five-byte blocks.
+            let (stream, mut peer) = duplex(3);
+            assert!(stream.is_write_vectored());
+            for i in 1..WINDOW {
+                mux.dispatch(1, Signal::Data(vec![i as u8; 5])).unwrap();
+            }
+            mux.dispatch(1, Signal::Fin).unwrap();
+            let relay =
+                tokio::spawn(flow.forward::<RELAY_BATCH, true>(tokio::io::split(stream), false));
+            let limit = if each { 1 } else { WINDOW / 2 };
+            let mut credited = 0;
+            for i in 1..WINDOW {
+                let mut bytes = [0; 5];
+                peer.read_exact(&mut bytes[..1]).await.unwrap();
+                // At least one byte of this block is still blocked on the peer.
+                assert!(signals.try_recv().is_err());
+                assert_eq!(mux.stats.received.load(Ordering::Relaxed), credited * 5);
+                peer.read_exact(&mut bytes[1..]).await.unwrap();
+                assert_eq!(bytes, [i as u8; 5]);
+                if i.is_multiple_of(limit) || i == WINDOW - 1 {
+                    while credited < i as u64 {
+                        assert!(matches!(
+                            signals.recv().await,
+                            Some(Message::Stream {
+                                flow: 1,
+                                signal: Signal::Credit
+                            })
+                        ));
+                        credited += 1;
+                    }
+                }
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peer.shutdown().await.unwrap();
+            relay.await.unwrap().unwrap();
+            assert!(signals.try_recv().is_err());
+            let fin = writes.try_recv().unwrap();
+            assert_eq!(fin.flow, 1);
+            assert!(fin.bytes.is_none());
+            assert!(writes.try_recv().is_err());
+            assert_eq!(mux.stats.queued.load(Ordering::Relaxed), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn interrupted_local_batch_never_credits_partially_delivered_data() {
     timeout(Duration::from_secs(2), async {
-        for cancel in [false, true] {
-            let (control, mut signals) = mpsc::channel(WINDOW);
-            let (data, _data) = mpsc::channel(WINDOW);
-            let mux = Mux::new(Outbox {
-                control,
-                data,
-                failed: CancellationToken::new(),
-            });
+        for (vectored, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mux, mut signals, _writes) = capture_local_writes();
             let flow = mux
                 .register(1, Target::new("echo.lab.test", 443).unwrap())
                 .unwrap();
             let (stream, mut peer) = duplex(3);
             mux.dispatch(1, Signal::Data(vec![1, 2])).unwrap();
             mux.dispatch(1, Signal::Data(vec![3; 8])).unwrap();
-            let relay = tokio::spawn(flow.relay(stream));
+            let relay = if vectored {
+                tokio::spawn(flow.forward::<RELAY_BATCH, true>(tokio::io::split(stream), false))
+            } else {
+                tokio::spawn(flow.relay(stream))
+            };
             // A complete first block and part of the second fit, never both.
             let mut prefix = [0; 3];
             peer.read_exact(&mut prefix).await.unwrap();
