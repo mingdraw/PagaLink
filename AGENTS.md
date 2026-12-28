@@ -67,7 +67,7 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 - 新提交采用英文 Conventional Commits。标题写成 `type(scope): imperative summary`，技术正文也用英文。一个提交聚焦一项改动。优先使用稳定的小写模块名，单个 VPN 用插件标识，例如 `fix(atrust): restore routes after reconnect`。跨模块可省略 scope。版本准备使用 `chore(release): prepare vX.Y.Z`。
 - 用户可见的功能、修复、性能优化和回退分别用 `feat`、`fix`、`perf`、`revert`。在提交末尾单独写 `Release-note: <中文用户说明>`，每项一行。内部维护用 `docs`、`test`、`ci`、`build`、`refactor`、`style` 或 `chore`，默认不进升级日志。其他无需展示的提交标记 `Release-note: skip`。
 - 按[提交约定与检索方法](docs/自动更新.md#从提交生成更新说明)检查更新记录。用 `python3 scripts/release_notes.py --log <上个版本标签>..HEAD` 检索待发布变更。发布前核对中文说明、插件范围和版本标签。
-- 发版时直接推送版本标签触发 [PagaLink releases](.github/workflows/release.yml)，无需提前单独运行 `Desktop verification`。跟进发布工作流，并核对正式版附件和校验清单。
+- 发版时直接推送版本标签触发 [PagaLink releases](.github/workflows/release.yml)，无需提前单独运行 `Desktop verification`。确认工作流已在目标提交上启动后，返回标签和运行链接即可。默认不等待结果或持续监控，用户反馈问题时再排查。
 
 ## 验证与交付
 
