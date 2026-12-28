@@ -84,6 +84,20 @@ def wait_for(path):
         time.sleep(0.05)
 
 
+def remove_windows_stub(exe):
+    # The stub writes its receipt just before returning. Windows can still
+    # hold the executable open when TemporaryDirectory starts its cleanup.
+    end = time.monotonic() + 5
+    while True:
+        try:
+            exe.unlink()
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
+
+
 class Watcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -133,6 +147,8 @@ class Watcher(unittest.TestCase):
                              "replacement" if scenario == "install" else "original")
             if scenario == "install":
                 self.assertFalse(work.exists())
+            if os.name == "nt" and scenario in {"install", "crash"}:
+                remove_windows_stub(root / APP / EXE)
 
     def test_exit_without_explicit_commit_does_not_install(self):
         self.exercise("cancel")
