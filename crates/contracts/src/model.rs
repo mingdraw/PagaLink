@@ -886,6 +886,39 @@ impl Rule {
         })
     }
 }
+/// The editor removes a saved preference and appends its replacement. Only
+/// recognize this edit when every other rule stays in its original order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreferenceEdit<'a> {
+    pub removed: Option<&'a Rule>,
+    pub appended: Option<&'a Rule>,
+}
+
+impl<'a> PreferenceEdit<'a> {
+    pub fn between(old: &'a [Rule], new: &'a [Rule]) -> Option<Self> {
+        let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let removed = old.get(common);
+        let mut rest = &new[common..];
+        if let Some(rule) = removed {
+            if !matches!(rule.kind, RuleKind::Preferred { .. }) {
+                return None;
+            }
+            rest = rest.strip_prefix(&old[common + 1..])?;
+        }
+        let appended = match rest {
+            [] if removed.is_some() => None,
+            [rule] if matches!(rule.kind, RuleKind::Preferred { .. }) => Some(rule),
+            _ => return None,
+        };
+        if let (Some(a), Some(b)) = (removed, appended)
+            && (a.kind, a.port, &a.pattern) != (b.kind, b.port, &b.pattern)
+        {
+            return None;
+        }
+        Some(Self { removed, appended })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
     Socks { profile: Option<Uuid> },
@@ -923,6 +956,27 @@ impl Entry {
             port,
             kind: EntryKind::Forward { profile, target },
         }
+    }
+    /// A mapping can request a route, subject to the owning plugin's policy.
+    pub fn manual_resource(&self) -> Option<(Uuid, Resource)> {
+        let EntryKind::Forward { profile, target } = &self.kind else {
+            return None;
+        };
+        self.enabled.then(|| {
+            (
+                *profile,
+                Resource {
+                    pattern: Pattern::Exact(target.host.clone()),
+                    first: target.port,
+                    last: target.port,
+                    channel: if target.host.parse::<Ipv4Addr>().is_ok() {
+                        Channel::Manual
+                    } else {
+                        Channel::ManualDns
+                    },
+                },
+            )
+        })
     }
 }
 /// One local opt-in per VPN. The interval is never part of the login profile.
@@ -1031,21 +1085,12 @@ impl Settings {
             .iter()
             .filter(|r| r.profile == id)
             .filter_map(Rule::manual_resource);
-        let mappings = self.entries.iter().filter_map(|e| match &e.kind {
-            EntryKind::Forward { profile, target } if e.enabled && *profile == id => {
-                Some(Resource {
-                    pattern: Pattern::Exact(target.host.clone()),
-                    first: target.port,
-                    last: target.port,
-                    channel: if target.host.parse::<Ipv4Addr>().is_ok() {
-                        Channel::Manual
-                    } else {
-                        Channel::ManualDns
-                    },
-                })
-            }
-            _ => None,
-        });
+        let mappings = self
+            .entries
+            .iter()
+            .filter(|e| e.kind.profile() == Some(id))
+            .filter_map(Entry::manual_resource)
+            .map(|(_, route)| route);
         rules
             .chain(mappings)
             .filter(|r| profile.protocol.plugin().accepts_route(r))
@@ -1103,6 +1148,37 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_preference_edit_preserves_the_entire_unedited_sequence() {
+        let make = |port| Rule {
+            id: Uuid::new_v4(),
+            profile: Uuid::new_v4(),
+            kind: RuleKind::Preferred { last: port },
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            port: Some(port),
+        };
+        let mut old = vec![make(80), make(443), make(5432)];
+        let mut new = old.clone();
+        assert!(PreferenceEdit::between(&old, &new).is_none());
+        new.remove(1);
+        let edit = PreferenceEdit::between(&old, &new).unwrap();
+        assert_eq!((edit.removed, edit.appended), (Some(&old[1]), None));
+        new.push(make(443));
+        let edit = PreferenceEdit::between(&old, &new).unwrap();
+        assert_eq!((edit.removed, edit.appended), (Some(&old[1]), new.last()));
+        let edit = PreferenceEdit::between(&new[..2], &new).unwrap();
+        assert_eq!((edit.removed, edit.appended), (None, new.last()));
+        new[2] = make(445);
+        assert!(PreferenceEdit::between(&old, &new).is_none());
+        new[2] = make(443);
+        new.swap(0, 1);
+        assert!(PreferenceEdit::between(&old, &new).is_none());
+        new.swap(0, 1);
+        old[1].kind = RuleKind::Explicit;
+        assert!(PreferenceEdit::between(&old, &new).is_none());
+        assert!(PreferenceEdit::between(&old, &old[..1]).is_none());
+    }
+
     #[test]
     fn validate_inputs_without_parsing_urls_as_hosts() {
         assert_eq!(

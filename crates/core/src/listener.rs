@@ -93,7 +93,19 @@ impl Entrances {
     }
     /// Remove obsolete listeners first. Retain unchanged ones and active flows across other edits.
     pub async fn synchronize(&mut self, config: &Settings, engine: &Engine) -> Result<()> {
-        crate::Router::compile(config)?;
+        crate::Router::validate(config)?;
+        self.bind_entries(config, engine).await
+    }
+    /// A save already validated these exact settings. Port availability and
+    /// listener liveness still have to be checked at bind time.
+    pub async fn synchronize_prepared(
+        &mut self,
+        prepared: &crate::PreparedConfig<'_>,
+        engine: &Engine,
+    ) -> Result<()> {
+        self.bind_entries(prepared.config, engine).await
+    }
+    async fn bind_entries(&mut self, config: &Settings, engine: &Engine) -> Result<()> {
         self.errors.clear();
         let mut keep = HashMap::new();
         for (id, l) in self.running.drain() {

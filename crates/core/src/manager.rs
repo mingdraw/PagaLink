@@ -260,7 +260,7 @@ impl Slot {
 #[derive(Default)]
 struct State {
     sessions: HashMap<Uuid, Slot>,
-    router: Router,
+    router: Arc<Router>,
     local: LocalNetworks,
     profiles: HashMap<Uuid, Profile>,
     idle_targets: HashMap<Uuid, IdleTarget>,
@@ -268,6 +268,13 @@ struct State {
     controller_tick: Option<SystemTime>,
 }
 impl State {
+    fn statuses(&self) -> HashMap<Uuid, ProfileStatus> {
+        self.sessions
+            .iter()
+            .map(|(k, s)| (*k, s.read(self.idle_targets.get(k))))
+            .collect()
+    }
+
     /// Only an automatically accepted tailnet subnet yields to the physical
     /// LAN. Never suppress a node IP, an explicit assignment or a different VPN.
     fn local_subnet(&self, id: Uuid, snap: &Snapshot, target: &Target) -> bool {
@@ -300,6 +307,24 @@ impl State {
         }
         (owners, skipped)
     }
+
+    // Ranking can only choose among live candidates. A dial needs no rule
+    // provenance, but an empty set still needs the offline ownership check.
+    fn open_owner(&self, bound: Option<Uuid>, target: &Target) -> Result<Option<Uuid>> {
+        if bound.is_some() {
+            return Ok(bound);
+        }
+        let (owners, _) = self.candidates(None, target);
+        if let [only] = owners.as_slice() {
+            return Ok(Some(*only));
+        }
+        let decision = self.router.decide_live(None, target, owners);
+        match decision.owner() {
+            Err(Fault::NoRoute) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     // A session being revalidated can still own the target. Its traffic
     // must not leak through a LAN exception belonging to another session.
     fn claimed(&self, target: &Target) -> bool {
@@ -351,6 +376,13 @@ pub struct Diagnosis {
     pub advertised_by: Vec<Uuid>,
     pub recent_tcp: Option<TcpAttempt>,
 }
+
+/// Keep validation tied to the exact immutable settings being installed.
+pub struct PreparedConfig<'a> {
+    pub(crate) config: &'a Settings,
+    router: Arc<Router>,
+}
+
 impl Engine {
     pub fn new(config: &Settings) -> Result<Self> {
         let (changes, _) = watch::channel(0);
@@ -422,7 +454,17 @@ impl Engine {
         self
     }
     pub fn configure(&self, config: &Settings) -> Result<()> {
-        let router = Router::compile(config)?;
+        self.configure_prepared(&Self::prepare(config)?)
+    }
+    pub fn prepare(config: &Settings) -> Result<PreparedConfig<'_>> {
+        Ok(PreparedConfig {
+            config,
+            router: Arc::new(Router::compile(config)?),
+        })
+    }
+    pub fn configure_prepared(&self, prepared: &PreparedConfig<'_>) -> Result<()> {
+        let config = prepared.config;
+        let router = &prepared.router;
         let profiles: HashMap<_, _> = config.profiles.iter().map(|p| (p.id, p.clone())).collect();
         let mut state = self.state.lock().unwrap();
         let State {
@@ -479,8 +521,9 @@ impl Engine {
         }
         idle_targets.clone_from(&config.idle_targets);
         *previous = profiles;
-        *old_router = router;
+        let previous_router = std::mem::replace(old_router, router.clone());
         drop(state);
+        drop(previous_router);
         self.notify_change();
         Ok(())
     }
@@ -521,12 +564,12 @@ impl Engine {
         .then_some(secret)
     }
     pub fn statuses(&self) -> HashMap<Uuid, ProfileStatus> {
+        self.state.lock().unwrap().statuses()
+    }
+    /// Take a coherent snapshot, then build the catalog outside the dial lock.
+    pub fn routing_snapshot(&self) -> (HashMap<Uuid, ProfileStatus>, LocalNetworks, Arc<Router>) {
         let state = self.state.lock().unwrap();
-        state
-            .sessions
-            .iter()
-            .map(|(k, s)| (*k, s.read(state.idle_targets.get(k))))
-            .collect()
+        (state.statuses(), state.local.clone(), state.router.clone())
     }
     pub fn diagnose(&self, bound: Option<Uuid>, target: &Target) -> Diagnosis {
         let state = self.state.lock().unwrap();
@@ -956,13 +999,7 @@ impl Engine {
             if state.shutting_down || state.controller_late(SystemTime::now()) {
                 return Err(Fault::ProfileOffline);
             }
-            let decision = if bound.is_some() {
-                state.router.decide(bound, &target)
-            } else {
-                let (owners, _) = state.candidates(None, &target);
-                state.router.decide_live(None, &target, owners)
-            };
-            if decision.owners.is_empty() {
+            let Some(id) = state.open_owner(bound, &target)? else {
                 if resume.is_some() {
                     return Err(Fault::Stale);
                 }
@@ -970,8 +1007,7 @@ impl Engine {
                     return Err(Fault::ProfileOffline);
                 }
                 return Ok(None);
-            }
-            let id = decision.owner()?;
+            };
             let State {
                 profiles, sessions, ..
             } = &mut *state;
@@ -1534,6 +1570,39 @@ impl Engine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn routing_snapshot_changes_only_on_install_and_old_readers_keep_their_rules() {
+        let profiles = vec![Profile::demo(false), Profile::demo(true)];
+        let (a, b) = (profiles[0].id, profiles[1].id);
+        let mut config = Settings {
+            profiles,
+            rules: vec![Rule {
+                profile: a,
+                id: Uuid::new_v4(),
+                pattern: Pattern::parse("db.lab.test").unwrap(),
+                port: Some(443),
+                kind: RuleKind::Preferred { last: 443 },
+            }],
+            ..Default::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let old = engine.routing_snapshot().2;
+        config.rules[0].profile = b;
+        let ready = Engine::prepare(&config).unwrap();
+        assert!(Arc::ptr_eq(&old, &engine.routing_snapshot().2));
+        engine.configure_prepared(&ready).unwrap();
+        let current = engine.routing_snapshot().2;
+        let dest = Target::new("db.lab.test", 443).unwrap();
+        assert_eq!(old.decide_live(None, &dest, vec![a, b]).owner(), Ok(a));
+        assert_eq!(current.decide_live(None, &dest, vec![a, b]).owner(), Ok(b));
+        config.rules[0].port = Some(0);
+        assert!(matches!(
+            Engine::prepare(&config),
+            Err(Fault::InvalidTarget)
+        ));
+        assert!(Arc::ptr_eq(&current, &engine.routing_snapshot().2));
+    }
+
     #[tokio::test]
     async fn terminal_status_and_finished_signal_are_published_together() {
         use std::{
@@ -1704,8 +1773,20 @@ mod tests {
             ],
         );
         let home = Target::new("192.168.7.8", 443).unwrap();
-        let owner = |t: &Target| engine.diagnose(None, t).decision.owner();
+        let owner = |t: &Target| {
+            let decision = engine.diagnose(None, t).decision;
+            let dial = engine.state.lock().unwrap().open_owner(None, t);
+            assert_eq!(dial, decision.owner().map(Some));
+            decision.owner()
+        };
         assert_eq!(owner(&home), Ok(node.id));
+        let preferred = engine.diagnose(None, &home).decision;
+        assert_eq!(preferred.source, Some(Source::Preferred));
+        assert_eq!(preferred.rules.len(), 1);
+        assert!(matches!(
+            engine.open(Some(other.id), home.clone()).await,
+            Err(Fault::ProfileOffline)
+        ));
         engine.set_local_networks(
             LocalNetworks::new(["192.168.7.0/24".parse().unwrap()]),
             false,

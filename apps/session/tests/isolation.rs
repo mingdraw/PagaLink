@@ -715,6 +715,40 @@ async fn unified_port_collision_skips_reserved_ports_and_keeps_the_real_listener
 }
 
 #[tokio::test]
+async fn prepared_bind_rechecks_ports_and_rejected_retry_keeps_running_listeners() {
+    let mut lab = Lab::new(false).await;
+    let auth = lab.auth(2);
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let entry = Entry::socks(Some(lab.a), held.local_addr().unwrap().port());
+    lab.cfg.entries.push(entry.clone());
+    let prepared = Engine::prepare(&lab.cfg).unwrap();
+    lab.engine.configure_prepared(&prepared).unwrap();
+    assert_eq!(
+        lab.entries
+            .synchronize_prepared(&prepared, &lab.engine)
+            .await,
+        Err(Fault::PortInUse)
+    );
+    let mut invalid = lab.cfg.clone();
+    invalid.entries[2].enabled = false;
+    invalid.entries[0].port = 0;
+    assert_eq!(
+        lab.entries.synchronize(&invalid, &lab.engine).await,
+        Err(Fault::PortInUse)
+    );
+    assert_eq!(lab.entries.error(entry.id), Some(Fault::PortInUse));
+    assert!(Arc::ptr_eq(&auth, &lab.auth(2)));
+    drop(held);
+    lab.entries
+        .synchronize(&lab.cfg, &lab.engine)
+        .await
+        .unwrap();
+    assert!(lab.entries.active(entry.id));
+    assert!(Arc::ptr_eq(&auth, &lab.auth(2)));
+    lab.finish().await;
+}
+
+#[tokio::test]
 async fn t11_conflict_keeps_port_and_refuses_no_auth() {
     let mut lab = Lab::new(false).await;
     let mut socket = lab.socket(2).await;

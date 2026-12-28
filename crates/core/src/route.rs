@@ -1,6 +1,7 @@
 //! Active grants select the candidates. A preference never grants access.
 use pagalink_contracts::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::Ipv4Addr;
 
 mod live;
 pub use live::{Conflict, Conflicts};
@@ -32,48 +33,93 @@ impl Decision {
     }
 }
 
+// All spellings of a single IP must stay in the same group. In particular
+// intersections produce Range(ip, ip), while user input can be an IP or /32.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Point<'a> {
+    Name(&'a str),
+    Ip(Ipv4Addr),
+}
+fn point(pattern: &Pattern) -> Option<Point<'_>> {
+    match pattern {
+        Pattern::Exact(s) => Some(s.parse().map_or(Point::Name(s), Point::Ip)),
+        Pattern::Network(n) if n.prefix_len() == 32 => Some(Point::Ip(n.addr())),
+        Pattern::Range(a, b) if a == b => Some(Point::Ip(*a)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Router {
     explicit: Vec<Rule>,
     confirmed: Vec<Rule>,
-    preferred: Vec<Rule>,
+    preferred: Box<[Rule]>,
+    first_point: usize,
     manual: HashMap<Uuid, Vec<Resource>>,
 }
 impl Router {
+    const LINEAR_LIMIT: usize = 16;
+
     /// A host-specific rule remains meaningful inside a broadly preferred
     /// VPN suffix. Resolve UI indications and actual new flows identically.
-    fn ranked_rules(&self, applicable: impl Fn(&Rule) -> bool) -> Option<&Rule> {
-        self.preferred
+    fn ranked_rules(
+        &self,
+        key: Option<Point<'_>>,
+        applicable: impl Fn(&Rule) -> bool,
+    ) -> Option<&Rule> {
+        let (scan, points) = self.preferred.split_at(self.first_point);
+        let rank = |r: &&Rule| {
+            let span = r
+                .pattern
+                .interval()
+                .map_or(u32::MAX - u32::from(r.pattern.specificity()), |(a, b)| {
+                    u32::from(b) - u32::from(a)
+                });
+            let ports = match r.kind {
+                RuleKind::Preferred { last } => last - r.port.unwrap_or(1),
+                _ if r.port.is_some() => 0,
+                _ => u16::MAX - 1,
+            };
+            (span, ports)
+        };
+        let eligible = |r: &&Rule| applicable(r);
+        if points.is_empty() {
+            return scan
+                .iter()
+                .chain(&self.explicit)
+                .filter(eligible)
+                .min_by_key(rank);
+        }
+        let start = points.partition_point(|r| point(&r.pattern) < key);
+        let matching = points[start..]
             .iter()
+            .take_while(|r| point(&r.pattern) == key);
+        scan.iter()
+            .chain(matching)
             .chain(&self.explicit)
-            .filter(|r| applicable(r))
-            .min_by_key(|r| {
-                let span = r
-                    .pattern
-                    .interval()
-                    .map_or(u32::MAX - u32::from(r.pattern.specificity()), |(a, b)| {
-                        u32::from(b) - u32::from(a)
-                    });
-                let ports = match r.kind {
-                    RuleKind::Preferred { last } => last - r.port.unwrap_or(1),
-                    _ if r.port.is_some() => 0,
-                    _ => u16::MAX - 1,
-                };
-                (span, ports)
-            })
+            .filter(eligible)
+            .min_by_key(rank)
     }
-    pub fn compile(config: &Settings) -> Result<Self> {
+    /// Editors need the same errors as installation, without constructing a
+    /// second sorted routing table just to discard it on the UI thread.
+    pub fn validate(config: &Settings) -> Result<()> {
+        Self::check_settings(config).map(drop)
+    }
+
+    fn check_settings(config: &Settings) -> Result<HashMap<Uuid, Vec<Resource>>> {
         config.validate_idle_targets()?;
-        let mut profiles = HashMap::new();
-        let mut ids = HashSet::new();
-        let mut ports = HashSet::new();
-        let mut result = Self::default();
+        let mut profiles = HashMap::with_capacity(config.profiles.len());
         for p in &config.profiles {
             p.validate()?;
-            if profiles.insert(p.id, p.protocol.plugin()).is_some() {
+            if profiles.insert(p.id, p.protocol).is_some() {
                 return Err(Fault::InvalidProfile);
             }
         }
+        if config.entries.is_empty() && config.rules.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut ids = HashSet::with_capacity(config.entries.len() + config.rules.len());
+        let mut ports = HashSet::new();
         for e in &config.entries {
             if !ports.insert(e.port) || e.port == 0 {
                 return Err(Fault::PortInUse);
@@ -96,9 +142,16 @@ impl Router {
             }
         }
         let mut assignments = HashMap::new();
-        let mut preferred = HashSet::new();
+        // Reserve only the scopes we check. Growing this set would rehash
+        // every earlier domain name several times during a large edit.
+        let scopes = config
+            .rules
+            .iter()
+            .filter(|r| matches!(r.kind, RuleKind::Preferred { .. }))
+            .count();
+        let mut preferred = HashSet::with_capacity(scopes);
         for rule in &config.rules {
-            let plugin = profiles.get(&rule.profile).ok_or(Fault::InvalidProfile)?;
+            let protocol = profiles.get(&rule.profile).ok_or(Fault::InvalidProfile)?;
             if rule.id.is_nil() || !ids.insert(rule.id) {
                 return Err(Fault::InvalidProfile);
             }
@@ -116,13 +169,12 @@ impl Router {
                     {
                         return Err(Fault::RouteAmbiguous);
                     }
-                    result.explicit.push(rule.clone());
                 }
-                RuleKind::Confirmed => result.confirmed.push(rule.clone()),
+                RuleKind::Confirmed => {}
                 RuleKind::Manual => {
                     if !rule
                         .manual_resource()
-                        .is_some_and(|r| plugin.accepts_route(&r))
+                        .is_some_and(|r| protocol.plugin().accepts_route(&r))
                     {
                         return Err(Fault::InvalidTarget);
                     }
@@ -133,22 +185,72 @@ impl Router {
                     {
                         return Err(Fault::InvalidTarget);
                     }
-                    result.preferred.push(rule.clone());
                 }
             }
         }
+        drop((ids, assignments, preferred));
+        // Preserve rules before mappings for each VPN. Do this after all
+        // validation so an oversized group cannot mask an invalid rule.
+        let mut manual = HashMap::new();
+        if scopes == config.rules.len() && config.entries.is_empty() {
+            return Ok(manual);
+        }
+        let routes = config
+            .rules
+            .iter()
+            .filter(|r| matches!(r.kind, RuleKind::Manual | RuleKind::Explicit))
+            .filter_map(|r| r.manual_resource().map(|route| (r.profile, route)));
+        for (id, route) in routes.chain(config.entries.iter().filter_map(Entry::manual_resource)) {
+            let protocol = profiles[&id];
+            if protocol.is_demo() || !protocol.plugin().accepts_route(&route) {
+                continue;
+            }
+            let group = manual.entry(id).or_insert_with(Vec::new);
+            if group.len() == wire::MAX_RESOURCES {
+                return Err(Fault::InvalidTarget);
+            }
+            group.push(route);
+        }
+        Ok(manual)
+    }
+
+    pub fn compile(config: &Settings) -> Result<Self> {
+        let mut result = Self {
+            manual: Self::check_settings(config)?,
+            ..Self::default()
+        };
+        // A small preference-only list is already in lookup order.
+        if config.rules.len() <= Self::LINEAR_LIMIT
+            && config
+                .rules
+                .iter()
+                .all(|r| matches!(r.kind, RuleKind::Preferred { .. }))
+        {
+            result.first_point = config.rules.len();
+            result.preferred = config.rules.as_slice().into();
+            return Ok(result);
+        }
+        let mut choices = Vec::new();
+        for rule in &config.rules {
+            match rule.kind {
+                RuleKind::Explicit => result.explicit.push(rule.clone()),
+                RuleKind::Confirmed => result.confirmed.push(rule.clone()),
+                RuleKind::Preferred { .. } => choices.push((point(&rule.pattern), rule)),
+                RuleKind::Manual => {}
+            }
+        }
+        // Sort borrowed keys, parsing each host only once. Stable sorting
+        // retains configuration order for equal spans and ports.
+        result.first_point = if choices.len() <= Self::LINEAR_LIMIT {
+            choices.len()
+        } else {
+            choices.sort_by_key(|(key, _)| *key);
+            choices.partition_point(|(key, _)| key.is_none())
+        };
+        result.preferred = choices.into_iter().map(|(_, rule)| rule.clone()).collect();
         result
             .explicit
             .sort_by_key(|r| std::cmp::Reverse((r.pattern.specificity(), r.port.is_some())));
-        for profile in &config.profiles {
-            let local = config.manual_routes(profile.id);
-            if local.len() > wire::MAX_RESOURCES {
-                return Err(Fault::InvalidTarget);
-            }
-            if !local.is_empty() {
-                result.manual.insert(profile.id, local);
-            }
-        }
         Ok(result)
     }
 
@@ -177,7 +279,8 @@ impl Router {
         online.sort_unstable();
         online.dedup();
         let ip = target.host.parse::<std::net::Ipv4Addr>().ok();
-        if let Some(r) = self.ranked_rules(|r| {
+        let key = ip.map_or(Point::Name(&target.host), Point::Ip);
+        if let Some(r) = self.ranked_rules(Some(key), |r| {
             let end = match r.kind {
                 RuleKind::Preferred { last } => last,
                 _ => r.port.unwrap_or(u16::MAX),
@@ -266,12 +369,161 @@ mod tests {
             .owner()
     }
     #[test]
+    fn grouped_manual_routes_match_each_profile_in_order_including_mappings() {
+        let (mut cfg, a, b) = fixture();
+        for (profile, protocol) in cfg
+            .profiles
+            .iter_mut()
+            .zip([Protocol::ATrust, Protocol::EasyConnect])
+        {
+            profile.protocol = protocol;
+            profile.gateway = "https://vpn.lab.test".into();
+        }
+        cfg.profiles.push(Profile::demo(false));
+        let demo = cfg.profiles[2].id;
+        cfg.rules = vec![
+            rule(b, "10.0.0.0/24", None, RuleKind::Manual),
+            rule(a, "one.lab.test", Some(443), RuleKind::Explicit),
+            rule(b, "two.lab.test", Some(80), RuleKind::Explicit),
+            rule(a, "10.0.0.1", None, RuleKind::Explicit),
+            rule(demo, "three.lab.test", None, RuleKind::Explicit),
+            rule(b, "10.0.0.0/24", None, RuleKind::Manual),
+        ];
+        for (i, id) in [a, b, demo].into_iter().enumerate() {
+            for (j, host) in ["10.0.0.8", "map.lab.test", "disabled.lab.test"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut entry = Entry::forward(
+                    id,
+                    22000 + (3 * i + j) as u16,
+                    Target::new(host, 8080).unwrap(),
+                );
+                entry.enabled = j < 2;
+                cfg.entries.push(entry);
+            }
+        }
+        let router = Router::compile(&cfg).unwrap();
+        for (id, len) in [(a, 2), (b, 5), (demo, 0)] {
+            assert_eq!(router.manual_routes(id), cfg.manual_routes(id));
+            assert_eq!(router.manual_routes(id).len(), len);
+        }
+        cfg.rules.push(rule(a, "10.1.0.8", None, RuleKind::Manual));
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidTarget));
+        assert!(matches!(Router::compile(&cfg), Err(Fault::InvalidTarget)));
+    }
+
+    #[test]
+    fn manual_capacity_is_per_profile_and_checked_after_all_inputs() {
+        let (mut cfg, a, b) = fixture();
+        for profile in &mut cfg.profiles {
+            profile.protocol = Protocol::EasyConnect;
+            profile.gateway = "https://vpn.lab.test".into();
+        }
+        cfg.rules = (0..wire::MAX_RESOURCES)
+            .map(|_| rule(a, "10.0.0.1", Some(22), RuleKind::Manual))
+            .collect();
+        cfg.rules
+            .push(rule(b, "10.0.0.1", Some(22), RuleKind::Manual));
+        assert_eq!(
+            Router::compile(&cfg).unwrap().manual_routes(a).len(),
+            wire::MAX_RESOURCES
+        );
+        let mut extra = Entry::forward(a, 22000, Target::new("map.lab.test", 80).unwrap());
+        extra.enabled = true;
+        cfg.entries.push(extra);
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidTarget));
+        cfg.rules
+            .push(rule(Uuid::nil(), "10.0.0.2", None, RuleKind::Manual));
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
+    }
+
+    #[test]
+    fn indexed_preferences_match_the_ordered_scan_for_dials_and_conflicts() {
+        let (mut config, a, b) = fixture();
+        config.profiles.push(Profile::demo(false));
+        let c = config.profiles[2].id;
+        let prefer =
+            |id, host: &str, first, last| rule(id, host, Some(first), RuleKind::Preferred { last });
+        let mut range = prefer(c, "10.0.0.8", 440, 448);
+        let ip = "10.0.0.8".parse().unwrap();
+        range.pattern = Pattern::Range(ip, ip);
+        config.rules = vec![
+            prefer(a, "*.lab.test", 1, u16::MAX),
+            prefer(b, "db.lab.test", 440, 448),
+            prefer(c, "db.lab.test", 438, 446),
+            prefer(a, "10.0.0.8/32", 440, 448),
+            prefer(b, "10.0.0.8", 440, 448),
+            range,
+            prefer(b, "10.0.0.0/8", 1, u16::MAX),
+            rule(a, "10.0.0.8", Some(444), RuleKind::Explicit),
+            rule(c, "db.lab.test", None, RuleKind::Confirmed),
+        ];
+        for i in (0..32).rev() {
+            config
+                .rules
+                .push(prefer(a, &format!("s{i}.lab.test"), 1, 443));
+        }
+        let grants: Vec<_> = config
+            .rules
+            .iter()
+            .map(|r| Resource {
+                pattern: r.pattern.clone(),
+                first: r.port.unwrap_or(1),
+                last: match r.kind {
+                    RuleKind::Preferred { last } => last,
+                    _ => r.port.unwrap_or(u16::MAX),
+                },
+                channel: Channel::Simulated,
+            })
+            .collect();
+        let entries = || {
+            [a, b, c]
+                .into_iter()
+                .flat_map(|id| grants.iter().map(move |r| (id, r)))
+        };
+        for _ in 0..2 {
+            let router = Router::compile(&config).unwrap();
+            let mut scan = router.clone();
+            scan.preferred = config
+                .rules
+                .iter()
+                .filter(|r| matches!(r.kind, RuleKind::Preferred { .. }))
+                .cloned()
+                .collect();
+            scan.first_point = scan.preferred.len();
+            assert_eq!(router.conflicts(entries()), scan.conflicts(entries()));
+            for host in [
+                "lab.test",
+                "db.lab.test",
+                "s9.lab.test",
+                "10.0.0.8",
+                "10.0.0.9",
+                "other.test",
+            ] {
+                for port in [1, 438, 440, 443, 444, 446, 448, u16::MAX] {
+                    let target = Target::new(host, port).unwrap();
+                    for owners in [vec![], vec![c], vec![b, a], vec![c, a, b, a]] {
+                        assert_eq!(
+                            router.decide_live(None, &target, owners.clone()),
+                            scan.decide_live(None, &target, owners),
+                        );
+                    }
+                }
+            }
+            config.rules.reverse();
+        }
+    }
+
+    #[test]
     fn duplicate_scope_checks_preserve_ownership_and_exact_port_bounds() {
         let (mut config, a, b) = fixture();
         let assign = |id| rule(id, "db.lab.test", Some(443), RuleKind::Explicit);
         config.rules = vec![assign(a), assign(a)];
+        assert_eq!(Router::validate(&config), Ok(()));
         assert_eq!(decide(&config, "db.lab.test", 443), Ok(a));
         config.rules.push(assign(b));
+        assert_eq!(Router::validate(&config), Err(Fault::RouteAmbiguous));
         assert!(matches!(
             Router::compile(&config),
             Err(Fault::RouteAmbiguous)
@@ -294,6 +546,7 @@ mod tests {
             );
         }
         config.rules.push(prefer(a, 444, 900));
+        assert_eq!(Router::validate(&config), Err(Fault::InvalidTarget));
         assert!(matches!(
             Router::compile(&config),
             Err(Fault::InvalidTarget)
