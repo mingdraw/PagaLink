@@ -30,10 +30,12 @@ jobs:
     env:
       PAGALINK_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - &python
+        uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Install Linux build and virtual display dependencies
@@ -46,7 +48,8 @@ jobs:
             libx11-xcb-dev libxkbfile-dev libwayland-dev libdbus-1-dev libasound2-dev libssl-dev \
             libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-noto-cjk xvfb xauth \
             dbus-x11 python3-dbus python3-gi gnome-keyring
-      - name: Use tested native Rust components
+      - &rust
+        name: Use tested native Rust components
         shell: bash
         run: |
           if [[ "$PAGALINK_TARGET" == windows_arm64 ]]; then
@@ -56,12 +59,13 @@ jobs:
           rustup override set 1.100.1
           rustc -vV
           python scripts/targets.py
-      - if: inputs.plugin == ''
-        run: cargo fmt --all -- --check
-      - if: inputs.plugin == ''
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - if: inputs.plugin == ''
-        run: cargo test --locked --workspace --no-fail-fast
+      # Intel runs these checks on a second native runner alongside the release build.
+      - if: &inline-checks inputs.plugin == '' && matrix.target != 'macos_amd64'
+        run: &fmt cargo fmt --all -- --check
+      - if: *inline-checks
+        run: &clippy cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: *inline-checks
+        run: &tests cargo test --locked --workspace --no-fail-fast
       - run: python scripts/test-plugin-update.py
       - run: python scripts/test-release.py
       - run: python scripts/test-update-watcher.py
@@ -86,7 +90,7 @@ jobs:
           '
           xvfb-run -a -s "-screen 0 1366x900x24" dbus-run-session -- \
             /usr/bin/python3 scripts/linux-smoke.py python scripts/verify-package.py --app-only --pack --smoke
-      - if: inputs.plugin == ''
+      - if: *inline-checks
         name: Verify the native desktop can stage the actual release and cancel the handoff
         env:
           PAGALINK_UPDATE_TEST_DIR: ${{ github.workspace }}/dist
@@ -111,3 +115,61 @@ jobs:
           path: ${{ inputs.plugin == '' && 'dist/pagalink_v*' || 'dist/plugin/pagalink_v*' }}
           if-no-files-found: error
           compression-level: 0
+
+  intel-checks:
+    if: inputs.plugin == ''
+    runs-on: macos-15-intel
+    timeout-minutes: 100
+    env:
+      PAGALINK_TARGET: macos_amd64
+    outputs:
+      sha256: ${{ steps.test-binary.outputs.sha256 }}
+    steps:
+      - *checkout
+      - *python
+      - *rust
+      - run: *fmt
+      - run: *clippy
+      - run: *tests
+      - name: Locate the workspace test binary without changing Cargo features
+        id: test-binary
+        shell: bash
+        run: |
+          cargo test --locked --workspace --no-run --message-format=json |
+            python scripts/macos_preflight.py stage >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-macos-amd64-preflight
+          path: target/update-test
+          if-no-files-found: error
+          compression-level: 1
+
+  intel-preflight:
+    if: inputs.plugin == ''
+    needs: [desktop, intel-checks]
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PAGALINK_TARGET: macos_amd64
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-macos-amd64-preflight
+          path: target
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-macos_amd64
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Exercise the actual Intel DMG with the verified workspace test binary
+        env:
+          TEST_SHA256: ${{ needs.intel-checks.outputs.sha256 }}
+        run: python scripts/macos_preflight.py check

@@ -1,6 +1,7 @@
 """Offline tests. All commits are confined to a disposable repository."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 import archives
+import macos_preflight
 from archives import expected_files, record, resource_list
 from bundles import pack
 import release_assets as assets
@@ -290,7 +292,7 @@ class Releases(unittest.TestCase):
         body = summarize([(f"fix: 修复第{i}处", "") for i in range(30)])
         self.assertIn("另有 6 项问题修复", body)
 
-    def test_reuse_requires_trusted_run_and_exactly_six_artifacts(self):
+    def test_reuse_requires_trusted_run_and_exactly_six_bundles(self):
         repo = {"full_name": assets.SLUG}
         run = {"id": 31, "head_sha": "head", "head_branch": "main", "status": "completed",
                "conclusion": "success", "event": "workflow_dispatch", "path": ".github/workflows/verify.yml",
@@ -305,6 +307,10 @@ class Releases(unittest.TestCase):
                 return assets.verified_run("head")
 
         self.assertEqual(choose(run, files), "31")
+        helper = dict(files[0], name="ci-macos-amd64-preflight")
+        self.assertEqual(choose(run, [*files, helper]), "31")
+        self.assertEqual(choose(run, [*files, helper, helper]), "")
+        self.assertEqual(choose(run, [*files[1:], helper]), "")
         for key, value in [("head_sha", "stale"), ("head_branch", "other"), ("event", "pull_request"),
                            ("head_repository", {"full_name": "fork/PagaLink"}), ("conclusion", "failure"),
                            ("path", ".github/workflows/other.yml")]:
@@ -313,6 +319,29 @@ class Releases(unittest.TestCase):
                         [dict(files[0], expired=True), *files[1:]],
                         [dict(files[0], digest=None), *files[1:]]]:
             self.assertEqual(choose(run, entries), "")
+
+    def test_macos_preflight_uses_only_the_workspace_desktop_test(self):
+        message = {"reason": "compiler-artifact", "target": {"name": "pagalink-desktop"},
+                   "profile": {"test": True}, "executable": "desktop-test"}
+        other = [json.dumps(dict(message, target={"name": "other"})),
+                 json.dumps(dict(message, profile={"test": False})),
+                 json.dumps({"reason": "build-finished", "success": True})]
+        test = json.dumps(message)
+        self.assertEqual(macos_preflight.desktop_test([*other, test]), Path("desktop-test"))
+        for messages in (other, [test, test]):
+            with self.assertRaises(ValueError):
+                macos_preflight.desktop_test(messages)
+
+    def test_macos_preflight_rejects_tampering_and_empty_test_filter(self):
+        binary = self.work / "update-test"
+        binary.write_bytes(self.binary(Target("macos", "amd64")))
+        target = Target("macos", "amd64")
+        with patch.object(macos_preflight.subprocess, "check_output", return_value="0 tests") as listing:
+            with self.assertRaisesRegex(ValueError, "unexpected desktop test binary"):
+                macos_preflight.check(binary, "0" * 64, self.work, target)
+            listing.assert_not_called()
+            with patch.object(Target, "verify_binary"), self.assertRaisesRegex(ValueError, "test is missing"):
+                macos_preflight.check(binary, macos_preflight.digest(binary), self.work, target)
 
     def test_only_matching_automation_draft_may_be_resumed(self):
         draft = {"draft": True, "tag_name": self.app.tag, "body": "<!-- pagalink-ci: abc -->",

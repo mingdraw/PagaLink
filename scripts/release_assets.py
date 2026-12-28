@@ -120,8 +120,11 @@ def verified_run(head):
             continue
         run_id = int(run["id"])
         result = api(f"{actions}/runs/{run_id}/artifacts?per_page=100")
-        files = result["artifacts"]
-        if (result["total_count"] == len(files) == len(names) and {a["name"] for a in files} == names
+        artifacts = result["artifacts"]
+        # The Intel test executable is CI-only. Release downloads still select bundle-*.
+        files = [a for a in artifacts if a["name"] != "ci-macos-amd64-preflight"]
+        if (result["total_count"] == len(artifacts) <= len(names) + 1
+                and len(files) == len(names) and {a["name"] for a in files} == names
                 and all(not a["expired"] and a["size_in_bytes"] > 0
                         and re.fullmatch("sha256:[a-f0-9]{64}", a.get("digest") or "") for a in files)):
             return str(run_id)
