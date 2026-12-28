@@ -7262,7 +7262,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-contracts"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ipnet",
  "postcard",
@@ -7278,7 +7278,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ipnet",
  "pagalink-contracts",
@@ -7290,7 +7290,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-desktop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -7345,7 +7345,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-fixtures"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7371,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-gateway-tls"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "rcgen",
  "rustls",
@@ -7398,7 +7398,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-platform"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -7417,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-session"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "etherparse 0.16.1",
@@ -7471,7 +7471,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-transport"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "if-addrs 0.16.0",
@@ -7487,7 +7487,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-tun"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "etherparse 0.16.1",
  "futures-util",
@@ -7505,7 +7505,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-underlay"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "if-addrs 0.16.0",
  "ipnet",
@@ -7514,7 +7514,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-vpn-net"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "geiserx_ts_netstack_smoltcp 0.43.0",
