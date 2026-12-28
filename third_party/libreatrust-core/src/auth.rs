@@ -17,12 +17,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod logout;
 mod sms;
+mod terminal;
+pub use logout::LogoutReason;
 
 #[derive(Debug, Clone)]
 enum PendingFlow {
     Password(PasswordLoginInput),
     Dispatch(AuthStep),
+    Bind {
+        report_link: bool,
+    },
+    Replace(terminal::Replacement),
     AuthStep(AuthStep),
     SmsLogin(SmsLoginInput),
     SmsVerify {
@@ -56,6 +63,8 @@ pub struct AuthSession {
     client_resource_bytes: Option<Vec<u8>>,
     cookies: HashMap<(String, String), CookieRecord>,
     pending: Option<PendingFlow>,
+    enrollment: terminal::Enrollment,
+    logout_reason: Option<LogoutReason>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +88,8 @@ struct AuthConfigData {
     pub_key_exp: String,
     #[serde(rename = "antiReplayRand")]
     anti_replay_rand: String,
+    #[serde(default, rename = "antiMITMAttackData")]
+    report_parameters: Option<terminal::ReportParameters>,
     #[serde(flatten)]
     state: OnlineState,
 }
@@ -102,26 +113,21 @@ struct AuthConfigSecurity {
 }
 
 #[derive(Debug, Deserialize)]
-struct CodeResponse {
-    code: i64,
-    #[serde(default)]
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct PasswordResponse {
     #[serde(default)]
     code: i64,
     #[serde(default)]
     message: String,
     #[serde(default)]
-    data: PasswordResponseData,
+    data: LoginResponseData,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct PasswordResponseData {
+struct LoginResponseData {
     #[serde(default)]
     ticket: String,
+    #[serde(default, rename = "nextService")]
+    next_service: Option<String>,
     #[serde(default, rename = "graphCheckCodeEnable")]
     graph_check_code_enable: i32,
 }
@@ -218,24 +224,6 @@ fn password_issue(body: &Value) -> PasswordIssue {
 }
 
 #[derive(Debug, Deserialize)]
-struct AuthCheckResponse {
-    #[serde(default)]
-    code: i64,
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    data: AuthCheckData,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AuthCheckData {
-    #[serde(default, rename = "nextServiceList")]
-    next_service_list: Vec<AuthIdItem>,
-    #[serde(default, rename = "nextService")]
-    next_service: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct AuthIdItem {
     #[serde(default, rename = "authId")]
     auth_id: String,
@@ -273,6 +261,7 @@ struct AuthStep {
     service: String,
     auth_id: String,
     sms_mode: Option<SmsMode>,
+    report_link: bool,
 }
 
 fn auth_step_from_data(data: AuthStepData) -> AuthStep {
@@ -315,6 +304,7 @@ fn auth_step_from_data(data: AuthStepData) -> AuthStep {
         service,
         auth_id,
         sms_mode,
+        report_link: false,
     }
 }
 
@@ -322,15 +312,7 @@ fn auth_step_from_data(data: AuthStepData) -> AuthStep {
 struct SmsResponse {
     code: i64,
     message: String,
-    data: SmsResponseData,
-}
-
-#[derive(Debug, Deserialize)]
-struct SmsResponseData {
-    #[serde(default, rename = "graphCheckCodeEnable")]
-    graph_check_code_enable: i32,
-    #[serde(default)]
-    ticket: String,
+    data: LoginResponseData,
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,6 +382,8 @@ impl AuthSession {
             client_resource_bytes: None,
             cookies: HashMap::new(),
             pending: None,
+            enrollment: terminal::Enrollment::default(),
+            logout_reason: None,
         })
     }
 
@@ -441,7 +425,7 @@ impl AuthSession {
         input: PasswordLoginInput,
     ) -> AtrResult<AuthChallenge> {
         self.pending = Some(PendingFlow::Password(input.clone()));
-        self.continue_password(&input, "")
+        self.continue_password(&input, "", false, pagalink_underlay::physical_mac)
     }
 
     pub fn login_with_sms(
@@ -455,19 +439,46 @@ impl AuthSession {
     }
 
     pub fn submit_captcha(&mut self, captcha: &str) -> AtrResult<AuthChallenge> {
+        self.answer_captcha(captcha, false)
+    }
+
+    /// Legacy per-answer permission. A replacement captcha, login retry or
+    /// later binding decision cannot reuse it.
+    pub fn submit_captcha_with_link(&mut self, captcha: &str) -> AtrResult<AuthChallenge> {
+        if !self.config.request_terminal_trust
+            || !matches!(self.pending, Some(PendingFlow::Password(_)))
+            || captcha.trim().is_empty()
+        {
+            return Err(AtrError::InvalidState("no pending password captcha".into()));
+        }
+        self.answer_captcha(captcha, true)
+    }
+
+    fn answer_captcha(&mut self, captcha: &str, report_link: bool) -> AtrResult<AuthChallenge> {
         let pending = self
             .pending
             .clone()
             .ok_or_else(|| AtrError::InvalidState("no pending challenge".into()))?;
         match pending {
-            PendingFlow::Password(input) => self.run_password(&input, captcha),
+            PendingFlow::Password(input) => {
+                let _ = self.auth_config_init()?;
+                self.continue_password(
+                    &input,
+                    captcha,
+                    report_link,
+                    pagalink_underlay::physical_mac,
+                )
+            }
             PendingFlow::SmsLogin(input) => self.run_sms_send(&input, captcha),
             PendingFlow::SmsVerify {
                 phone,
                 login_domain,
                 code,
             } => self.run_sms_verify(&phone, &login_domain, &code, captcha),
-            PendingFlow::Dispatch(_) | PendingFlow::AuthStep(_) => Err(AtrError::InvalidState(
+            PendingFlow::Dispatch(_)
+            | PendingFlow::Bind { .. }
+            | PendingFlow::Replace(_)
+            | PendingFlow::AuthStep(_) => Err(AtrError::InvalidState(
                 "captcha is not expected here".into(),
             )),
         }
@@ -526,7 +537,10 @@ impl AuthSession {
                 login_domain,
                 ..
             } => self.run_sms_verify(&phone, &login_domain, code, ""),
-            PendingFlow::Password(_) | PendingFlow::Dispatch(_) => {
+            PendingFlow::Password(_)
+            | PendingFlow::Bind { .. }
+            | PendingFlow::Replace(_)
+            | PendingFlow::Dispatch(_) => {
                 Err(AtrError::InvalidState("no SMS answer expected".into()))
             }
         }
@@ -536,7 +550,7 @@ impl AuthSession {
         let callback = Url::parse(&target.callback_url)?;
         let ticket = self.extract_ticket_from_callback(&callback)?;
         self.ticket = ticket;
-        self.finish_login(true)
+        self.finish_login(true, None, None)
     }
 
     pub fn complete_callback_with_device(
@@ -561,6 +575,9 @@ impl AuthSession {
     }
 
     pub fn continue_session(&mut self, session: SessionMaterial) {
+        self.enrollment = terminal::Enrollment::default();
+        self.pending = None;
+        self.logout_reason = None;
         self.verified_online = false;
         self.device_id = session.device_id;
         self.connection_id = session.connection_id;
@@ -680,7 +697,14 @@ impl AuthSession {
         Ok(bytes)
     }
 
+    /// Only inspected after a failed refresh of an already published session.
+    pub fn logout_reason(&self) -> Option<LogoutReason> {
+        self.logout_reason
+    }
+
     fn reset_identity(&mut self, device_id: String) {
+        self.enrollment = terminal::Enrollment::default();
+        self.logout_reason = None;
         self.verified_online = false;
         self.client_resource_bytes = None;
         self.device_id = device_id;
@@ -693,19 +717,12 @@ impl AuthSession {
         self.pending = None;
     }
 
-    fn run_password(
-        &mut self,
-        input: &PasswordLoginInput,
-        captcha: &str,
-    ) -> AtrResult<AuthChallenge> {
-        let _ = self.auth_config_init()?;
-        self.continue_password(input, captcha)
-    }
-
     fn continue_password(
         &mut self,
         input: &PasswordLoginInput,
         captcha: &str,
+        report_link: bool,
+        lookup: impl FnOnce(std::net::IpAddr) -> Option<[u8; 6]>,
     ) -> AtrResult<AuthChallenge> {
         let response = self.post_password(input, captcha)?;
         if response.data.graph_check_code_enable != 0 {
@@ -715,7 +732,9 @@ impl AuthSession {
         }
         self.ticket = response.data.ticket;
         self.sync_sid_from_cookies();
-        self.finish_login(false)
+        self.pending = None;
+        let link = self.password_report_link(report_link, lookup)?;
+        self.finish_login(false, response.data.next_service.as_deref(), link)
     }
 
     fn run_sms_send(&mut self, input: &SmsLoginInput, captcha: &str) -> AtrResult<AuthChallenge> {
@@ -749,15 +768,26 @@ impl AuthSession {
         }
         self.ticket = response.data.ticket;
         self.sync_sid_from_cookies();
-        self.finish_login(false)
+        self.finish_login(false, response.data.next_service.as_deref(), None)
     }
 
-    fn finish_login(&mut self, update_mod: bool) -> AtrResult<AuthChallenge> {
+    fn finish_login(
+        &mut self,
+        update_mod: bool,
+        next: Option<&str>,
+        link: Option<[u8; 6]>,
+    ) -> AtrResult<AuthChallenge> {
         if update_mod {
             let _ = self.auth_config_mod()?;
         }
-        self.report_env()?;
-        let step = self.auth_check()?;
+        self.pending = None;
+        let step = match self.report_env(link)? {
+            Some(step) => step,
+            // The first factor can already have moved the login to the
+            // binding page. A second authCheck can invalidate that step.
+            None if next == Some(terminal::BIND) => terminal::binding_step(false),
+            None => self.auth_check()?,
+        };
         self.continue_auth(step)
     }
 
@@ -781,6 +811,10 @@ impl AuthSession {
             match step.service.as_str() {
                 "" => return self.complete_login(),
                 "auth/authCheck" => step = self.auth_check()?,
+                terminal::BIND => return self.offer_binding(step.report_link),
+                "auth/preEnhancedAuth" | "auth/enhancedConfirm" | "auth/enhancedDone" => {
+                    step = self.enhanced_step(&step)?;
+                }
                 "auth/sms" | "auth/customSms" => {
                     self.pending = Some(PendingFlow::Dispatch(step));
                     return Ok(AuthChallenge::ConfirmSmsDispatch);
@@ -792,9 +826,7 @@ impl AuthSession {
                 }
             }
         }
-        Err(AtrError::Unauthorized(
-            "authentication chain exceeded 8 steps".into(),
-        ))
+        Err(AtrError::Http(HttpFailure::CheckRejected(None)))
     }
 
     fn begin_sms(&mut self, step: AuthStep) -> AtrResult<AuthChallenge> {
@@ -820,6 +852,7 @@ impl AuthSession {
             service: "auth/customSms".into(),
             auth_id: String::new(),
             sms_mode: Some(SmsMode::Custom),
+            report_link: false,
         }));
         Ok(receipt.challenge(String::new(), true))
     }
@@ -835,6 +868,7 @@ impl AuthSession {
     }
 
     fn fetch_client_resource(&mut self) -> AtrResult<Vec<u8>> {
+        self.logout_reason = None;
         if !std::mem::take(&mut self.verified_online)
             && self.ticket.is_empty()
             && !self.session_online()?
@@ -871,7 +905,18 @@ impl AuthSession {
         self.capture_cookies(&resp)?;
         let status = resp.status();
         let bytes = resp.bytes()?.to_vec();
-        validate_client_resource_response(status, &bytes)?;
+        if let Err(error) = validate_client_resource_response(status, &bytes) {
+            if matches!(
+                error,
+                AtrError::Unauthorized(_) | AtrError::Http(HttpFailure::Status(403))
+            ) {
+                self.logout_reason = serde_json::from_slice(&bytes)
+                    .ok()
+                    .and_then(|body| logout::reason(&body))
+                    .or((status == StatusCode::UNAUTHORIZED).then_some(LogoutReason::Ended));
+            }
+            return Err(error);
+        }
         // Resource requests can rotate the control-plane cookie too. The
         // node handshake reads the session field, not the HTTP cookie jar.
         self.sync_sid_from_cookies();
@@ -921,12 +966,21 @@ impl AuthSession {
         let status = resp.status();
         // An expiry response may explicitly remove a recognition cookie.
         self.capture_cookies(&resp)?;
-        if status == StatusCode::UNPROCESSABLE_ENTITY {
+        if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
             let body = rejection(resp);
             check_terminal(&body)?;
-            return Err(AtrError::Http(HttpFailure::ConfigRejected(service_code(
-                &body,
-            ))));
+            self.logout_reason = logout::reason(&body)
+                .or((status == StatusCode::UNAUTHORIZED).then_some(LogoutReason::Ended));
+            return Err(AtrError::Http(
+                if status == StatusCode::UNPROCESSABLE_ENTITY {
+                    HttpFailure::ConfigRejected(service_code(&body))
+                } else {
+                    HttpFailure::Status(status.as_u16())
+                },
+            ));
         }
         if !status.is_success() {
             if status.is_client_error() {
@@ -951,7 +1005,13 @@ impl AuthSession {
         );
         let body: Value =
             serde_json::from_slice(&body).map_err(|_| AtrError::Http(HttpFailure::AuthConfig))?;
-        check_login_state(&body)?;
+        if let Err(error) = check_login_state(&body) {
+            self.logout_reason = logout::reason(&body);
+            return Err(error);
+        }
+        if body.pointer("/data/isLogin").and_then(Value::as_i64) == Some(0) {
+            self.logout_reason = Some(logout::reason(&body).unwrap_or(LogoutReason::Ended));
+        }
         serde_json::from_value(body).map_err(|_| AtrError::Http(HttpFailure::AuthConfig))
     }
 
@@ -993,6 +1053,7 @@ impl AuthSession {
         self.pub_key = data.pub_key;
         self.pub_key_exp = data.pub_key_exp;
         self.anti_replay_rand = data.anti_replay_rand;
+        self.enrollment.set_parameters(data.report_parameters);
         Ok((online, data.auth_server_info_list))
     }
 
@@ -1030,7 +1091,7 @@ impl AuthSession {
                 return Ok(PasswordResponse {
                     code: 1,
                     message: String::new(),
-                    data: PasswordResponseData {
+                    data: LoginResponseData {
                         graph_check_code_enable: 1,
                         ..Default::default()
                     },
@@ -1048,6 +1109,7 @@ impl AuthSession {
             }
             return Err(AtrError::Http(HttpFailure::Status(status.as_u16())));
         }
+        self.enrollment.record_link(&resp);
         self.record_response_cookies(&resp, self.config.retain_login_cookies);
         let response: PasswordResponse = auth_reply(resp)?;
         let captcha_challenge = response.data.graph_check_code_enable != 0;
@@ -1359,31 +1421,22 @@ impl AuthSession {
             .header("x-sdp-traceid", self.trace_id())
             .send()?;
         self.capture_cookies(&resp)?;
-        let parsed: AuthCheckResponse = auth_reply(resp)?;
-        if parsed.code != 0 {
-            return Err(AtrError::Unauthorized(format!(
-                "authCheck failed: {} {}",
-                parsed.code, parsed.message
-            )));
-        }
-        Ok(auth_step_from_data(AuthStepData {
-            next_service: parsed.data.next_service,
-            next_service_list: parsed.data.next_service_list,
-        }))
+        self.enrollment.record_link(&resp);
+        terminal::checked_step(resp, Some(&mut self.enrollment))
     }
 
-    fn report_env(&mut self) -> AtrResult<()> {
+    fn report_env(&mut self, link: Option<[u8; 6]>) -> AtrResult<Option<AuthStep>> {
         if self.ticket.is_empty() {
             return Err(AtrError::InvalidState("ticket is empty".into()));
         }
-        let mut url = self.base_url.join("/controller/v1/public/reportEnv")?;
-        {
-            let mut qp = url.query_pairs_mut();
-            for (k, v) in self.shared_params() {
-                qp.append_pair(&k, &v);
-            }
-        }
-        let payload = json!({
+        // Sign the same canonical query and exact JSON bytes we transmit.
+        let mut params = self.shared_params();
+        params.sort_unstable();
+        let url = url_with_params(
+            self.base_url.join("/controller/v1/public/reportEnv")?,
+            &params,
+        )?;
+        let mut payload = json!({
             "ticket": self.ticket,
             "deviceId": self.device_id,
             "env": {
@@ -1393,24 +1446,49 @@ impl AuthSession {
                 }
             }
         });
-        let resp = self
+        if let Some(address) = link {
+            let mac = address.map(|byte| format!("{byte:02x}")).join(":");
+            payload["env"]["endpoint"]["mac_addresses"] = json!([mac]);
+        }
+        let body = payload.to_string();
+        let signature = self.enrollment.signature(&url, body.as_bytes());
+        let mut request = self
             .client
             .post(url)
             .header("User-Agent", &self.config.user_agent)
             .header("Content-Type", "application/json;charset=utf-8")
             .header("x-csrf-token", &self.csrf_token)
-            .header("x-sdp-traceid", self.trace_id())
-            .body(payload.to_string())
-            .send()?;
-        self.capture_cookies(&resp)?;
-        let parsed: CodeResponse = auth_reply(resp)?;
-        if parsed.code != 0 {
-            return Err(AtrError::Unauthorized(format!(
-                "reportEnv failed: {}",
-                parsed.message
-            )));
+            .header("x-sdp-traceid", self.trace_id());
+        if let Some(signature) = signature {
+            request = request.header("X-Request-Sig", signature);
         }
-        Ok(())
+        let resp = request.body(body).send()?;
+        self.enrollment.record_link(&resp);
+        self.capture_cookies(&resp)?;
+        if !resp.status().is_success() && resp.status() != StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(AtrError::Http(HttpFailure::Status(resp.status().as_u16())));
+        }
+        let http = resp.status();
+        let parsed = rejection(resp);
+        if let Some(step) = self.enrollment.binding_reply(
+            http,
+            &parsed,
+            terminal::Source::Report {
+                with_link: link.is_some(),
+            },
+        ) {
+            return Ok(Some(step));
+        }
+        check_terminal(&parsed)?;
+        if !http.is_success()
+            || !parsed.get("code").is_some_and(|c| c == 0 || c == "0")
+            || parsed.get("success").is_some_and(|v| v != true)
+        {
+            return Err(AtrError::Http(HttpFailure::ReportRejected(service_code(
+                &parsed,
+            ))));
+        }
+        Ok(None)
     }
 
     fn online_info(&mut self) -> AtrResult<String> {
@@ -1704,18 +1782,14 @@ fn url_with_params(mut url: Url, params: &[(String, String)]) -> AtrResult<Url> 
 
 fn validate_client_resource_response(status: StatusCode, body: &[u8]) -> AtrResult<()> {
     if !status.is_success() {
-        let detail = short_response_body(body);
         if status == StatusCode::FORBIDDEN {
             return Err(AtrError::Http(HttpFailure::Status(403)));
         }
         if status == StatusCode::UNAUTHORIZED {
-            return Err(AtrError::Unauthorized(format!(
-                "clientResource http status {}: {detail}",
-                status.as_u16()
-            )));
+            return Err(AtrError::Unauthorized("clientResource HTTP 401".into()));
         }
         return Err(AtrError::NetworkFailed(format!(
-            "clientResource http status {}: {detail}",
+            "clientResource http status {}",
             status.as_u16()
         )));
     }
@@ -1724,22 +1798,15 @@ fn validate_client_resource_response(status: StatusCode, body: &[u8]) -> AtrResu
         return Ok(());
     };
     let code = json_i64(&payload, &["code", "Code", "errCode", "errorCode"]);
-    let message = json_str(
-        &payload,
-        &["message", "Message", "msg", "error", "errorMessage"],
-    )
-    .unwrap_or("empty error message");
-    if let Some(code) = code
-        && code != 0
+    if code.is_some_and(|c| c != 0)
+        || payload.get("success").and_then(Value::as_bool) == Some(false)
     {
-        return Err(AtrError::Unauthorized(format!(
-            "clientResource failed: code {code}: {message}"
-        )));
-    }
-    if payload.get("success").and_then(Value::as_bool) == Some(false) {
-        return Err(AtrError::Unauthorized(format!(
-            "clientResource failed: {message}"
-        )));
+        if logout::reason(&payload).is_some() {
+            return Err(AtrError::Unauthorized("session ended".into()));
+        }
+        // Fail closed on unconfirmed policy without discarding a still-valid
+        // session or replaying credentials on an unrelated service error.
+        return Err(AtrError::Http(HttpFailure::ResourceRejected));
     }
 
     Ok(())
@@ -1751,24 +1818,6 @@ fn json_i64(payload: &Value, keys: &[&str]) -> Option<i64> {
             .get(*key)
             .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
     })
-}
-
-fn json_str<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| payload.get(*key).and_then(Value::as_str))
-}
-
-fn short_response_body(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body).replace(['\r', '\n', '\t'], " ");
-    let text = text.trim();
-    if text.is_empty() {
-        return "<empty body>".into();
-    }
-    const MAX_LEN: usize = 512;
-    if text.chars().count() <= MAX_LEN {
-        return text.to_string();
-    }
-    format!("{}...", text.chars().take(MAX_LEN).collect::<String>())
 }
 
 fn random_hex(len: usize) -> String {
@@ -2079,7 +2128,10 @@ mod tests {
             br#"{"success":false,"message":"denied"}"#,
         )
         .unwrap_err();
-        assert!(matches!(error, AtrError::Unauthorized(_)));
+        assert!(matches!(
+            error,
+            AtrError::Http(HttpFailure::ResourceRejected)
+        ));
     }
 
     #[test]

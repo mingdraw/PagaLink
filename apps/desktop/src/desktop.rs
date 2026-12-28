@@ -34,7 +34,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     use gpui_kit::test::TestWindowExt;
     use pagalink_contracts::{
         ConnectionOptions, Phase, Protocol, TAILSCALE_CONTROL, Target, Uuid,
-        wire::{Challenge, ChallengeKind, LoginPath, LoginRealm, now},
+        wire::{
+            Challenge, ChallengeKind, LoginPath, LoginRealm, TerminalSelection, TrustedTerminal,
+            now,
+        },
     };
     assert!(
         view.temporary
@@ -79,6 +82,10 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         let dark = dashboard.read(cx).is_dark(w);
         set_theme(dark, cx);
         w.render_frame(cx);
+        if name == "text-captcha" {
+            dashboard.update(cx, |d, cx| d.preview_text_captcha(w, cx));
+            w.render_frame(cx);
+        }
         if name == "logs" {
             dashboard.update(cx, |d, cx| {
                 d.preview_scroll_bottom();
@@ -244,7 +251,57 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     let clicks = detached(config.clone());
     status.challenge = challenged(ChallengeKind::Captcha, crate::ui::test_image());
     clicks.test_status(status.clone());
-    capture("click-captcha", Page::Details(id), Some(clicks));
+    capture("click-captcha", Page::Details(id), Some(clicks.clone()));
+    capture("text-captcha", Page::Details(id), Some(clicks));
+    for (name, report_link) in [("terminal-bind", false), ("terminal-report", true)] {
+        let terminal = detached(config.clone());
+        status.challenge = challenged(ChallengeKind::ATrustBind { report_link }, vec![]);
+        terminal.test_status(status.clone());
+        capture(name, Page::Details(id), Some(terminal));
+    }
+    let replacement = detached(config.clone());
+    status.challenge = challenged(
+        ChallengeKind::ATrustReplace(TerminalSelection {
+            limit: 1,
+            required: 1,
+            devices: vec![TrustedTerminal {
+                name: "办公电脑".into(),
+                platform: "Windows".into(),
+                bound_at: "2026-05-12 09:40".into(),
+            }],
+        }),
+        vec![],
+    );
+    replacement.test_status(status.clone());
+    capture("terminal-replace", Page::Details(id), Some(replacement));
+    for (name, phase, reason) in [
+        (
+            "session-timeout",
+            Phase::SessionTimedOut,
+            pagalink_contracts::SessionEnd::Timeout,
+        ),
+        (
+            "forced-offline",
+            Phase::ForcedOffline,
+            pagalink_contracts::SessionEnd::Administrator,
+        ),
+        (
+            "session-ended",
+            Phase::SessionEnded,
+            pagalink_contracts::SessionEnd::Ended,
+        ),
+    ] {
+        let offline = detached(config.clone());
+        let mut ended = status.clone();
+        ended.phase = phase;
+        ended.pid = None;
+        ended.challenge = None;
+        ended.authenticated = true;
+        ended.login_path = Some(LoginPath::Password);
+        ended.error = Some(Fault::SessionEnded(reason));
+        offline.test_status(ended);
+        capture(name, Page::Details(id), Some(offline));
+    }
     let failed = detached(config.clone());
     status.phase = Phase::Failed;
     status.error = Some(Fault::CertificateIssuer);

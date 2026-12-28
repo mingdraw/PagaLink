@@ -106,6 +106,8 @@ pub enum Action {
     Stop(Uuid),
     StopAll,
     Answer(SessionId, Uuid, Secret),
+    ATrustCaptchaWithLink(SessionId, Uuid, Secret),
+    CancelChallenge(SessionId, Uuid),
     Certificate {
         session: SessionId,
         question: Uuid,
@@ -412,6 +414,11 @@ impl View {
     }
     fn session_error(&self, session: &ProfileStatus) -> Option<String> {
         let err = session.error?;
+        if err == Fault::AuthRejected(AuthProblem::TerminalReport, None) {
+            return Some(
+                "无法确认本次登录使用的网卡，未提交绑定申请。请检查网络连接后重试。".into(),
+            );
+        }
         if self
             .config
             .profiles
@@ -884,6 +891,16 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
             p.node_certificates.clear();
             continue;
         };
+        // The installed app and plugin can be replaced independently. A
+        // regenerated or incomplete form must not rotate an enrolled device.
+        // None is the legacy identity (the original profile UUID).
+        if p.protocol == Protocol::ATrust
+            && old.protocol == Protocol::ATrust
+            && (p.gateway == old.gateway
+                || matches!((p.address(), old.address()), (Ok(a), Ok(b)) if a == b))
+        {
+            p.device_id = old.device_id;
+        }
         if old.same_login(p) {
             p.node_certificates
                 .retain(|cert| old.node_certificates.contains(cert));
@@ -1438,6 +1455,13 @@ impl Worker {
                 }
             }
             Action::Answer(session, id, value) => self.engine.answer(session, id, value)?,
+            Action::ATrustCaptchaWithLink(session, id, value) => self
+                .engine
+                .answer_atrust_captcha_with_link(session, id, value)?,
+            Action::CancelChallenge(session, id) => {
+                self.engine.cancel_challenge(session, id)?;
+                self.remember.remove(&session.profile);
+            }
             Action::NodeCertificate {
                 session,
                 question,
@@ -2175,6 +2199,36 @@ mod tests {
             ..Default::default()
         };
         assert!(view.unified_status().contains("未启用  ·  127.0.0.1:31117"));
+    }
+
+    #[test]
+    fn saved_atrust_terminal_survives_an_incomplete_or_regenerated_draft() {
+        for device_id in [None, Some(Uuid::new_v4())] {
+            let p = Profile {
+                protocol: Protocol::ATrust,
+                gateway: "https://vpn.example".into(),
+                device_id,
+                ..Profile::demo(false)
+            };
+            let original = p.terminal_id();
+            let saved = Settings {
+                profiles: vec![p],
+                ..Default::default()
+            };
+            for draft in [None, Some(Uuid::new_v4())] {
+                let mut next = saved.clone();
+                next.profiles[0].device_id = draft;
+                next.profiles[0].gateway = "https://VPN.EXAMPLE:443/".into();
+                next.profiles[0].alias = "renamed".into();
+                invalidate_entries(&saved, &mut next);
+                assert_eq!(next.profiles[0].terminal_id(), original);
+                let fresh = Uuid::new_v4();
+                next.profiles[0].gateway = "https://new.example".into();
+                next.profiles[0].device_id = Some(fresh);
+                invalidate_entries(&saved, &mut next);
+                assert_eq!(next.profiles[0].terminal_id(), fresh);
+            }
+        }
     }
 
     #[test]

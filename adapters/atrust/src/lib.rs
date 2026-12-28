@@ -97,6 +97,16 @@ fn classify(e: atr::AtrError) -> Fault {
             .map_or(Fault::AuthResponse, |issue| {
                 Fault::AuthRejected(issue, Some(code))
             }),
+        Http(H::ReportRejected(code)) => Fault::AuthRejected(AuthProblem::ReportRejected, code),
+        Http(H::CheckRejected(code)) => Fault::AuthRejected(AuthProblem::CheckRejected, code),
+        Http(H::BindingRejected(code)) => Fault::AuthRejected(AuthProblem::BindingRejected, code),
+        Http(H::ReplacementRejected(code)) => {
+            Fault::AuthRejected(AuthProblem::ReplacementRejected, code)
+        }
+        Http(H::BindingRequired) => Fault::AuthRejected(AuthProblem::TerminalRequired, None),
+        Http(H::BindingLimit) => Fault::AuthRejected(AuthProblem::TerminalLimit, None),
+        Http(H::LinkUnavailable) => Fault::AuthRejected(AuthProblem::TerminalReport, None),
+        Http(H::ResourceRejected) => Fault::ResourceResponse,
         Http(H::ConfigRejected(code)) => Fault::AuthRejected(AuthProblem::Configuration, code),
         Http(H::PasswordRejected(issue, code)) => Fault::AuthRejected(
             match issue {
@@ -338,6 +348,9 @@ impl Adapter for ATrust {
     fn plugin(&self) -> PluginInfo {
         Protocol::ATrust.plugin().info(env!("CARGO_PKG_VERSION"))
     }
+    fn ipc_offer(&self) -> IpcOffer {
+        Protocol::ATrust.plugin().ipc
+    }
     async fn check_gateway(
         &self,
         address: &GatewayAddress,
@@ -380,6 +393,7 @@ impl Adapter for ATrust {
                             // Only login answers carry the request. The gateway still
                             // decides which challenges and approvals are required.
                             request_terminal_trust: true,
+                            report_terminal_mac: prompts.report_atrust_mac,
                             ..config.clone()
                         })
                         .map_err(classify)?;
@@ -481,6 +495,42 @@ impl Adapter for ATrust {
                             })),
                         }) as Arc<dyn Tunnel>);
                     }
+                    AuthChallenge::ConfirmDeviceBinding { report_link } => {
+                        let kind = ChallengeKind::ATrustBind { report_link };
+                        let expected = kind.confirmation().ok_or(Fault::Protocol)?;
+                        let answer = prompts.ask_blocking(kind, vec![])?;
+                        if !answer.matches(expected.as_bytes()) {
+                            return Err(Fault::Cancelled);
+                        }
+                        auth.confirm_device_binding().map_err(classify)?
+                    }
+                    AuthChallenge::SelectTrustedDevices {
+                        limit,
+                        required,
+                        devices,
+                    } => {
+                        let selection = TerminalSelection {
+                            limit,
+                            required,
+                            devices: devices
+                                .into_iter()
+                                .map(|d| TrustedTerminal {
+                                    name: d.name,
+                                    platform: d.platform,
+                                    bound_at: d.bound_at,
+                                })
+                                .collect(),
+                        };
+                        if !selection.valid() {
+                            return Err(Fault::AuthRejected(AuthProblem::TerminalLimit, None));
+                        }
+                        let answer = prompts.ask_blocking(
+                            ChallengeKind::ATrustReplace(selection.clone()),
+                            vec![],
+                        )?;
+                        let rows = selection.selected(&answer).ok_or(Fault::Cancelled)?;
+                        auth.replace_trusted_devices(&rows).map_err(classify)?
+                    }
                     AuthChallenge::ConfirmSmsDispatch => {
                         let answer =
                             prompts.ask_blocking(ChallengeKind::ATrustSmsDispatch, vec![])?;
@@ -507,8 +557,13 @@ impl Adapter for ATrust {
                         auth.submit_sms_code(code.expose()).map_err(classify)?
                     }
                     AuthChallenge::NeedCaptcha { image } => {
-                        let code = prompts.ask_blocking(ChallengeKind::Captcha, image)?;
-                        auth.submit_captcha(code.expose()).map_err(classify)?
+                        let reply = prompts.atrust_captcha_blocking(image)?;
+                        if reply.report_link {
+                            auth.submit_captcha_with_link(reply.value.expose())
+                        } else {
+                            auth.submit_captcha(reply.value.expose())
+                        }
+                        .map_err(classify)?
                     }
                     AuthChallenge::NeedCallbackUrl { .. } => return Err(Fault::Unsupported),
                 };
@@ -584,13 +639,24 @@ impl Tunnel for Session {
             let mut auth = AuthSession::new(config).map_err(classify)?;
             auth.continue_session(material);
             let mut grants = load(&mut auth, &mut next).map_err(|err| {
-                if matches!(err, Fault::Authentication | Fault::AuthHttp(401)) {
+                if auth.logout_reason().is_some()
+                    || matches!(err, Fault::Authentication | Fault::AuthHttp(401))
+                {
                     let mut guard = state.lock().unwrap();
                     if guard.client.session().is_some() {
                         guard.terminal = returning.terminal(&auth, &expected);
                         guard.client.clear_session();
                     }
-                    Fault::Reauthenticate
+                    match auth.logout_reason() {
+                        Some(reason) => Fault::SessionEnded(match reason {
+                            atr::LogoutReason::Timeout => SessionEnd::Timeout,
+                            atr::LogoutReason::Administrator => SessionEnd::Administrator,
+                            atr::LogoutReason::OtherLogin => SessionEnd::OtherLogin,
+                            atr::LogoutReason::OutsideHours => SessionEnd::OutsideHours,
+                            atr::LogoutReason::Ended => SessionEnd::Ended,
+                        }),
+                        None => Fault::Reauthenticate,
+                    }
                 } else {
                     err
                 }

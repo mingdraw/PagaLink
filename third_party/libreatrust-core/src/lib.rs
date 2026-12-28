@@ -12,7 +12,7 @@ mod sign;
 mod transport;
 mod types;
 
-pub use auth::AuthSession;
+pub use auth::{AuthSession, LogoutReason};
 pub use client::{AtrClient, NodeReviews};
 pub use error::{AtrError, AtrResult, ErrorCode, HttpFailure, PasswordIssue, SmsIssue, TcpFailure};
 pub use log::{
@@ -29,7 +29,7 @@ pub use transport::{L3Tunnel, TcpReader, TcpSender, TcpStreamReader, TcpTunnel, 
 pub use types::{
     AuthChallenge, AuthChallengeKind, AuthConfig, AuthMethodInfo, CallbackTarget, ClientConfig,
     CookieRecord, PasswordLoginInput, ProtocolKind, RouteDecision, RouteHit, SessionMaterial,
-    SmsLoginInput,
+    SmsLoginInput, TrustedDevice,
 };
 
 #[cfg(test)]

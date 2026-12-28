@@ -35,6 +35,7 @@ pub(super) struct ChallengeInput {
     _enter: Subscription,
     picture: Option<Picture>,
     clicking: bool,
+    legacy_link_reply: bool,
     sent: bool,
     warning: Option<&'static str>,
 }
@@ -227,13 +228,29 @@ impl Dashboard {
             }
             Secret::new(value.to_string())
         };
-        if let Err(e) = self.client.send(Action::Answer(prompt.0, prompt.1, value)) {
+        let action = if input.legacy_link_reply {
+            Action::ATrustCaptchaWithLink(prompt.0, prompt.1, value)
+        } else {
+            Action::Answer(prompt.0, prompt.1, value)
+        };
+        if let Err(e) = self.client.send(action) {
             self.error = Some(e.to_string());
         } else if let Some(input) = self.pending_prompt(prompt) {
             input.sent = true;
             input.picture = None;
             input.entry.update(cx, |t, cx| t.set_value("", w, cx));
         }
+    }
+
+    #[cfg(all(feature = "visual-check", debug_assertions))]
+    pub(crate) fn preview_text_captcha(&mut self, w: &mut Window, cx: &mut Ui) {
+        let input = self.challenge.as_mut().expect("synthetic image challenge");
+        input.clicking = false;
+        input.entry.update(cx, |entry, cx| {
+            entry.set_value("aB7x", w, cx);
+            entry.focus(w, cx);
+        });
+        cx.notify();
     }
 
     pub(super) fn challenge_form(
@@ -252,14 +269,17 @@ impl Dashboard {
             self.challenge = None;
             return col().child(text("验证已过期，请重新连接", 14., c.bad));
         }
-        let graphic = q.kind == ChallengeKind::Captcha;
+        let graphic = matches!(
+            q.kind,
+            ChallengeKind::Captcha | ChallengeKind::ATrustCaptcha
+        );
         let selectable = graphic && protocol == Protocol::ATrust;
         if self
             .challenge
             .as_ref()
             .is_none_or(|input| input.prompt != prompt)
         {
-            let entry = field(w, cx, "输入验证码", "", true);
+            let entry = field(w, cx, "输入验证码", "", !graphic);
             if !selectable {
                 entry.update(cx, |s, cx| s.focus(w, cx));
             }
@@ -276,6 +296,9 @@ impl Dashboard {
                     None
                 },
                 clicking: selectable,
+                // Build 54 needs a typed reply. New plugins handle the initial
+                // terminal report even when there is no captcha.
+                legacy_link_reply: selectable && q.kind == ChallengeKind::ATrustCaptcha,
                 warning: None,
                 sent: false,
             });
@@ -318,6 +341,7 @@ impl Dashboard {
                 };
                 form = form.child(line(c)).child(
                     row()
+                        .flex_wrap()
                         .child(title("图形验证码", 15., c.ink))
                         .child(div().flex_1())
                         .child(btn(

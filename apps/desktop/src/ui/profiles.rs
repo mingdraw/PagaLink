@@ -962,6 +962,7 @@ impl Dashboard {
             );
         }
         let challenge = state.and_then(|s| s.challenge.as_ref().map(|q| (s.id, q)));
+        self.terminal_choices.retain_current(challenge);
         if let Some((session, q)) = challenge
             && let ChallengeKind::LoginRealm(choices) = &q.kind
         {
@@ -1010,10 +1011,11 @@ impl Dashboard {
             self.challenge = None;
             status = status.child(subtitle("等待确认证书，尚未向服务器提交登录凭据。", c));
         } else if let Some((session, q)) = challenge
-            && q.kind == ChallengeKind::ATrustSmsDispatch
+            && (q.kind.confirmation().is_some()
+                || matches!(q.kind, ChallengeKind::ATrustReplace(_)))
         {
             self.challenge = None;
-            status = status.child(self.sms_confirmation(session, q, c, cx));
+            status = status.child(self.login_confirmation(session, q, c, cx));
         } else if let Some((session, q)) = challenge {
             status = status.child(self.challenge_form(session, q, p.protocol, c, w, cx));
         } else {

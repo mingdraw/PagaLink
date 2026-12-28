@@ -73,6 +73,10 @@ pub struct AuthConfig {
     /// This preference neither authorizes a session nor changes local storage.
     #[serde(skip)]
     pub request_terminal_trust: bool,
+    /// Local policy for the initial password login report. A gateway cannot
+    /// enable it through a configuration response or persisted session.
+    #[serde(skip)]
+    pub report_terminal_mac: bool,
     /// Local auto-connect preference, never part of an authentication request.
     #[serde(skip)]
     pub retain_login_cookies: bool,
@@ -94,6 +98,7 @@ impl Default for AuthConfig {
             login_domain: String::new(),
             preferred_auth_type: None,
             request_terminal_trust: false,
+            report_terminal_mac: false,
             retain_login_cookies: false,
             io_timeout_ms: 20_000,
             gateway_sha256: None,
@@ -166,6 +171,20 @@ pub enum AuthChallengeKind {
     CallbackUrl,
 }
 
+/// Display-only fields. The gateway's opaque binding ID stays in AuthSession.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    pub name: String,
+    pub platform: String,
+    pub bound_at: String,
+}
+
+impl std::fmt::Debug for TrustedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedDevice").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AuthChallenge {
     NeedCaptcha {
@@ -173,6 +192,15 @@ pub enum AuthChallenge {
     },
     /// No phone lookup or second-factor SMS request has been made yet.
     ConfirmSmsDispatch,
+    /// Binding and any requested follow-up report still need confirmation.
+    ConfirmDeviceBinding {
+        report_link: bool,
+    },
+    SelectTrustedDevices {
+        limit: u32,
+        required: u8,
+        devices: Vec<TrustedDevice>,
+    },
     NeedSmsCode {
         auth_id: String,
         custom: bool,

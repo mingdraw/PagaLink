@@ -7,6 +7,19 @@ use pagalink_contracts::{
 use tokio::process::{ChildStdin, ChildStdout};
 
 pub fn plugin_dir() -> std::path::PathBuf {
+    test_plugin_dir("PAGALINK_APP_BUILD")
+}
+
+#[allow(dead_code, reason = "only the upgrade regression runs a previous app")]
+pub fn previous_plugin_dir() -> std::path::PathBuf {
+    if std::env::var_os("PAGALINK_PREVIOUS_APP_BUILD").is_some() {
+        test_plugin_dir("PAGALINK_PREVIOUS_APP_BUILD")
+    } else {
+        plugin_dir()
+    }
+}
+
+fn test_plugin_dir(build_var: &str) -> std::path::PathBuf {
     if std::env::var("PAGALINK_TEST_APP").as_deref() != Ok("1") {
         return std::path::Path::new(env!("CARGO_BIN_EXE_pagalink-session-demo"))
             .parent()
@@ -16,7 +29,7 @@ pub fn plugin_dir() -> std::path::PathBuf {
     let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
     let dir = match std::env::consts::OS {
         "macos" => {
-            let build = std::env::var("PAGALINK_APP_BUILD").unwrap_or_default();
+            let build = std::env::var(build_var).unwrap_or_default();
             let dir = if build.is_empty() {
                 dist
             } else {

@@ -87,6 +87,7 @@ reqwest = { version = "0.12", default-features = false }
 sha2 = "0.10"
 
 [dev-dependencies]
+base64 = "0.22"
 etherparse = "0.16"
 ts_derp.workspace = true
 ts_keys = { package = "geiserx_ts_keys", version = "=0.70.0" }

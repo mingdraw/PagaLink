@@ -39,6 +39,25 @@ pub fn physical(link: &Interface) -> bool {
     }
 }
 
+/// Only for the login gateway's terminal report. Never fall back to the first
+/// interface or open another connection to guess which link carried the login.
+pub fn physical_mac(local: IpAddr) -> Option<[u8; 6]> {
+    if local.is_loopback() || local.is_unspecified() || local.is_multicast() {
+        return None;
+    }
+    link_mac(&if_addrs::get_if_addrs().ok()?, local)
+}
+
+fn link_mac(links: &[Interface], local: IpAddr) -> Option<[u8; 6]> {
+    let mut matches = links.iter().filter(|link| link.ip() == local);
+    let link = matches.next()?;
+    if matches.next().is_some() || !physical(link) {
+        return None;
+    }
+    let mac = link.mac_addr?.0;
+    (mac[0] & 1 == 0 && mac != [0; 6] && mac != [2, 0, 0, 0, 0, 0]).then_some(mac)
+}
+
 pub fn ipv4(link: &Interface) -> Option<Ipv4Net> {
     let IfAddr::V4(addr) = &link.addr else {
         return None;
@@ -113,6 +132,16 @@ mod tests {
         assert_eq!(select(&links, [192, 0, 2, 5].into()), NonZeroU32::new(5));
         assert_eq!(select(&links, [192, 0, 2, 190].into()), NonZeroU32::new(3));
         assert_eq!(select(&links, [192, 0, 3, 5].into()), None);
+        let local = [192, 0, 2, 1].into();
+        assert_eq!(link_mac(&links, local), None);
+        assert_eq!(link_mac(&links[..1], local), None);
+        assert_eq!(link_mac(&links[1..2], local), Some([2, 0, 0, 0, 0, 1]));
+        assert_eq!(link_mac(&links[1..2], [192, 0, 2, 2].into()), None);
+        for mac in [[0; 6], [0xff; 6], [2, 0, 0, 0, 0, 0]] {
+            let mut invalid = link("en0", 3, 24);
+            invalid.mac_addr = Some(if_addrs::MacAddr(mac));
+            assert_eq!(link_mac(&[invalid], local), None);
+        }
     }
     #[test]
     fn only_ethernet_family_interfaces_are_eligible_on_mac() {

@@ -177,8 +177,7 @@ fn status_badge(v: &View, id: Uuid, c: Colors) -> Div {
     if let Some((label, _)) = v.approval_notice(id) {
         return state_chip(label, c.warn, c);
     }
-    let phase = v.phase(id);
-    state_chip(phase.label(), c.state(phase), c)
+    state_chip(v.phase_label(id), c.state(v.phase(id)), c)
 }
 fn card(c: Colors) -> Div {
     col()
@@ -498,7 +497,8 @@ pub struct Dashboard {
     awaiting_resume: Option<(Uuid, Option<SessionId>, u64)>,
     queue: VecDeque<Uuid>,
     challenge: Option<captcha::ChallengeInput>,
-    sms_dispatch: Option<(SessionId, Uuid)>,
+    confirmed_prompt: Option<(SessionId, Uuid)>,
+    terminal_choices: terminal::Choices,
     login_check: Option<methods::LoginCheck>,
     certificate_details: Option<(Uuid, u64)>,
     node_details: Option<(Uuid, u64)>,
@@ -550,7 +550,8 @@ impl Dashboard {
             awaiting_resume: None,
             queue: VecDeque::new(),
             challenge: None,
-            sms_dispatch: None,
+            confirmed_prompt: None,
+            terminal_choices: Default::default(),
             login_check: None,
             certificate_details: None,
             node_details: None,
@@ -691,6 +692,7 @@ impl Dashboard {
         }
         self.page = page;
         self.challenge = None;
+        self.terminal_choices = Default::default();
         self.login_check = None;
         self.login_profile = None;
         self.realm = None;

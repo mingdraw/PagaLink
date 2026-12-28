@@ -2581,7 +2581,7 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
         profile.gateway = format!("https://gateway-{i}.test");
     }
     mount(cx, 860., 600., config, |w, client, rx, cx| {
-        let prompt = |profile, image, ttl| {
+        let prompt = |profile, kind, image, ttl| {
             let id = SessionId {
                 profile,
                 generation: 1,
@@ -2589,7 +2589,7 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
             };
             let q = Challenge {
                 id: Uuid::new_v4(),
-                kind: ChallengeKind::Captcha,
+                kind,
                 expires_at: now() + ttl,
                 image,
             };
@@ -2601,7 +2601,7 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
             });
             (id, question)
         };
-        let create = || prompt(a, super::captcha::test_image(), 120);
+        let create = || prompt(a, ChallengeKind::Captcha, super::captcha::test_image(), 120);
         create();
         w.click(SharedString::from(format!("go{a}")), cx);
         let click = |w: &mut Window, cx: &mut App, x: f32, y: f32| {
@@ -2613,6 +2613,7 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
             );
         };
         assert!(w.find("captcha-image").visible() && w.find("answer").visible());
+        assert!(w.try_find("captcha-report-link").is_none());
         w.click("answer", cx);
         assert!(rx.is_empty());
         click(w, cx, 0.1, 0.2);
@@ -2652,20 +2653,43 @@ fn ordered_clicks_are_manual_scaled_and_bound_to_the_current_image(cx: &mut Test
         w.click("captcha-mode", cx);
         w.click("图形验证码", cx);
         w.input("XYZ", cx);
+        assert!(w.try_find("captcha-report-link").is_none());
+        assert_eq!(w.find("图形验证码").value(), Some("XYZ"));
         w.click("answer", cx);
         assert!(matches!(rx.try_recv(),Ok(Action::Answer(_,_,answer)) if answer.matches(b"XYZ")));
-        prompt(a, vec![0; 5], 120);
+        // Build 54 plugins can only attach the address via their typed reply.
+        let (session, question) = prompt(
+            a,
+            ChallengeKind::ATrustCaptcha,
+            super::captcha::test_image(),
+            120,
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("captcha-report-link").is_none());
+        w.click("captcha-mode", cx);
+        w.click("图形验证码", cx);
+        w.input("ABC", cx);
+        assert!(w.try_find("captcha-report-link").is_none());
+        assert!(rx.is_empty());
+        w.click("answer", cx);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::ATrustCaptchaWithLink(s,q,answer))
+            if (s,q)==(session,question) && answer.matches(b"ABC"))
+        );
+        prompt(a, ChallengeKind::Captcha, vec![0; 5], 120);
         w.render_frame(cx);
         assert!(w.try_find("captcha-image").is_none() && w.try_find("answer").is_none());
-        prompt(a, super::captcha::test_image(), 0);
+        prompt(a, ChallengeKind::Captcha, super::captcha::test_image(), 0);
         w.render_frame(cx);
         assert!(w.try_find("captcha-image").is_none() && w.try_find("answer").is_none());
-        prompt(b, super::captcha::test_image(), 120);
+        prompt(b, ChallengeKind::Captcha, super::captcha::test_image(), 120);
         w.click("layout-dashboard", cx);
         w.click(SharedString::from(format!("go{b}")), cx);
         assert!(w.try_find("captcha-mode").is_none());
+        assert!(w.try_find("captcha-report-link").is_none());
         w.click("图形验证码", cx);
         w.input("ABCD", cx);
+        assert_eq!(w.find("图形验证码").value(), Some("ABCD"));
         w.click("answer", cx);
         assert!(
             matches!(rx.try_recv(),Ok(Action::Answer(s,_,answer)) if s.profile==b && answer.matches(b"ABCD"))
@@ -2725,9 +2749,142 @@ fn atrust_terminal_details_are_log_only_and_sms_confirmation_is_explicit(cx: &mu
         assert!(w.try_find("request-sms").is_none() && rx.is_empty());
         status.id.generation += 1;
         status.challenge = Some(dispatch(120));
-        client.test_status(status);
+        client.test_status(status.clone());
         w.render_frame(cx);
         assert!(w.find("request-sms").visible() && rx.is_empty());
+        for report_link in [false, true] {
+            let kind = ChallengeKind::ATrustBind { report_link };
+            let question = Uuid::new_v4();
+            status.challenge = Some(Arc::new(Challenge {
+                id: question,
+                kind: kind.clone(),
+                expires_at: now() + 120,
+                image: vec![],
+            }));
+            client.test_status(status.clone());
+            w.render_frame(cx);
+            assert!(w.find("bind-terminal").visible() && rx.is_empty());
+            assert_eq!(client.view().phase_label(id), "等待绑定授信终端");
+            assert!(w.try_find("request-sms").is_none() && w.try_find("answer").is_none());
+            w.click("bind-terminal", cx);
+            let Action::Answer(s, q, answer) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!((s, q), (status.id, question));
+            assert!(answer.matches(kind.confirmation().unwrap().as_bytes()));
+            assert!(!answer.matches(SEND_ATRUST_SMS.as_bytes()));
+            w.render_frame(cx);
+            assert!(w.try_find("bind-terminal").is_none() && rx.is_empty());
+        }
+        status.challenge = Some(Arc::new(Challenge {
+            id: Uuid::new_v4(),
+            kind: ChallengeKind::ATrustBind { report_link: true },
+            expires_at: now(),
+            image: vec![],
+        }));
+        client.test_status(status);
+        w.render_frame(cx);
+        assert!(w.try_find("bind-terminal").is_none() && rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_replacement_is_explicit_scoped_and_cancelable(cx: &mut TestAppContext) {
+    let p = Profile {
+        protocol: Protocol::ATrust,
+        gateway: "https://vpn.example".into(),
+        username: "employee".into(),
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    let config = Settings {
+        profiles: vec![p],
+        ..Default::default()
+    };
+    mount(cx, 1080., 800., config, |w, client, rx, cx| {
+        let mut status = ready_status(id, 1, vec![]);
+        status.phase = Phase::Waiting;
+        status.authenticated = false;
+        status.snapshot = None;
+        let mut selection = TerminalSelection {
+            limit: 1,
+            required: 1,
+            devices: vec![TrustedTerminal {
+                name: "办公电脑".into(),
+                platform: "Windows".into(),
+                bound_at: String::new(),
+            }],
+        };
+        let prompt = |s: &TerminalSelection, ttl| {
+            Some(Arc::new(Challenge {
+                id: Uuid::new_v4(),
+                kind: ChallengeKind::ATrustReplace(s.clone()),
+                expires_at: now() + ttl,
+                image: vec![],
+            }))
+        };
+        status.challenge = prompt(&selection, 120);
+        client.test_status(status.clone());
+        w.click(SharedString::from(format!("go{id}")), cx);
+        assert_eq!(client.view().phase_label(id), "授信终端已满");
+        assert!(w.try_find("answer").is_none() && w.try_find("confirm-replace").is_none());
+        w.click("terminal-choice-0", cx);
+        assert!(w.find("confirm-replace").visible() && rx.is_empty());
+        w.click("terminal-choice-0", cx);
+        assert!(w.try_find("confirm-replace").is_none() && rx.is_empty());
+        w.click("terminal-choice-0", cx);
+        status.id.generation += 1;
+        client.test_status(status.clone());
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-replace").is_none());
+        w.click("terminal-choice-0", cx);
+        w.click("cancel-replace", cx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::CancelChallenge(session, q))
+            if session == status.id && q == status.challenge.as_ref().unwrap().id)
+        );
+        assert!(rx.is_empty() && w.try_find("confirm-replace").is_none());
+        selection.limit = 2;
+        selection.devices.push(TrustedTerminal {
+            name: "第二台".into(),
+            platform: "Linux".into(),
+            bound_at: String::new(),
+        });
+        status.challenge = prompt(&selection, 120);
+        client.test_status(status.clone());
+        w.render_frame(cx);
+        w.click("terminal-choice-0", cx);
+        w.click("terminal-choice-1", cx);
+        assert!(rx.is_empty());
+        w.click("confirm-replace", cx);
+        let Action::Answer(session, question, answer) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(session, status.id);
+        assert_eq!(question, status.challenge.as_ref().unwrap().id);
+        assert_eq!(selection.selected(&answer), Some(vec![1]));
+        assert!(w.try_find("confirm-replace").is_none() && rx.is_empty());
+        selection.required = 2;
+        selection.devices.push(TrustedTerminal {
+            name: "第三台".into(),
+            platform: "macOS".into(),
+            bound_at: String::new(),
+        });
+        status.challenge = prompt(&selection, 120);
+        client.test_status(status.clone());
+        w.render_frame(cx);
+        w.click("terminal-choice-2", cx);
+        assert!(w.try_find("confirm-replace").is_none() && rx.is_empty());
+        w.click("terminal-choice-0", cx);
+        w.click("confirm-replace", cx);
+        let Action::Answer(_, _, answer) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(selection.selected(&answer), Some(vec![0, 2]));
+        status.challenge = prompt(&selection, 0);
+        client.test_status(status);
+        w.render_frame(cx);
+        assert!(w.try_find("terminal-choice-0").is_none() && rx.is_empty());
     });
 }
 
@@ -2982,6 +3139,7 @@ fn details_filter_updates_immediately_enter_submits_forms_and_error_dismisses(
         w.render_frame(cx);
         w.click(ChallengeKind::Otp.label(), cx);
         w.input("123456", cx);
+        assert!(w.find(ChallengeKind::Otp.label()).value().is_none());
         w.press("enter", cx);
     })
     .unwrap();

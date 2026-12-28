@@ -35,19 +35,41 @@ impl View {
     }
 
     pub(crate) fn phase_label(&self, id: Uuid) -> &'static str {
+        if let Some(s) = self.sessions.get(&id)
+            && s.phase == Phase::Waiting
+            && let Some(q) = &s.challenge
+            && matches!(
+                q.kind,
+                ChallengeKind::ATrustBind { .. } | ChallengeKind::ATrustReplace(_)
+            )
+        {
+            return q.kind.label();
+        }
         self.approval_notice(id)
             .map_or_else(|| self.phase(id).label(), |(label, _)| label)
     }
 }
 
 pub(super) fn login_summary(s: &ProfileStatus) -> Option<String> {
+    if matches!(
+        s.challenge.as_deref().map(|q| &q.kind),
+        Some(ChallengeKind::ATrustReplace(_))
+    ) {
+        return Some("终端授信  已达上限，等待选择移除的终端".into());
+    }
+    if matches!(
+        s.challenge.as_deref().map(|q| &q.kind),
+        Some(ChallengeKind::ATrustBind { .. })
+    ) {
+        return Some("终端授信  等待用户确认绑定".into());
+    }
     if let Some((issue, code)) = response(s) {
         let label = match issue {
             AuthProblem::TerminalPending => "已受理，待审批",
             AuthProblem::TerminalApproved => "审批已通过",
             AuthProblem::TerminalRequired => "需要绑定",
             AuthProblem::TerminalReport => "缺少终端上报",
-            AuthProblem::TerminalClient => "需要官方客户端",
+            AuthProblem::TerminalClient => "网关未识别终端",
             AuthProblem::TerminalLimit => "终端数已达上限",
             AuthProblem::TerminalInUse => "已绑定其他账号",
             _ => return None,
@@ -98,6 +120,33 @@ mod tests {
             expires_at: now() + 120,
             image: vec![],
         }));
+    }
+
+    #[test]
+    fn closed_sessions_show_the_end_reason_even_with_previous_grants() {
+        let (mut view, mut state) = sample();
+        let id = state.id.profile;
+        for phase in [
+            Phase::SessionTimedOut,
+            Phase::ForcedOffline,
+            Phase::SessionEnded,
+        ] {
+            state.phase = phase;
+            for grants in [0, 3] {
+                state.last_grants = grants;
+                view.sessions.insert(id, state.clone());
+                assert_eq!(view.phase_label(id), phase.label());
+                assert!(View::attempt(&state).contains("通道已关闭"));
+            }
+        }
+        state.phase = Phase::Failed;
+        state.error = Some(Fault::AuthRejected(AuthProblem::TerminalReport, None));
+        assert!(
+            view.session_error(&state)
+                .unwrap()
+                .contains("未提交绑定申请")
+        );
+        assert!(response(&state).is_none());
     }
 
     #[test]

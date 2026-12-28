@@ -4,6 +4,8 @@
 mod atrust_sms;
 #[path = "gateway/atrust_tcp.rs"]
 mod atrust_tcp;
+#[path = "gateway/atrust_terminal.rs"]
+mod atrust_terminal;
 #[path = "gateway/easyconnect.rs"]
 mod easyconnect;
 #[path = "gateway/returning.rs"]
@@ -55,6 +57,7 @@ fn methods(list: Value) -> String {
 
 struct Gateway {
     protocol: Protocol,
+    expected_terminal: Option<Uuid>,
     skip_node_certificate_check: bool,
     socket: TcpListener,
     tls: TlsAcceptor,
@@ -93,6 +96,7 @@ impl Gateway {
             .unwrap();
         Self {
             protocol: Protocol::ATrust,
+            expected_terminal: None,
             skip_node_certificate_check: false,
             socket: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -209,6 +213,7 @@ impl Gateway {
         let mut size = 0;
         let mut session_cookie = false;
         let mut recognition = false;
+        let mut checked_env = false;
         loop {
             line.clear();
             assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
@@ -223,6 +228,22 @@ impl Gateway {
             }
             if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                 size = len.trim().parse::<usize>().unwrap();
+            }
+            if path == PASSWORD_PATH
+                && let Some(device) = self.expected_terminal
+                && let Some((header, value)) = line.split_once(':')
+                && header.eq_ignore_ascii_case("x-sdp-env")
+            {
+                use base64::Engine as _;
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(value.trim())
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&raw).unwrap()["deviceId"],
+                    device.simple().to_string()
+                );
+                assert!(!checked_env);
+                checked_env = true;
             }
             if line.to_ascii_lowercase().starts_with("cookie:") {
                 session_cookie |= line.contains("sid=local-session");
@@ -239,6 +260,7 @@ impl Gateway {
         let mut body = vec![0; size];
         reader.read_exact(&mut body).await.unwrap();
         if path == PASSWORD_PATH {
+            assert!(self.expected_terminal.is_none() || checked_env);
             let answer: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(answer["skipSecondaryAuth"], "1");
             assert_eq!(answer["rememberPwd"], "0");
