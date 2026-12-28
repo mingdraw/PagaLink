@@ -218,15 +218,15 @@ impl View {
     fn config_mut(&mut self) -> &mut Settings {
         Arc::make_mut(&mut self.config)
     }
-    /// A new revision invalidates diagnostics. Rebuild conflict and OS policies
-    /// only if the applicable configuration, session, LAN or grants changed.
+    /// A new revision invalidates diagnostics. A settings version still
+    /// refreshes credentials and OS policy, even if the catalog can be shared.
     fn replace_sessions(
         &mut self,
         previous: &Self,
         sessions: HashMap<Uuid, ProfileStatus>,
+        router: &Router,
     ) -> (bool, bool) {
-        let mut identities =
-            self.version != previous.version || sessions.len() != previous.sessions.len();
+        let mut identities = sessions.len() != previous.sessions.len();
         let mut routing = self.local != previous.local;
         for (id, s) in &sessions {
             let Some(old) = previous
@@ -251,6 +251,15 @@ impl View {
             })
         });
         self.sessions = sessions;
+        // The catalog also indexes profiles and saved rules by position.
+        // A drag can reorder profiles without changing the settings version.
+        let changed = !Arc::ptr_eq(&self.config, &previous.config);
+        if identities || routing || changed && self.config.profiles != previous.config.profiles {
+            self.update_conflicts(router, None);
+        } else if changed && self.config.rules != previous.config.rules {
+            self.update_conflicts(router, Some(&previous.config.rules));
+        }
+        identities |= self.version != previous.version;
         (identities, identities || routing)
     }
     pub(crate) fn live_grants(&self, id: Uuid) -> Option<&Grants> {
@@ -270,7 +279,7 @@ impl View {
     pub fn live_route_count(&self) -> usize {
         self.live_policies().map(|(_, rules)| rules.len()).sum()
     }
-    pub fn update_conflicts(&mut self) {
+    fn update_conflicts(&mut self, router: &Router, previous_rules: Option<&[Rule]>) {
         if self
             .live_policies()
             .filter(|(_, rules)| !rules.is_empty())
@@ -280,34 +289,46 @@ impl View {
             self.conflicts = Arc::default();
             return;
         }
-        if let Ok(router) = Router::compile(&self.config) {
-            // Keep the published list intact for explicit mappings. Only
-            // automatic candidates participate in preference conflicts.
-            let mut remote = Vec::new();
-            let mut entries = Vec::new();
-            for (p, r) in self.live_routes() {
-                if let Pattern::Network(net) = r.pattern
-                    && self.local.overlaps(p.protocol, &r.pattern)
-                {
-                    remote.extend(self.local.remote_ranges(net).into_iter().map(|(a, b)| {
-                        (
-                            p.id,
-                            Resource {
-                                pattern: Pattern::Range(a, b),
-                                ..r.clone()
-                            },
-                        )
-                    }));
-                } else {
-                    entries.push((p.id, r));
-                }
+        if let Some(old) = previous_rules
+            && let Some(edit) = PreferenceEdit::between(old, &self.config.rules)
+            && let Some(next) = router.reselect(&self.conflicts, edit)
+        {
+            self.conflicts = Arc::new(next);
+            return;
+        }
+        // Keep the published list intact for explicit mappings. Only
+        // automatic candidates participate in preference conflicts.
+        let mut remote = Vec::new();
+        let mut entries = Vec::new();
+        for (p, r) in self.live_routes() {
+            if let Pattern::Network(net) = r.pattern
+                && self.local.overlaps(p.protocol, &r.pattern)
+            {
+                remote.extend(self.local.remote_ranges(net).into_iter().map(|(a, b)| {
+                    (
+                        p.id,
+                        Resource {
+                            pattern: Pattern::Range(a, b),
+                            ..r.clone()
+                        },
+                    )
+                }));
+            } else {
+                entries.push((p.id, r));
             }
-            let report = router.conflicts(
-                entries
-                    .into_iter()
-                    .chain(remote.iter().map(|(id, r)| (*id, r))),
-            );
-            self.conflicts = Arc::new(report);
+        }
+        let report = router.conflicts(
+            entries
+                .into_iter()
+                .chain(remote.iter().map(|(id, r)| (*id, r))),
+        );
+        self.conflicts = Arc::new(report);
+    }
+
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    fn rebuild_conflicts(&mut self) {
+        if let Ok(router) = Router::compile(&self.config) {
+            self.update_conflicts(&router, None);
         }
     }
     pub(crate) fn has_credentials(&self, id: Uuid) -> bool {
@@ -585,7 +606,7 @@ impl Client {
         let mut view = self.data.write().unwrap();
         let v = Arc::make_mut(&mut view);
         v.local = local;
-        v.update_conflicts();
+        v.rebuild_conflicts();
     }
     #[cfg(test)]
     pub fn test_terminal_only(&self, id: Uuid) {
@@ -601,7 +622,7 @@ impl Client {
         let v = Arc::make_mut(&mut view);
         v.config = config.into();
         v.version += 1;
-        v.update_conflicts();
+        v.rebuild_conflicts();
     }
     #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_status(&self, status: ProfileStatus) {
@@ -611,7 +632,7 @@ impl Client {
             v.last_sms.insert(status.id, receipt);
         }
         v.sessions.insert(status.id.profile, status);
-        v.update_conflicts();
+        v.rebuild_conflicts();
     }
     #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_node_question(&self, q: Option<pagalink_core::NodeQuestion>) {
@@ -678,15 +699,19 @@ pub struct Backend {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+fn keep_entry(e: &Entry, needs_unified: &mut bool) -> bool {
+    match e.kind {
+        EntryKind::Forward { .. } => true,
+        EntryKind::Socks { profile: None } => std::mem::take(needs_unified),
+        EntryKind::Socks { .. } => false,
+    }
+}
+
 /// The macOS desktop uses utun directly. Strip even enabled legacy SOCKS
 /// entries before synchronization; do not probe or reserve a fallback port.
 pub(crate) fn prepare_entries(config: &mut Settings) {
     let mut needs_unified = !cfg!(target_os = "macos");
-    config.entries.retain(|e| match e.kind {
-        EntryKind::Forward { .. } => true,
-        EntryKind::Socks { profile: None } => std::mem::take(&mut needs_unified),
-        EntryKind::Socks { .. } => false,
-    });
+    config.entries.retain(|e| keep_entry(e, &mut needs_unified));
     if needs_unified
         && let Ok(port) =
             pagalink_core::suggest_unified_port(config, pagalink_core::DEFAULT_UNIFIED_PORT, None)
@@ -699,39 +724,49 @@ pub(crate) fn prepare_entries(config: &mut Settings) {
 
 /// Older builds could persist local test projects. Exclude them before
 /// opening listeners, without writing to the user's store at startup.
-fn live_settings(mut config: Settings) -> Result<Settings> {
-    let mut removed = HashSet::new();
-    config.profiles.retain(|p| {
-        if p.protocol.is_demo() {
-            removed.insert(p.id);
-            return false;
+fn live_settings(mut config: Arc<Settings>, temporary: bool) -> Result<Arc<Settings>> {
+    // Detach the persisted snapshot only when normalization actually edits it.
+    if !temporary {
+        let removed: HashSet<_> = config
+            .profiles
+            .iter()
+            .filter(|p| p.protocol.is_demo())
+            .map(|p| p.id)
+            .collect();
+        if !removed.is_empty() {
+            let draft = Arc::make_mut(&mut config);
+            draft.profiles.retain(|p| !p.protocol.is_demo());
+            draft
+                .entries
+                .retain(|e| e.kind.profile().is_none_or(|id| !removed.contains(&id)));
+            draft.rules.retain(|r| !removed.contains(&r.profile));
         }
-        true
-    });
-    config
-        .entries
-        .retain(|e| e.kind.profile().is_none_or(|id| !removed.contains(&id)));
-    config.rules.retain(|r| !removed.contains(&r.profile));
-    for p in &mut config.profiles {
-        p.gateway = p.address()?.to_string();
+        for i in 0..config.profiles.len() {
+            let gateway = config.profiles[i].address()?.to_string();
+            if gateway != config.profiles[i].gateway {
+                Arc::make_mut(&mut config).profiles[i].gateway = gateway;
+            }
+        }
     }
-    prepare_entries(&mut config);
+    let mut needs_unified = !cfg!(target_os = "macos");
+    if !config
+        .entries
+        .iter()
+        .all(|e| keep_entry(e, &mut needs_unified))
+        || needs_unified
+    {
+        prepare_entries(Arc::make_mut(&mut config));
+    }
     Ok(config)
 }
 
 impl Backend {
     pub fn start(
-        store: Store,
+        mut store: Store,
         temporary: Option<tempfile::TempDir>,
         directory: &Path,
     ) -> Result<Self> {
-        let mut config = store.load()?;
-        let config = if temporary.is_none() {
-            live_settings(config)?
-        } else {
-            prepare_entries(&mut config);
-            config
-        };
+        let config = live_settings(store.load_shared()?, temporary.is_some())?;
         let passwords = store.passwords();
         let sessions = store.sessions();
         let engine = Engine::new(&config)?
@@ -742,7 +777,7 @@ impl Backend {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let updater = update::Controller::new(store.check_updates_on_startup()?);
         let view = View {
-            config: config.into(),
+            config,
             update: updater.status.clone(),
             log_root: directory.join("logs"),
             temporary: temporary.is_some(),
@@ -1057,11 +1092,14 @@ impl Worker {
         self.updater.shutdown();
     }
     async fn bind(&mut self) {
-        if let Err(err) = self
+        let result = self
             .entries
             .synchronize(&self.view.config, &self.engine)
-            .await
-        {
+            .await;
+        self.finish_binding(result).await;
+    }
+    async fn finish_binding(&mut self, result: Result<()>) {
+        if let Err(err) = result {
             self.notice(err.to_string());
         }
         self.view.ports.clear();
@@ -1069,12 +1107,11 @@ impl Worker {
         // prepare_entries permits at most one unified listener. Fixed
         // mappings never change port, even when the requested one is busy.
         let mut moved = None;
-        for e in &mut Arc::make_mut(&mut self.view.config).entries {
+        for (index, e) in self.view.config.entries.iter().enumerate() {
             if let Some(port) = self.entries.bound_port(e.id)
                 && e.port != port
             {
-                let old = std::mem::replace(&mut e.port, port);
-                moved = Some((old, port, self.store.save_unified_port(e, old)));
+                moved = Some((index, port));
             }
             if let Some(err) = self.entries.error(e.id) {
                 self.view.ports.insert(e.id, err);
@@ -1083,7 +1120,10 @@ impl Worker {
                 self.view.socks.insert(e.id, auth);
             }
         }
-        if let Some((old, port, saved)) = moved {
+        if let Some((index, port)) = moved {
+            let e = &mut Arc::make_mut(&mut self.view.config).entries[index];
+            let old = std::mem::replace(&mut e.port, port);
+            let saved = self.store.save_unified_port(e, old);
             self.view.version += 1;
             let suffix = if saved.is_err() {
                 "，有新端口暂未保存"
@@ -1117,7 +1157,8 @@ impl Worker {
         }
         prepare_entries(&mut config);
         invalidate_entries(&self.view.config, &mut config);
-        Router::compile(&config)?;
+        let config = Arc::new(config);
+        let prepared = Engine::prepare(&config)?;
         self.login_checks.shutdown().await;
         for p in &self.view.config.profiles {
             if !config.profiles.contains(p) {
@@ -1125,8 +1166,8 @@ impl Worker {
                 self.engine.disconnect(p.id).await;
             }
         }
-        self.store.save(&config)?;
-        self.engine.configure(&config)?;
+        self.store.save_shared(&config)?;
+        self.engine.configure_prepared(&prepared)?;
         self.view.checks.retain(|id, _| {
             self.view
                 .config
@@ -1135,9 +1176,13 @@ impl Worker {
                 .any(|e| e.id == *id && config.entries.contains(e))
         });
         self.view.start_errors.clear();
-        self.view.config = config.into();
+        let bound = self
+            .entries
+            .synchronize_prepared(&prepared, &self.engine)
+            .await;
+        self.view.config = config;
         self.view.version += 1;
-        self.bind().await;
+        self.finish_binding(bound).await;
         self.warn_vault_cleanup();
         Ok(())
     }
@@ -1589,8 +1634,7 @@ impl Worker {
         Ok(())
     }
     fn publish(&mut self, only_if_changed: bool) {
-        let sessions = self.engine.statuses();
-        let local = self.engine.local_networks();
+        let (sessions, local, router) = self.engine.routing_snapshot();
         let tun = self.tunnel.status();
         let question = self.engine.node_question();
         if only_if_changed
@@ -1670,9 +1714,9 @@ impl Worker {
                 self.credentials_dirty = true;
             }
         }
-        let (sessions_changed, routing_changed) = self.view.replace_sessions(&previous, sessions);
+        let (sessions_changed, routing_changed) =
+            self.view.replace_sessions(&previous, sessions, &router);
         if routing_changed {
-            self.view.update_conflicts();
             self.tunnel
                 .update(&self.view.config, &self.view.sessions, &self.view.local);
         }
@@ -1716,6 +1760,17 @@ impl Worker {
 mod tests {
     use super::*;
 
+    impl View {
+        fn publish_test_sessions(
+            &mut self,
+            previous: &Self,
+            sessions: HashMap<Uuid, ProfileStatus>,
+        ) -> (bool, bool) {
+            let router = Router::compile(&self.config).unwrap();
+            self.replace_sessions(previous, sessions, &router)
+        }
+    }
+
     #[test]
     fn a_queued_edit_does_not_revert_drag_order_or_move_new_vpns_to_the_front() {
         let mut current = Settings::default();
@@ -1746,6 +1801,63 @@ mod tests {
     }
 
     #[test]
+    fn catalog_reuse_keeps_policy_updates_and_observes_simultaneous_revocations() {
+        let mut old = View::default();
+        let [a, b] = crate::desktop::demo(old.config_mut());
+        let grant = Resource {
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::Simulated,
+        };
+        for id in [a, b] {
+            old.sessions
+                .insert(id, ready_status(id, 1, vec![grant.clone()]));
+        }
+        old.rebuild_conflicts();
+        assert_eq!(old.conflicts.items.len(), 1);
+        let mut switched = old.clone();
+        switched.version += 1;
+        switched.config_mut().forbid_forward = !old.config.forbid_forward;
+        let mut sessions = old.sessions.clone();
+        sessions.insert(a, ready_status(a, 2, vec![grant]));
+        assert_eq!(
+            switched.publish_test_sessions(&old, sessions.clone()),
+            (true, true)
+        );
+        assert!(Arc::ptr_eq(&switched.conflicts, &old.conflicts));
+
+        let mut revoked = switched.clone();
+        let mut fewer = sessions.clone();
+        fewer.insert(b, ready_status(b, 2, vec![]));
+        revoked.publish_test_sessions(&old, fewer);
+        assert!(revoked.conflicts.items.is_empty());
+        assert_eq!(old.conflicts.items.len(), 1);
+
+        let mut moved = old.clone();
+        moved.config_mut().profiles.reverse();
+        assert_eq!(
+            moved.publish_test_sessions(&old, sessions.clone()),
+            (false, false)
+        );
+        assert!(!Arc::ptr_eq(&moved.conflicts, &old.conflicts));
+
+        let mut renamed = switched.clone();
+        renamed.config_mut().profiles[0].alias.push('2');
+        renamed.publish_test_sessions(&old, sessions.clone());
+        assert!(!Arc::ptr_eq(&renamed.conflicts, &old.conflicts));
+
+        let mut selected = switched;
+        selected
+            .config_mut()
+            .rules
+            .push(old.conflicts.items[0].preference(b));
+        selected.publish_test_sessions(&old, sessions);
+        assert_eq!(selected.conflicts.items[0].selected, Some(b));
+        assert_eq!(old.conflicts.items[0].selected, None);
+    }
+
+    #[test]
     fn unchanged_grants_only_invalidate_old_checks() {
         let id = Uuid::new_v4();
         let grants = vec![Resource {
@@ -1770,24 +1882,27 @@ mod tests {
         let mut current = old.clone();
         let fresh = HashMap::from([(id, ready_status(id, 2, grants))]);
         assert_eq!(
-            current.replace_sessions(&old, fresh.clone()),
+            current.publish_test_sessions(&old, fresh.clone()),
             (false, false)
         );
         assert!(current.checks.is_empty());
         assert_eq!(current.sessions[&id].snapshot.as_ref().unwrap().revision, 2);
         let revoked = HashMap::from([(id, ready_status(id, 2, vec![]))]);
-        assert_eq!(current.replace_sessions(&old, revoked), (false, true));
+        assert_eq!(current.publish_test_sessions(&old, revoked), (false, true));
         current.local = LocalNetworks::new(["192.0.2.0/24".parse().unwrap()]);
-        assert_eq!(current.replace_sessions(&old, fresh.clone()), (false, true));
+        assert_eq!(
+            current.publish_test_sessions(&old, fresh.clone()),
+            (false, true)
+        );
         current.local = LocalNetworks::default();
         let mut next = fresh.clone();
         next.get_mut(&id).unwrap().id.generation += 1;
-        assert_eq!(current.replace_sessions(&old, next), (true, true));
+        assert_eq!(current.publish_test_sessions(&old, next), (true, true));
         let mut paused = fresh.clone();
         paused.get_mut(&id).unwrap().phase = Phase::Preparing;
-        assert_eq!(current.replace_sessions(&old, paused), (true, true));
+        assert_eq!(current.publish_test_sessions(&old, paused), (true, true));
         current.version += 1;
-        assert_eq!(current.replace_sessions(&old, fresh), (true, true));
+        assert_eq!(current.publish_test_sessions(&old, fresh), (true, true));
     }
 
     #[test]
@@ -1875,7 +1990,10 @@ mod tests {
             });
         }
         let retained = cfg.rules[1].clone();
-        let next = live_settings(cfg).unwrap();
+        let loaded = Arc::new(cfg);
+        let persisted = Arc::downgrade(&loaded);
+        let next = live_settings(loaded, false).unwrap();
+        assert!(persisted.upgrade().is_none());
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].gateway, "https://vpn.example");
         assert!(real.same_identity(&next.profiles[0]));
@@ -1886,6 +2004,9 @@ mod tests {
         }
         assert_eq!(next.rules, [retained]);
         Router::compile(&next).unwrap();
+        let unchanged = Arc::downgrade(&next);
+        let next = live_settings(next, false).unwrap();
+        assert!(Arc::ptr_eq(&unchanged.upgrade().unwrap(), &next));
     }
 
     #[test]
@@ -1899,7 +2020,7 @@ mod tests {
             entries: vec![Entry::socks(Some(profile.id), 11080), map.clone()],
             ..Default::default()
         };
-        let mut cfg = live_settings(before).unwrap();
+        let mut cfg = Arc::unwrap_or_clone(live_settings(before.into(), false).unwrap());
         if cfg!(target_os = "macos") {
             assert_eq!(cfg.entries.as_slice(), std::slice::from_ref(&map));
             cfg.tunnel_enabled = true;

@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak},
 };
 
 const BASE_VERSION: i64 = 1;
@@ -78,8 +78,18 @@ fn credential_rows(db: &Connection, sql: &str) -> Result<Vec<(String, String)>> 
         .map_err(store_error)
 }
 
+// No second copy of the rules. A new desktop draft cannot mutate the
+// committed snapshot through this reference (Arc::make_mut detaches it).
+#[derive(Default)]
+struct SavedSettings {
+    config: Weak<Settings>,
+    changes: u64,
+    data_version: i64,
+}
+
 pub struct Store {
     db: Connection,
+    saved: SavedSettings,
     passwords: Passwords,
     sessions: Passwords,
     cleanup_pending: bool,
@@ -148,6 +158,7 @@ impl Store {
             )?,
             sessions: references("SELECT id,credential FROM saved_sessions")?,
             db,
+            saved: SavedSettings::default(),
             cleanup_pending: false,
             _instance: lock,
         };
@@ -241,10 +252,26 @@ impl Store {
         }
     }
     pub fn load(&self) -> Result<Settings> {
+        Self::read_settings(&self.db)
+    }
+    pub fn load_shared(&mut self) -> Result<Arc<Settings>> {
+        let tx = self.db.transaction().map_err(store_error)?;
+        let config = Arc::new(Self::read_settings(&tx)?);
+        let data_version = tx
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .map_err(store_error)?;
+        tx.commit().map_err(store_error)?;
+        self.saved = SavedSettings {
+            config: Arc::downgrade(&config),
+            changes: self.db.total_changes(),
+            data_version,
+        };
+        Ok(config)
+    }
+    fn read_settings(db: &Connection) -> Result<Settings> {
         let mut profiles = Vec::new();
         let mut idle_targets = HashMap::new();
-        for row in rows::<StoredProfile>(&self.db, "SELECT value FROM profiles ORDER BY position")?
-        {
+        for row in rows::<StoredProfile>(db, "SELECT value FROM profiles ORDER BY position")? {
             if let Some(idle) = row.idle_target {
                 if !idle.target.valid_idle_target(&row.profile) {
                     return Err(Fault::Storage);
@@ -253,10 +280,10 @@ impl Store {
             }
             profiles.push(row.profile);
         }
-        let entries = rows(&self.db, "SELECT value FROM entries ORDER BY rowid")?;
-        let rules = rows(&self.db, "SELECT value FROM rules ORDER BY rowid")?;
+        let entries = rows(db, "SELECT value FROM entries ORDER BY rowid")?;
+        let rules = rows(db, "SELECT value FROM rules ORDER BY rowid")?;
         let (appearance, forbid_forward, tunnel_enabled, tunnel_all): (String, bool, bool, bool) =
-            self.db
+            db
                 .query_row(
                     "SELECT appearance,forbid_forward,tunnel_enabled,tunnel_all FROM preferences WHERE id=1",
                     [],
@@ -320,16 +347,95 @@ impl Store {
     }
     /// Trust changes also require the user to provide the password again.
     pub fn save(&mut self, next: &Settings) -> Result<()> {
-        self.save_settings(next, None)
+        self.save_settings(next, None, Weak::new())
+    }
+    /// Share a successfully committed snapshot while the desktop holds it.
+    pub fn save_shared(&mut self, next: &Arc<Settings>) -> Result<()> {
+        self.save_settings(next, None, Arc::downgrade(next))
     }
     /// Only the certificate approved in the current login may retain its
     /// password. Ordinary profile edits and pin changes still revoke it.
     pub fn save_confirmed_certificate(&mut self, next: &Settings, id: Uuid) -> Result<()> {
-        self.save_settings(next, Some(id))
+        self.save_settings(next, Some(id), Weak::new())
     }
-    fn save_settings(&mut self, next: &Settings, confirmed: Option<Uuid>) -> Result<()> {
+    fn insert_rule(tx: &rusqlite::Transaction<'_>, rule: &Rule) -> Result<()> {
+        tx.execute(
+            "INSERT INTO rules(id,profile_id,value) VALUES(?1,?2,?3)",
+            params![rule.id.to_string(), rule.profile.to_string(), json(rule)?],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    // Compare against the persisted rows, not a possibly filtered desktop view.
+    // Keep the rowid order: the editor appends a replacement even for a tie.
+    fn try_edit_rows(
+        tx: &rusqlite::Transaction<'_>,
+        old: &Settings,
+        next: &Settings,
+    ) -> Result<bool> {
+        if old.profiles != next.profiles
+            || old.idle_targets != next.idle_targets
+            || old.entries != next.entries
+        {
+            return Ok(false);
+        }
+        if old.rules == next.rules {
+            return Ok(true);
+        }
+        let Some(edit) = PreferenceEdit::between(&old.rules, &next.rules) else {
+            return Ok(false);
+        };
+        if let Some(rule) = edit.removed {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM rules WHERE id=?1 AND profile_id=?2",
+                    params![rule.id.to_string(), rule.profile.to_string()],
+                )
+                .map_err(store_error)?;
+            if deleted != 1 {
+                return Err(Fault::Stale);
+            }
+        }
+        if let Some(rule) = edit.appended {
+            Self::insert_rule(tx, rule)?;
+        }
+        Ok(true)
+    }
+
+    fn save_settings(
+        &mut self,
+        next: &Settings,
+        confirmed: Option<Uuid>,
+        shared: Weak<Settings>,
+    ) -> Result<()> {
         next.validate_idle_targets()?;
-        let previous = self.load()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let data_version: i64 = tx
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .map_err(store_error)?;
+        if tx
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .map_err(store_error)?
+            > PLUGIN_OPTIONS_VERSION
+        {
+            return Err(Fault::NewerDatabase);
+        }
+        // total_changes covers writes through this connection; data_version
+        // covers other connections, including the platform vault.
+        let previous = if self.saved.changes == tx.total_changes()
+            && let Some(config) = self.saved.config.upgrade()
+        {
+            if data_version != self.saved.data_version && Self::read_settings(&tx)? != *config {
+                return Err(Fault::Stale);
+            }
+            config
+        } else {
+            Arc::new(Self::read_settings(&tx)?)
+        };
         if let Some(id) = confirmed {
             let old = previous
                 .profiles
@@ -355,7 +461,6 @@ impl Store {
         let passwords = self.passwords.refs.read().unwrap();
         let mut retired = HashSet::new();
         let mut expired = Vec::new();
-        let tx = self.db.transaction().map_err(store_error)?;
         for old in &previous.profiles {
             let mut matching = next
                 .profiles
@@ -402,45 +507,46 @@ impl Store {
         };
         tx.pragma_update(None, "user_version", version)
             .map_err(store_error)?;
-        tx.execute_batch("DELETE FROM rules; DELETE FROM entries; DELETE FROM profiles;")
-            .map_err(store_error)?;
-        for (i, p) in next.profiles.iter().enumerate() {
+        for p in &next.profiles {
             p.validate()?;
-            tx.execute(
-                "INSERT INTO profiles(id,position,value,credential) VALUES(?1,?2,?3,?4)",
-                params![
-                    p.id.to_string(),
-                    i as i64,
-                    json(&StoredProfile {
-                        profile: p.clone(),
-                        idle_target: next.idle_targets.get(&p.id).cloned(),
-                    })?,
-                    passwords
-                        .get(&p.id)
-                        .filter(|_| !retired.contains(&p.id))
-                        .map(Uuid::to_string)
-                ],
-            )
-            .map_err(store_error)?;
         }
-        for e in &next.entries {
-            tx.execute(
-                "INSERT INTO entries(id,profile_id,port,value) VALUES(?1,?2,?3,?4)",
-                params![
-                    e.id.to_string(),
-                    e.kind.profile().map(|v| v.to_string()),
-                    e.port,
-                    json(e)?
-                ],
-            )
-            .map_err(|_| Fault::PortInUse)?;
-        }
-        for r in &next.rules {
-            tx.execute(
-                "INSERT INTO rules(id,profile_id,value) VALUES(?1,?2,?3)",
-                params![r.id.to_string(), r.profile.to_string(), json(r)?],
-            )
-            .map_err(store_error)?;
+        if confirmed.is_some() || !retired.is_empty() || !Self::try_edit_rows(&tx, &previous, next)?
+        {
+            tx.execute_batch("DELETE FROM rules; DELETE FROM entries; DELETE FROM profiles;")
+                .map_err(store_error)?;
+            for (i, p) in next.profiles.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO profiles(id,position,value,credential) VALUES(?1,?2,?3,?4)",
+                    params![
+                        p.id.to_string(),
+                        i as i64,
+                        json(&StoredProfile {
+                            profile: p.clone(),
+                            idle_target: next.idle_targets.get(&p.id).cloned(),
+                        })?,
+                        passwords
+                            .get(&p.id)
+                            .filter(|_| !retired.contains(&p.id))
+                            .map(Uuid::to_string)
+                    ],
+                )
+                .map_err(store_error)?;
+            }
+            for e in &next.entries {
+                tx.execute(
+                    "INSERT INTO entries(id,profile_id,port,value) VALUES(?1,?2,?3,?4)",
+                    params![
+                        e.id.to_string(),
+                        e.kind.profile().map(|v| v.to_string()),
+                        e.port,
+                        json(e)?
+                    ],
+                )
+                .map_err(|_| Fault::PortInUse)?;
+            }
+            for r in &next.rules {
+                Self::insert_rule(&tx, r)?;
+            }
         }
         tx.execute(
             "UPDATE preferences SET dark=?1,forbid_forward=?2,tunnel_enabled=?3,tunnel_all=?4,appearance=?5 WHERE id=1",
@@ -471,6 +577,11 @@ impl Store {
             }
         }
         self.retry_cleanup();
+        self.saved = SavedSettings {
+            config: shared,
+            changes: self.db.total_changes(),
+            data_version,
+        };
         Ok(())
     }
     pub fn remember(&mut self, id: Uuid, password: &Secret) -> Result<()> {
@@ -955,6 +1066,128 @@ mod tests {
         drop(db);
         assert_eq!(open().load().unwrap(), config);
     }
+    #[test]
+    fn shared_settings_are_weak_and_detect_writes_from_both_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let p = Profile::demo(false);
+        let cfg = Arc::new(Settings {
+            rules: vec![Rule {
+                id: Uuid::new_v4(),
+                profile: p.id,
+                kind: RuleKind::Preferred { last: 443 },
+                port: Some(443),
+                pattern: Pattern::parse("db.lab.test").unwrap(),
+            }],
+            profiles: vec![p],
+            ..Default::default()
+        });
+        db.save_shared(&cfg).unwrap();
+        assert_eq!(Arc::strong_count(&cfg), 1);
+        assert!(db.saved.config.upgrade().is_some());
+        drop(cfg);
+        assert!(db.saved.config.upgrade().is_none());
+        let mut cfg = db.load_shared().unwrap();
+        assert!(Arc::ptr_eq(&cfg, &db.saved.config.upgrade().unwrap()));
+        Arc::make_mut(&mut cfg).forbid_forward = true;
+        assert!(db.saved.config.upgrade().is_none());
+        db.save_shared(&cfg).unwrap();
+        db.db.execute("DELETE FROM rules", []).unwrap();
+        db.save_shared(&cfg).unwrap();
+        assert_eq!(db.load().unwrap(), *cfg);
+
+        let other = Connection::open(dir.path().join("config.sqlite")).unwrap();
+        other
+            .execute("UPDATE preferences SET check_updates=0", [])
+            .unwrap();
+        db.save_shared(&cfg).unwrap();
+        assert!(!db.check_updates_on_startup().unwrap());
+        other.execute("DELETE FROM rules", []).unwrap();
+        assert_eq!(db.save_shared(&cfg), Err(Fault::Stale));
+        assert!(db.load().unwrap().rules.is_empty());
+        other
+            .pragma_update(None, "user_version", PLUGIN_OPTIONS_VERSION + 1)
+            .unwrap();
+        assert_eq!(db.save_shared(&cfg), Err(Fault::NewerDatabase));
+    }
+
+    #[test]
+    fn preference_transactions_preserve_other_rows_order_and_database_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let mut db = open();
+        let version = |db: &Store| {
+            db.db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let profiles = vec![Profile::demo(false), Profile::demo(true)];
+        let (a, b) = (profiles[0].id, profiles[1].id);
+        let mut cfg = Settings {
+            profiles,
+            entries: vec![Entry::forward(
+                a,
+                15432,
+                Target::new("db.test", 5432).unwrap(),
+            )],
+            ..Default::default()
+        };
+        db.save(&cfg).unwrap();
+        assert_eq!(version(&db), BASE_VERSION);
+        db.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER keep_profiles BEFORE DELETE ON profiles
+                BEGIN SELECT RAISE(ABORT, 'unrelated profile'); END;
+             CREATE TEMP TRIGGER keep_entries BEFORE DELETE ON entries
+                BEGIN SELECT RAISE(ABORT, 'unrelated entry'); END;",
+            )
+            .unwrap();
+        let prefer = |id, port| Rule {
+            id: Uuid::new_v4(),
+            profile: id,
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            port: Some(port),
+            kind: RuleKind::Preferred { last: port + 10 },
+        };
+        for port in [440, 442, 444] {
+            cfg.rules.push(prefer(a, port));
+            db.save(&cfg).unwrap();
+            assert_eq!(version(&db), SESSION_VERSION);
+        }
+        let before = cfg.clone();
+        cfg.rules.remove(1);
+        cfg.rules.push(prefer(b, 442));
+        db.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON rules
+                BEGIN SELECT RAISE(ABORT, 'interrupted edit'); END;",
+            )
+            .unwrap();
+        assert_eq!(db.save(&cfg), Err(Fault::Storage));
+        assert_eq!(db.load().unwrap(), before);
+        db.db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+        db.db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER keep_other BEFORE DELETE ON rules WHEN OLD.id='{}'
+                BEGIN SELECT RAISE(ABORT, 'unrelated preference'); END;",
+                cfg.rules[0].id
+            ))
+            .unwrap();
+        db.save(&cfg).unwrap();
+        cfg.forbid_forward = true;
+        db.save(&cfg).unwrap();
+        assert_eq!(db.load().unwrap(), cfg);
+        drop(db);
+        let mut db = open();
+        assert_eq!(db.load().unwrap(), cfg);
+        while cfg.rules.pop().is_some() {
+            db.save(&cfg).unwrap();
+        }
+        assert_eq!(version(&db), BASE_VERSION);
+        drop(db);
+        assert_eq!(open().load().unwrap(), cfg);
+    }
+
     #[test]
     fn saved_route_choices_round_trip_and_can_be_removed_offline() {
         let dir = tempfile::tempdir().unwrap();

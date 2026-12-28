@@ -595,7 +595,7 @@ impl Dashboard {
         }
     }
     fn queue_save(&mut self, version: u64, config: Settings, next: Page) -> Reply<()> {
-        Router::compile(&config)?;
+        Router::validate(&config)?;
         if self.pending.is_none() {
             self.client.send(Action::Save(version, config))?;
             self.pending = Some((version, next));

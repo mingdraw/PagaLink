@@ -259,8 +259,8 @@ impl Catalog {
             self.page = 0;
             self.key = None;
         }
-        // The backend rebuilds this index whenever grants, owners or settings
-        // change. Do not reuse row indexes across two different publications.
+        // Grants, owners, profile order or rules invalidate this key.
+        // Unrelated settings can keep the same rows and selection.
         let key = Arc::downgrade(&v.conflicts);
         if self.key.as_ref().is_some_and(|old| old.ptr_eq(&key)) {
             return;
@@ -301,9 +301,14 @@ impl Catalog {
                 }
             }
             Listing::Conflicts => {
+                // Adjacent intersections often have the same VPNs. Only reuse
+                // the label while the owner list and this search are unchanged.
+                let mut previous: &[Uuid] = &[];
+                let mut owner = String::new();
                 for (i, conflict) in v.conflicts.items.iter().enumerate() {
-                    let mut owner = String::new();
-                    if !terms.is_empty() {
+                    if !terms.is_empty() && previous != conflict.owners {
+                        previous = &conflict.owners;
+                        owner.clear();
                         for (id, name) in &owners {
                             if conflict.owners.contains(id) {
                                 owner.push_str(name);
@@ -643,7 +648,56 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Channel, Pattern, Resource, Span, Term};
+    use super::{Arc, Catalog, Channel, Conflict, Entry, Pattern, Resource, Span, Term, View};
+    use pagalink_contracts::Profile;
+
+    #[test]
+    fn conflict_filter_keeps_names_with_their_owners_and_checks_each_row() {
+        let mut view = View::default();
+        let [a, b, c] = ["North", "East", "West"].map(|name| {
+            let mut p = Profile::demo(false);
+            p.alias = name.into();
+            let id = p.id;
+            Arc::make_mut(&mut view.config).profiles.push(p);
+            id
+        });
+        let row = |owners, selected| Conflict {
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            first: 443,
+            last: 443,
+            owners,
+            selected,
+        };
+        Arc::make_mut(&mut view.conflicts).items = vec![
+            row(vec![a, b], None),
+            row(vec![a, b], Some(a)),
+            row(vec![b, c], None),
+            row(vec![a, c], Some(c)),
+            row(vec![a, b], Some(b)),
+        ];
+        let mut catalog = Catalog::default();
+        catalog.show_conflicts();
+        let mut search = |view: &View, query: &str| {
+            catalog.update(view, query.into());
+            catalog
+                .matches
+                .iter()
+                .map(|entry| match *entry {
+                    Entry::Conflict(i) => i,
+                    _ => panic!("expected conflicts"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(&view, "NORTH east"), [0, 1, 4]);
+        assert_eq!(search(&view, "north 已选择"), [1, 3, 4]);
+        assert_eq!(search(&view, "east west"), [2]);
+        assert_eq!(search(&view, ""), [0, 1, 2, 3, 4]);
+        assert_eq!(search(&view, "north"), [0, 1, 3, 4]);
+        Arc::make_mut(&mut view.config).profiles[0].alias = "South".into();
+        view.conflicts = Arc::new((*view.conflicts).clone());
+        assert!(search(&view, "north").is_empty());
+        assert_eq!(search(&view, "south east 待选择"), [0]);
+    }
 
     #[test]
     fn search_combines_partial_text_with_route_semantics() {
