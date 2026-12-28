@@ -56,3 +56,12 @@ debug = 0
 
 [profile.release]
 strip = "symbols"
+
+# Limit code duplication in the routing and transport libraries.
+[profile.release.package.pagalink-core]
+strip = "symbols"
+codegen-units = 1
+
+[profile.release.package.pagalink-transport]
+strip = "symbols"
+codegen-units = 1
