@@ -38,7 +38,7 @@ pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'st
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::connect;
+pub(crate) use mac::{TEMPORARY, connect};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -54,6 +54,7 @@ mod mac {
     const SOCKET: &str = "/Library/PrivilegedHelperTools/app.pagalink.vpn.network.d/network.sock";
     const UNAVAILABLE: &str = "未找到可用的虚拟网卡组件，请从完整且签名有效的 PagaLink.app 启动";
     const REPAIR: &str = "无法连接虚拟网卡组件，请在「连接概览」检查或更新组件";
+    pub(crate) const TEMPORARY: &str = "虚拟网卡组件暂时无法连接，请检查组件是否已就绪";
     const AUTH_FAILED: &str =
         "已取消授权或组件操作未完成，请停用其他 PagaLink 实例的虚拟网卡后重试";
     const DEADLINE: Duration = Duration::from_secs(8);
@@ -161,10 +162,17 @@ trap '/bin/rm -f "$stage/helper"; /bin/rmdir "$stage"' EXIT
     }
 
     pub(crate) async fn connect() -> Result<UnixStream, &'static str> {
+        use std::io::ErrorKind;
         let stream = timeout(DEADLINE, UnixStream::connect(SOCKET))
             .await
-            .map_err(|_| REPAIR)?
-            .map_err(|_| REPAIR)?;
+            .map_err(|_| TEMPORARY)?
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::TimedOut => TEMPORARY,
+                _ => REPAIR,
+            })?;
         if stream.peer_cred().map_err(|_| REPAIR)?.uid() != 0 {
             return Err(REPAIR);
         }

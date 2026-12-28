@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    sync::watch,
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval},
 };
@@ -379,6 +380,7 @@ impl View {
                 Status::Off if self.config.tunnel_enabled => "启动中",
                 Status::Off => "未启用",
                 Status::Authorizing => "正在检查网络",
+                Status::Recovering => "正在恢复虚拟网卡",
                 Status::Running => "已启用  ·  仅 VPN 流量",
                 Status::Full => "已启用  ·  全部流量",
                 Status::Fallback(_) => "已回退到仅 VPN 流量",
@@ -573,6 +575,7 @@ impl View {
 #[derive(Clone)]
 pub struct Client {
     sender: Sender<Action>,
+    sleeping: watch::Sender<bool>,
     wake_tx: Sender<()>,
     wake_rx: Receiver<()>,
     tick_needed: Arc<std::sync::atomic::AtomicBool>,
@@ -593,6 +596,7 @@ impl Client {
         (
             Self {
                 sender,
+                sleeping: watch::channel(false).0,
                 wake_tx,
                 wake_rx,
                 tick_needed: Arc::default(),
@@ -706,6 +710,16 @@ impl Client {
     pub fn send(&self, cmd: Action) -> Result<()> {
         self.sender.try_send(cmd).map_err(|_| Fault::Busy)
     }
+    pub fn system_sleep(&self, sleeping: bool) {
+        // Never queue a wake behind UI work. Even a coalesced sleep/wake
+        // pair (same final value) must trigger a fresh check.
+        self.sleeping.send_modify(|state| {
+            // Fence new dials immediately, even if the worker is busy saving
+            // settings. All sampling and protocol I/O stays on the worker.
+            self.engine.suspend();
+            *state = sleeping;
+        });
+    }
     pub fn quit(&self) {
         self.sender.close();
         self.wake();
@@ -808,8 +822,10 @@ impl Backend {
             ..Default::default()
         };
         let data = Arc::new(RwLock::new(Arc::new(view.clone())));
+        let (sleeping, power) = watch::channel(false);
         let client = Client {
             sender,
+            sleeping,
             wake_tx: wake_tx.clone(),
             wake_rx,
             tick_needed: Arc::default(),
@@ -843,7 +859,7 @@ impl Backend {
         let handle = thread::Builder::new()
             .name("pagalink-control".into())
             .spawn(move || {
-                runtime.block_on(worker.run());
+                runtime.block_on(worker.run(power));
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 // AppKit can exit the process inside quit(). Drop the lock and temporary
                 // database before advertising shutdown to the UI, including on Windows.
@@ -949,6 +965,15 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
     }
 }
 
+#[derive(Default)]
+enum Recovery {
+    #[default]
+    Active,
+    Sleeping(Instant),
+    WaitingForLink(Instant),
+    PublishingLink,
+}
+
 struct Worker {
     commands: Receiver<Action>,
     store: Store,
@@ -974,16 +999,62 @@ impl Worker {
             && self.login_checks.is_empty()
             && !self.engine.statuses().values().any(|s| s.phase.active())
     }
-    async fn sample_network(&self, previous: &mut Option<Network>) -> Result<()> {
-        let sample = tokio::task::spawn_blocking(Network::read)
+    async fn network_sample() -> Result<Network> {
+        tokio::task::spawn_blocking(Network::read)
             .await
             .ok()
             .flatten()
-            .ok_or(Fault::Network)?;
+            .ok_or(Fault::Network)
+    }
+    async fn sample_network(&self, previous: &mut Option<Network>) -> Result<()> {
+        let sample = Self::network_sample().await?;
         let local = LocalNetworks::attached(sample.local_interfaces());
         let changed = Network::changed(previous, Some(sample));
         self.engine.set_local_networks(local, changed);
         Ok(())
+    }
+    fn needs_network(&self) -> bool {
+        self.view.config.tunnel_enabled
+            || self
+                .view
+                .config
+                .profiles
+                .iter()
+                .any(|p| !p.protocol.is_demo() && self.view.phase(p.id).active())
+    }
+    async fn resume_if_ready(
+        &mut self,
+        recovery: &mut Recovery,
+        previous: &mut Option<Network>,
+        power: &watch::Receiver<bool>,
+    ) {
+        let Recovery::WaitingForLink(started) = recovery else {
+            return;
+        };
+        let sample = if self.needs_network() {
+            let sample = Self::network_sample().await.ok();
+            // DHCP may not have completed yet. Retry on the existing interface
+            // timer, then defer to each protocol's bounded failure handling.
+            if !sample.as_ref().is_some_and(Network::has_link)
+                && started.elapsed() < Duration::from_secs(15)
+            {
+                return;
+            }
+            sample
+        } else {
+            None
+        };
+        // Serialize the handoff with a new sleep arriving during sampling.
+        let observed = power.borrow();
+        if self.commands.is_closed() || observed.has_changed() {
+            return;
+        }
+        let local = sample
+            .as_ref()
+            .map(|n| LocalNetworks::attached(n.local_interfaces()));
+        *previous = sample;
+        *recovery = Recovery::PublishingLink;
+        self.engine.resume(local);
     }
     fn notice(&mut self, s: impl Into<String>) {
         let next = self.view.notice.as_ref().map_or(1, |(n, _)| n + 1);
@@ -994,7 +1065,7 @@ impl Worker {
             self.notice("旧凭据已停用。系统凭据库尚未完成清理，下次启动时将重试。");
         }
     }
-    async fn run(&mut self) {
+    async fn run(&mut self, mut power: watch::Receiver<bool>) {
         let rx = self.commands.clone();
         let mut engine_events = self.engine.subscribe();
         let timer = |period| {
@@ -1007,6 +1078,7 @@ impl Worker {
         let mut interfaces = timer(Duration::from_secs(3));
         let mut maintenance = timer(Duration::from_secs(60));
         let mut previous = None;
+        let mut recovery = Recovery::Active;
         if !rx.is_closed() && cfg!(target_os = "macos") && !self.view.temporary {
             self.service_jobs.spawn(pagalink_tun::manage_service(
                 pagalink_tun::ServiceAction::Check,
@@ -1028,6 +1100,16 @@ impl Worker {
             let mut poll = false;
             tokio::select! {
                 biased;
+                Ok(())=power.changed()=>{
+                    if rx.is_closed() { break; }
+                    self.tunnel.suspend();
+                    recovery = if *power.borrow_and_update() {
+                        Recovery::Sleeping(Instant::now())
+                    } else {
+                        Recovery::WaitingForLink(Instant::now())
+                    };
+                    self.resume_if_ready(&mut recovery, &mut previous, &power).await;
+                }
                 cmd=rx.recv()=>{
                     let Ok(action) = cmd else { break };
                     // async-channel can still deliver queued commands after close.
@@ -1035,7 +1117,9 @@ impl Worker {
                         last = Some(action);
                         break;
                     }
-                    self.engine.controller_tick();
+                    if self.engine.controller_tick() && matches!(recovery, Recovery::Active) {
+                        self.tunnel.resume();
+                    }
                     let starting = match &action {
                         Action::Start { profile, .. } => Some(*profile),
                         _ => None,
@@ -1097,7 +1181,9 @@ impl Worker {
                     }
                 }
                 _=interfaces.tick()=>{
-                    if self.view.config.profiles.iter().any(|p| !p.protocol.is_demo() && self.view.phase(p.id).active()) {
+                    if matches!(recovery, Recovery::WaitingForLink(_)) {
+                        self.resume_if_ready(&mut recovery, &mut previous, &power).await;
+                    } else if matches!(recovery, Recovery::Active) && self.needs_network() {
                         // Keep the last successful sample on a transient OS read error.
                         let _ = self.sample_network(&mut previous).await;
                     } else {
@@ -1118,9 +1204,29 @@ impl Worker {
                 _=idle_tick.tick()=>poll = true,
             };
             if poll {
-                self.engine.controller_tick();
+                let gap = self.engine.controller_tick();
+                match recovery {
+                    Recovery::Active if gap => self.tunnel.resume(),
+                    // A cancelled sleep or a missing wake event must not
+                    // permanently block the desktop.
+                    Recovery::Sleeping(since)
+                        if gap || since.elapsed() >= Duration::from_secs(15) =>
+                    {
+                        recovery = Recovery::WaitingForLink(Instant::now());
+                        self.resume_if_ready(&mut recovery, &mut previous, &power)
+                            .await;
+                    }
+                    _ => {}
+                }
             }
             self.publish(poll);
+            // The tunnel must read the refreshed LAN exceptions and endpoint
+            // set, even when the machine kept the same IP through sleep.
+            if matches!(recovery, Recovery::PublishingLink) && !power.has_changed().unwrap_or(true)
+            {
+                self.tunnel.resume();
+                recovery = Recovery::Active;
+            }
         }
         // Drain any last session update before the engine revokes its slots.
         self.publish(false);

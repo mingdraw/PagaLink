@@ -166,6 +166,7 @@ struct Slot {
     pending_resume: Option<Secret>,
     saved_session: Option<SessionUpdate>,
     allow_save: bool,
+    credentials_revoked: bool,
     status: ProfileStatus,
     mux: Option<Mux>,
     cancel: CancellationToken,
@@ -186,6 +187,7 @@ impl Slot {
             pending_resume: None,
             saved_session: None,
             allow_save: false,
+            credentials_revoked: false,
             status: ProfileStatus::new(id, 0),
             mux: None,
             cancel,
@@ -243,11 +245,16 @@ impl Slot {
         };
         self.status.error = None;
     }
-    fn request_refresh(&mut self, routes: &[Resource]) -> Result<()> {
+    fn request_refresh(&mut self, routes: &[Resource], suspended: bool) -> Result<()> {
         self.status.phase = Phase::Preparing;
         self.idle.pause();
         self.nodes.cancel_pending();
         self.refresh_epoch = self.refresh_epoch.checked_add(1).ok_or(Fault::Protocol)?;
+        // Keep the prior ownership snapshot but don't dispatch new network
+        // work until the controller has sampled the link after wake.
+        if suspended {
+            return Ok(());
+        }
         self.mux.as_ref().ok_or(Fault::ProfileOffline)?.out.send(
             if std::mem::take(&mut self.routes_dirty) {
                 Message::UpdateRoutes {
@@ -304,6 +311,7 @@ struct State {
     profiles: HashMap<Uuid, Profile>,
     idle_targets: HashMap<Uuid, IdleTarget>,
     shutting_down: bool,
+    suspended: bool,
     controller_tick: Option<SystemTime>,
 }
 impl State {
@@ -380,8 +388,17 @@ impl State {
             // During login the child cannot consume Refresh yet. Discard its
             // first publication and start a new read once it enters work().
             match slot.status.phase {
-                Phase::Ready | Phase::Preparing if slot.status.snapshot.is_some() => {
-                    let _ = slot.request_refresh(self.router.manual_routes(id));
+                // A nonzero epoch also covers a first publication that was
+                // fenced before the initial snapshot could be accepted.
+                Phase::Ready | Phase::Preparing
+                    if slot.status.snapshot.is_some() || slot.refresh_epoch != 0 =>
+                {
+                    if slot
+                        .request_refresh(self.router.manual_routes(id), self.suspended)
+                        .is_err()
+                    {
+                        slot.cancel.cancel();
+                    }
                 }
                 Phase::Starting | Phase::Authenticating | Phase::Waiting | Phase::Preparing => {
                     slot.refresh_after_login = true;
@@ -391,11 +408,14 @@ impl State {
         }
     }
 
-    fn controller_late(&self, now: SystemTime) -> bool {
+    fn clock_gap(&self, now: SystemTime) -> bool {
         self.controller_tick.is_some_and(|previous| {
             now.duration_since(previous)
                 .map_or(true, |gap| gap > Duration::from_secs(10))
         })
+    }
+    fn controller_late(&self, now: SystemTime) -> bool {
+        self.suspended || self.clock_gap(now)
     }
 }
 #[derive(Clone)]
@@ -511,6 +531,7 @@ impl Engine {
             profiles: previous,
             idle_targets,
             router: old_router,
+            suspended,
             ..
         } = &mut *state;
         for (id, slot) in sessions.iter().filter(|(_, s)| s.status.phase.active()) {
@@ -554,7 +575,7 @@ impl Engine {
                         .allows_if(t, |r| !r.manual() || manual.contains(r))
                 });
             }
-            if slot.request_refresh(routes).is_err() {
+            if slot.request_refresh(routes, *suspended).is_err() {
                 slot.cancel.cancel();
             }
         }
@@ -579,6 +600,8 @@ impl Engine {
         if let Some(slot) = self.state.lock().unwrap().sessions.get_mut(&profile) {
             slot.allow_save = false;
             slot.saved_session = None;
+            slot.credentials_revoked = true;
+            slot.pending_resume = None;
         }
     }
 
@@ -644,18 +667,19 @@ impl Engine {
         }
     }
     fn scoped<T>(&self, id: SessionId, action: impl FnOnce(&mut Slot) -> Result<T>) -> Result<T> {
-        self.with_policy(id, |slot, _, _| action(slot))
+        self.with_policy(id, |slot, _, _, _| action(slot))
     }
     fn with_policy<T>(
         &self,
         id: SessionId,
-        action: impl FnOnce(&mut Slot, &[Resource], Option<&IdleTarget>) -> Result<T>,
+        action: impl FnOnce(&mut Slot, &[Resource], Option<&IdleTarget>, bool) -> Result<T>,
     ) -> Result<T> {
         let mut state = self.state.lock().unwrap();
         let State {
             sessions,
             router,
             idle_targets,
+            suspended,
             ..
         } = &mut *state;
         let slot = sessions
@@ -666,6 +690,7 @@ impl Engine {
             slot,
             router.manual_routes(id.profile),
             idle_targets.get(&id.profile),
+            *suspended,
         )
     }
     pub fn answer(&self, id: SessionId, challenge: Uuid, value: Secret) -> Result<()> {
@@ -869,17 +894,39 @@ impl Engine {
             .map_err(|_| Fault::Timeout)?
     }
     pub fn refresh(&self, id: SessionId) -> Result<()> {
-        self.with_policy(id, |s, routes, _| {
+        self.with_policy(id, |s, routes, _, suspended| {
             if s.status.phase != Phase::Ready {
                 return Err(Fault::ProfileOffline);
             }
-            s.request_refresh(routes)
+            s.request_refresh(routes, suspended)
         })?;
         self.notify_change();
         Ok(())
     }
     pub fn network_changed(&self) {
         self.state.lock().unwrap().network_changed();
+        self.notify_change();
+    }
+    /// Keep healthy sessions and established streams alive. Hold new traffic
+    /// and invalidate in-flight reviews until the controller samples the link.
+    pub fn suspend(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.suspended {
+            return;
+        }
+        state.suspended = true;
+        state.network_changed();
+        drop(state);
+        self.notify_change();
+    }
+    pub fn resume(&self, local: Option<LocalNetworks>) {
+        let mut state = self.state.lock().unwrap();
+        // A missing first sample cannot carry a LAN exception to a new link.
+        state.local = local.unwrap_or_default();
+        state.suspended = false;
+        state.controller_tick = Some(SystemTime::now());
+        state.network_changed();
+        drop(state);
         self.notify_change();
     }
     pub fn local_networks(&self) -> LocalNetworks {
@@ -901,12 +948,13 @@ impl Engine {
     }
     /// Wall clock gaps also cover sleep on systems whose Instant pauses during suspend.
     /// Pause every ready slot under the same lock used by new opens.
-    pub fn controller_tick(&self) {
+    pub fn controller_tick(&self) -> bool {
         let late = {
             let mut state = self.state.lock().unwrap();
             let now = SystemTime::now();
-            let late = state.controller_late(now);
-            if late {
+            let late = state.clock_gap(now);
+            if late && !state.suspended {
+                state.local = LocalNetworks::default();
                 state.network_changed();
             }
             state.controller_tick = Some(now);
@@ -915,6 +963,7 @@ impl Engine {
         if late {
             self.notify_change();
         }
+        late
     }
 
     /// Start a one-shot child with only the configured gateway. This never
@@ -1338,7 +1387,7 @@ impl Engine {
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
         let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
-        let init = self.with_policy(id, |_, routes, _| {
+        let init = self.with_policy(id, |_, routes, _, _| {
             Ok(if routes.is_empty() {
                 Message::Init(cfg.clone())
             } else {
@@ -1357,32 +1406,31 @@ impl Engine {
         let out = Outbox::start(ipc, stdin);
         let mut input = FrameReader::new(ipc, stdout);
         let mux = Mux::new(out.clone());
-        let setup = self.scoped(id, |s| {
-            if cancel.is_cancelled() {
-                return Err(Fault::Cancelled);
-            }
-            let interactive = self.certificate_prompts
-                && !cfg.protocol.is_demo()
-                && cfg.certificate.is_none()
-                && s.status.attempts == 0;
-            s.mux = Some(mux.clone());
-            s.status.pid = pid;
-            s.status.plugin_version = Some(PluginBuild {
-                version: plugin.version,
-                ipc: ipc.version(),
-            });
-            out.send(if let Some(material) = s.pending_resume.take() {
-                Message::ResumeLogin {
-                    material,
-                    password,
-                    review: interactive,
-                }
-            } else if interactive {
-                Message::AuthenticateWithReview(password)
-            } else {
-                Message::Authenticate(password)
+        let setup = self
+            .with_login_slot(id, cancel, |s| {
+                let interactive = self.certificate_prompts
+                    && !cfg.protocol.is_demo()
+                    && cfg.certificate.is_none()
+                    && s.status.attempts == 0;
+                s.mux = Some(mux.clone());
+                s.status.pid = pid;
+                s.status.plugin_version = Some(PluginBuild {
+                    version: plugin.version,
+                    ipc: ipc.version(),
+                });
+                out.send(if let Some(material) = s.pending_resume.take() {
+                    Message::ResumeLogin {
+                        material,
+                        password,
+                        review: interactive,
+                    }
+                } else if interactive {
+                    Message::AuthenticateWithReview(password)
+                } else {
+                    Message::Authenticate(password)
+                })
             })
-        });
+            .await;
         if let Err(error) = setup {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -1390,6 +1438,7 @@ impl Engine {
         }
         self.notify_change();
         let mut last = Instant::now();
+        let mut checked = last;
         let mut timer = interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         timer.tick().await;
@@ -1398,9 +1447,17 @@ impl Engine {
                 biased;
                 _=cancel.cancelled()=>break Err(Fault::Cancelled),
                 _=timer.tick()=>{
-                    if last.elapsed()>Duration::from_secs(12) {break Err(Fault::ProcessLost);}
+                    let now = Instant::now();
+                    // On platforms where Instant advances in sleep, the
+                    // supervisor and child were both unable to exchange pings.
+                    if now.duration_since(checked)>Duration::from_secs(10) {
+                        last=now;
+                    } else if now.duration_since(last)>Duration::from_secs(12) {
+                        break Err(Fault::ProcessLost);
+                    }
+                    checked=now;
                     if out.send(Message::Ping).is_err() {break Err(Fault::ProcessLost);}
-                    if *ready { self.tick_idle(id, Instant::now()); }
+                    if *ready { self.tick_idle(id, now); }
                 },
                 msg=input.recv()=>{
                     let msg=match msg {
@@ -1499,7 +1556,7 @@ impl Engine {
                 return Err(Fault::Protocol);
             }
         }
-        self.with_policy(id, |s, routes, idle| {
+        self.with_policy(id, |s, routes, idle, suspended| {
             match msg {
                 Message::DerpRetry(retry)
                     if matches!(s.status.phase, Phase::Ready | Phase::Preparing) =>
@@ -1573,8 +1630,8 @@ impl Engine {
                     if !matches!(s.status.phase, Phase::Preparing | Phase::Ready) {
                         return Err(Fault::Protocol);
                     }
-                    if std::mem::take(&mut s.refresh_after_login) {
-                        return s.request_refresh(routes);
+                    if std::mem::take(&mut s.refresh_after_login) || suspended {
+                        return s.request_refresh(routes, suspended);
                     }
                     let manual: HashSet<_> = routes.iter().collect();
                     if snapshot.resources.iter().any(|r| {
@@ -2238,6 +2295,31 @@ mod tests {
         engine.stop_saving_session(profile.id);
         publish(7, 3).unwrap();
         assert_eq!(authorization(), Ok(7));
+        // The plugin has accepted this TCP dial, but the client has not yet
+        // seen it. Sleep must win even if the reply is already queued.
+        let mut opening = std::pin::pin!(engine.open(Some(profile.id), target.clone()));
+        tokio::select! {
+            biased;
+            _ = &mut opening => panic!("unexpected dial completion"),
+            _ = std::future::ready(()) => {}
+        }
+        engine
+            .scoped(id, |s| {
+                s.mux
+                    .as_ref()
+                    .unwrap()
+                    .dispatch(s.next_flow, Signal::Opened)
+            })
+            .unwrap();
+        engine.suspend();
+        assert!(matches!(opening.await, Err(Fault::Stale)));
+        publish(8, 3).unwrap();
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        engine.resume(None);
+        publish(9, 3).unwrap();
+        assert_eq!(authorization(), Err(Fault::ProfileOffline));
+        publish(10, 5).unwrap();
+        assert_eq!(authorization(), Ok(10));
         assert!(
             engine.state.lock().unwrap().sessions[&profile.id]
                 .saved_session

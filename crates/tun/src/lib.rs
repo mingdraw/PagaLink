@@ -21,6 +21,7 @@ pub enum Status {
     #[default]
     Off,
     Authorizing,
+    Recovering,
     Running,
     Full,
     Fallback(&'static str),
@@ -35,6 +36,8 @@ pub struct Controller {
     policy: Option<watch::Sender<dns::Policy>>,
     #[cfg(target_os = "macos")]
     retry_full: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(target_os = "macos")]
+    power: Option<watch::Sender<macos::Power>>,
 }
 
 impl Controller {
@@ -55,7 +58,9 @@ impl Controller {
         match &mut self.state {
             Some(rx) => {
                 if rx.changed().await.is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    // The task has already published its final result. The
+                    // controller remains stopped until an explicit restart.
+                    std::future::pending().await
                 }
             }
             None => std::future::pending().await,
@@ -68,6 +73,7 @@ impl Controller {
         #[cfg(target_os = "macos")]
         {
             self.policy = None;
+            self.power = None;
         }
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -92,11 +98,13 @@ impl Controller {
                 &engine.local_networks(),
             ));
             self.policy = Some(rules);
+            let (power, wake) = watch::channel(macos::Power::Active);
+            self.power = Some(power);
             self.retry_full = Default::default();
             let retry = self.retry_full.clone();
             let engine = engine.clone();
             self.task = Some(tokio::spawn(async move {
-                let result = macos::run(engine, changes, &tx, &retry).await;
+                let result = macos::run(engine, changes, &tx, &retry, wake).await;
                 tx.send_replace(Status::Failed(result.err().unwrap_or("虚拟网卡已停止")));
             }));
         }
@@ -104,6 +112,18 @@ impl Controller {
         {
             let _ = (engine, settings, sessions);
             tx.send_replace(Status::Failed("当前平台仅提供统一 SOCKS5 入口"));
+        }
+    }
+    pub fn suspend(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(tx) = &self.power {
+            tx.send_replace(macos::Power::Sleeping);
+        }
+    }
+    pub fn resume(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(tx) = &self.power {
+            tx.send_replace(macos::Power::Waking(tokio::time::Instant::now()));
         }
     }
     pub fn retry_full(&self) {
@@ -156,5 +176,5 @@ pub async fn test_packets(
     ));
     let (_l, link) = watch::channel(std::sync::Arc::new(forward::Link::default()));
     let (reports, _observations) = tokio::sync::mpsc::channel(1);
-    forward::run(device, engine, rx, link, reports).await
+    forward::run(device, engine, rx, link, reports, Default::default()).await
 }

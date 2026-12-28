@@ -653,6 +653,93 @@ async fn repeated_tcp_outcomes_keep_target_diagnostics_without_per_open_notifica
 }
 
 #[tokio::test]
+async fn t09_sleep_fences_dials_retains_streams_and_never_restarts_a_stopped_vpn() {
+    let lab = Lab::new(false).await;
+    lab.both().await;
+    let before = lab.engine.statuses();
+    let mut peer = lab.socket(1).await;
+    greeting(&mut peer, "B 10.0.0.8:5432\n").await;
+    let db = Target::new(DB, 5432).unwrap();
+    lab.engine.suspend();
+    lab.engine.suspend();
+    lab.engine.controller_tick();
+    for id in [lab.a, lab.b] {
+        let status = lab.engine.status(id).unwrap();
+        assert_eq!(status.phase, Phase::Preparing);
+        assert!(status.snapshot.unwrap().allows(&db));
+        assert_eq!(
+            lab.engine.diagnose(Some(id), &db).authorization,
+            Err(Fault::ProfileOffline)
+        );
+        assert!(matches!(
+            lab.engine.open(Some(id), db.clone()).await,
+            Err(Fault::ProfileOffline)
+        ));
+    }
+    assert!(!lab.engine.unclaimed(&db));
+    assert!(matches!(
+        lab.engine.transparent(db.clone()).await,
+        Err(Fault::ProfileOffline)
+    ));
+    lab.engine.resume(None);
+    for id in [lab.a, lab.b] {
+        let next = lab.phase(id, Phase::Ready).await;
+        assert_eq!(next.id, before[&id].id);
+        assert_eq!(next.pid, before[&id].pid);
+        assert!(next.snapshot.unwrap().refresh_epoch > 0);
+    }
+    echo(&mut peer, "same address, healthy after wake").await;
+    lab.engine.suspend();
+    lab.engine.disconnect(lab.a).await;
+    lab.engine.resume(None);
+    lab.phase(lab.b, Phase::Ready).await;
+    assert_eq!(lab.engine.status(lab.a).unwrap().phase, Phase::Offline);
+    assert!(lab.engine.open(Some(lab.a), db).await.is_err());
+    echo(&mut peer, "still on B").await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn t09_wake_recovers_only_the_broken_channel_and_respects_server_logout() {
+    let lab = Lab::new(false).await;
+    lab.both().await;
+    let a = lab.engine.status(lab.a).unwrap().id;
+    let b = lab.engine.status(lab.b).unwrap().id;
+    let mut peer = lab.socket(1).await;
+    greeting(&mut peer, "B 10.0.0.8:5432\n").await;
+    lab.engine.demo_action(a, DemoAction::DropChannel).unwrap();
+    lab.phase(lab.a, Phase::Reconnecting).await;
+    lab.engine.suspend();
+    // Longer than the first reconnect delay, including the full jitter.
+    sleep(Duration::from_millis(1300)).await;
+    assert_eq!(lab.engine.status(lab.a).unwrap().id, a);
+    assert_eq!(lab.engine.status(lab.a).unwrap().phase, Phase::Reconnecting);
+    lab.engine.resume(None);
+    let reconnected = lab.phase(lab.a, Phase::Ready).await;
+    assert_ne!(reconnected.id, a);
+    assert_eq!(reconnected.attempts, 1);
+    assert_eq!(lab.phase(lab.b, Phase::Ready).await.id, b);
+    echo(&mut peer, "unaffected after A reconnect").await;
+    lab.engine
+        .demo_action(reconnected.id, DemoAction::Kick)
+        .unwrap();
+    lab.engine.demo_action(b, DemoAction::Expire).unwrap();
+    lab.phase(lab.a, Phase::ForcedOffline).await;
+    lab.phase(lab.b, Phase::SessionTimedOut).await;
+    lab.engine.suspend();
+    lab.engine.resume(None);
+    assert_eq!(
+        lab.engine.status(lab.a).unwrap().phase,
+        Phase::ForcedOffline
+    );
+    assert_eq!(
+        lab.engine.status(lab.b).unwrap().phase,
+        Phase::SessionTimedOut
+    );
+    lab.finish().await;
+}
+
+#[tokio::test]
 async fn t09_multiple_network_changes_await_latest_health_confirmation() {
     let lab = Lab::new(false).await;
     lab.both().await;

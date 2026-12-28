@@ -22,6 +22,41 @@ fn retryable(protocol: Protocol, ready: bool, attempts: u8, error: Fault) -> boo
 }
 
 impl Engine {
+    // Sleeping can race with a blocking vault read or with plugin startup.
+    // Check the power state and commit the result under the same session lock.
+    pub(super) async fn with_login_slot<T>(
+        &self,
+        id: SessionId,
+        cancel: &CancellationToken,
+        action: impl FnOnce(&mut Slot) -> Result<T>,
+    ) -> Result<T> {
+        let mut changes = self.subscribe();
+        loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if cancel.is_cancelled() {
+                    return Err(Fault::Cancelled);
+                }
+                if !state.suspended {
+                    let slot = state
+                        .sessions
+                        .get_mut(&id.profile)
+                        .filter(|s| s.status.id == id && !s.cancel.is_cancelled())
+                        .ok_or(Fault::Stale)?;
+                    if slot.credentials_revoked {
+                        return Err(Fault::Reauthenticate);
+                    }
+                    return action(slot);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Fault::Cancelled),
+                change = changes.changed() => change.map_err(|_| Fault::Cancelled)?,
+            }
+        }
+    }
+
     pub(super) async fn reconnect(
         &self,
         id: SessionId,
@@ -58,6 +93,9 @@ impl Engine {
             _ = cancel.cancelled() => return Err(Fault::Cancelled),
             _ = sleep(delay) => {}
         }
+        // A channel may drop just as the machine goes to sleep. Don't spend
+        // the next attempt or read login material before the link is back.
+        self.with_login_slot(id, cancel, |_| Ok(())).await?;
         let (password, resume) = if cfg.protocol.is_demo() {
             (Secret::new(""), None)
         } else {
@@ -70,11 +108,12 @@ impl Engine {
             }
         };
         let next = self.id(cfg.id);
-        self.scoped(id, |slot| {
+        self.with_login_slot(id, cancel, |slot| {
             slot.pending_resume = resume;
             slot.status = ProfileStatus::new(next, attempt + 1);
             Ok(())
-        })?;
+        })
+        .await?;
         self.notify_change();
         Ok((next, password))
     }

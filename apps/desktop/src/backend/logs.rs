@@ -202,6 +202,7 @@ fn tunnel(status: pagalink_tun::Status) -> &'static str {
     match status {
         Off => "停用",
         Authorizing => "启动中",
+        Recovering => "唤醒后恢复中",
         Running => "仅 VPN 流量",
         Full => "全部流量",
         Failed(_) => "启动失败",

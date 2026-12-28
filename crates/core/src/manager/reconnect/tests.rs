@@ -184,6 +184,65 @@ async fn explicit_ends_and_rejections_never_touch_saved_passwords() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sleep_during_vault_read_holds_generation_until_resume() {
+    let (engine, mut profile, id, cancel) = fixture();
+    let probe = engine.clone();
+    let read = Arc::new(tokio::sync::Notify::new());
+    let signal = read.clone();
+    let engine = engine.with_password_source(Arc::new(move |_| {
+        probe.suspend();
+        signal.notify_one();
+        Ok(Secret::new("fixture"))
+    }));
+    let mut attempt = std::pin::pin!(engine.reconnect(id, &mut profile, true, REFRESH, &cancel));
+    tokio::select! {
+        _ = &mut attempt => panic!("reconnected during sleep"),
+        _ = read.notified() => {}
+    }
+    assert!(
+        timeout(Duration::from_secs(60), &mut attempt)
+            .await
+            .is_err()
+    );
+    assert_eq!(engine.status(id.profile).unwrap().id, id);
+    engine.resume(None);
+    let (next, _) = attempt.await.unwrap();
+    assert_ne!(next, id);
+    assert_eq!(engine.status(id.profile).unwrap().attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forgetting_before_first_authentication_also_cancels_a_parked_login() {
+    let (engine, _, id, cancel) = fixture();
+    engine.suspend();
+    let mut setup = std::pin::pin!(engine.with_login_slot(id, &cancel, |_| -> Result<()> {
+        panic!("forgotten password submitted")
+    }));
+    assert!(timeout(Duration::from_secs(1), &mut setup).await.is_err());
+    engine.stop_saving_session(id.profile);
+    engine.resume(None);
+    assert_eq!(setup.await, Err(Fault::Reauthenticate));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forgetting_credentials_during_vault_read_discards_the_read() {
+    let (engine, mut profile, id, cancel) = fixture();
+    let probe = engine.clone();
+    let engine = engine.with_password_source(Arc::new(move |owner| {
+        probe.stop_saving_session(owner);
+        Ok(Secret::new("stale fixture"))
+    }));
+    assert_eq!(
+        engine
+            .reconnect(id, &mut profile, true, REFRESH, &cancel)
+            .await
+            .err(),
+        Some(Fault::Reauthenticate)
+    );
+    assert_eq!(engine.status(id.profile).unwrap().id, id);
+}
+
+#[tokio::test(start_paused = true)]
 async fn disconnect_or_missing_credentials_stop_recovery_before_spawn() {
     let (engine, mut profile, id, cancel) = fixture();
     let engine = engine.with_password_source(Arc::new(|_| Err(Fault::Reauthenticate)));

@@ -26,11 +26,12 @@ use tokio::{
     net::{UnixDatagram, UnixStream, lookup_host},
     process::Command,
     sync::{mpsc, watch},
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 
 const SETUP: &str = "虚拟网卡配置失败，请检查其他 VPN 或代理的路由冲突";
 const IO: &str = "虚拟网卡已停止，系统通道已关闭";
+const NO_EXIT: &str = "未找到原有的系统出口，请检查网络后重试";
 const DNS: &str = "无法设置 VPN 域名解析，已停止虚拟网卡";
 const ROUTES: &str = "系统未能应用 VPN 分流路由，已停止虚拟网卡";
 const FALLBACK: &str = "全流量转发检查未通过，已恢复普通网络的系统路由，仅接管 VPN 流量。";
@@ -122,7 +123,7 @@ async fn original(policy: &Policy, before_setup: bool) -> Result<Link, &'static 
     let v4 = interface(&table4);
     let v6 = interface(&table6.ok_or(SETUP)?);
     if v4.is_none() && v6.is_none() {
-        return Err("未找到原有的系统出口，请检查网络后重试");
+        return Err(NO_EXIT);
     }
     let dns = dns.ok_or(DNS)?;
     let mut link = Link {
@@ -394,36 +395,137 @@ async fn update(stream: &mut UnixStream, domains: &str) -> Result<(), &'static s
         .map_err(|_| DNS)
 }
 
-pub async fn run(
+#[derive(Clone, Copy)]
+pub(super) enum Power {
+    Active,
+    Sleeping,
+    Waking(Instant),
+}
+
+#[derive(Default)]
+struct Repair {
+    wake: Option<Instant>,
+    attempts: u8,
+    fallback: bool,
+    // Applications may retain an answer across a device replacement. Keep
+    // its identity while still checking the current policy on every dial.
+    names: Arc<dns::Names>,
+}
+
+impl Repair {
+    // Only retry an already running, user-enabled tunnel after sleep. Never
+    // retry a setup, peer identity, authorization or route collision error.
+    fn delay(&mut self, state: Status, error: &str, wake: Instant) -> Option<Duration> {
+        if !matches!(
+            error,
+            IO | NO_EXIT | DNS | ROUTES | crate::service::TEMPORARY
+        ) || wake.elapsed() > Duration::from_secs(30)
+        {
+            return None;
+        }
+        match state {
+            Status::Running | Status::Full => self.fallback = false,
+            Status::Fallback(_) => self.fallback = true,
+            Status::Recovering => {}
+            _ => return None,
+        }
+        if self.wake != Some(wake) {
+            self.wake = Some(wake);
+            self.attempts = 0;
+        }
+        if self.attempts >= 3 {
+            return None;
+        }
+        let delay = Duration::from_secs(1 << self.attempts);
+        self.attempts += 1;
+        Some(delay)
+    }
+
+    async fn wait(
+        &mut self,
+        status: &watch::Sender<Status>,
+        power: &mut watch::Receiver<Power>,
+        error: &'static str,
+    ) -> Result<(), &'static str> {
+        let state = *status.borrow();
+        loop {
+            let event = *power.borrow_and_update();
+            match event {
+                Power::Active => return Err(error),
+                Power::Sleeping => {
+                    status.send_replace(Status::Recovering);
+                    power.changed().await.map_err(|_| IO)?;
+                }
+                Power::Waking(wake) => {
+                    let delay = self.delay(state, error, wake).ok_or(error)?;
+                    status.send_replace(Status::Recovering);
+                    tokio::select! {
+                        biased;
+                        // Don't reacquire the device if another sleep arrived.
+                        changed = power.changed() => changed.map_err(|_| IO)?,
+                        _ = sleep(delay) => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn run(
     engine: Engine,
     policy: watch::Receiver<Policy>,
     status: &watch::Sender<Status>,
     retry_full: &tokio::sync::Notify,
+    mut power: watch::Receiver<Power>,
 ) -> Result<(), &'static str> {
-    let mut connection = None;
-    let result = tokio::select! {
-        biased;
-        _ = status.closed() => Ok(()),
-        result = run_session(engine, policy, status, retry_full, &mut connection) => result,
-    };
-    // The packet pump and the local utun descriptor are now dropped. Keep
-    // only the control stream for the helper's cleanup acknowledgment.
-    if let Some(stream) = connection {
-        release(stream, Duration::from_secs(2)).await;
+    let mut repair = Repair::default();
+    loop {
+        let mut connection = None;
+        let result = tokio::select! {
+            biased;
+            _ = status.closed() => Ok(()),
+            result = run_session(engine.clone(), policy.clone(), status, retry_full,
+                &mut connection, &mut power, &repair) => result,
+        };
+        // Never overlap two devices. Wait for the helper to withdraw the
+        // old DNS and routes before making a fresh connection.
+        if let Some(stream) = connection
+            && !release(stream, Duration::from_secs(2)).await
+            && result.is_err()
+        {
+            return Err("无法确认旧虚拟网卡已释放，请检查组件后重新启用");
+        }
+        let Err(error) = result else { return Ok(()) };
+        tokio::select! {
+            biased;
+            _ = status.closed() => return Ok(()),
+            result = repair.wait(status, &mut power, error) => result?,
+        }
     }
-    result
 }
 
-async fn release(mut stream: UnixStream, limit: Duration) {
+async fn release(mut stream: UnixStream, limit: Duration) -> bool {
     // The helper tears down DNS, routes and its own utun before closing its
     // end. A partially received setup response or update ACK can precede EOF.
-    let _ = timeout(limit, async {
-        stream.shutdown().await?;
+    timeout(limit, async {
+        // A dead control link can already have been shut down by the peer.
+        let _ = stream.shutdown().await;
         let mut buf = [0u8; 16];
-        while stream.read(&mut buf).await? != 0 {}
-        Ok::<_, io::Error>(())
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(error) => {
+                    return matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
+                    );
+                }
+            }
+        }
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
 async fn run_session(
@@ -432,6 +534,8 @@ async fn run_session(
     status: &watch::Sender<Status>,
     retry_full: &tokio::sync::Notify,
     connection: &mut Option<UnixStream>,
+    power: &mut watch::Receiver<Power>,
+    repair: &Repair,
 ) -> Result<(), &'static str> {
     let table = output("/usr/sbin/netstat", &["-rn", "-f", "inet"])
         .await
@@ -466,11 +570,18 @@ async fn run_session(
         name,
         plan: Plan::default(),
         domains: None,
-        fallback: false,
+        fallback: repair.fallback,
     };
     let (tx, rx) = watch::channel(Arc::new(link));
     let (reports, mut observations) = mpsc::channel(64);
-    let network = forward::run(device, engine, policy.clone(), rx, reports);
+    let network = forward::run(
+        device,
+        engine,
+        policy.clone(),
+        rx,
+        reports,
+        repair.names.clone(),
+    );
     let control = async {
         let link = tx.borrow().clone();
         status.send_replace(installed.sync(stream, &current, &link, true).await?);
@@ -480,8 +591,32 @@ async fn run_session(
         let mut previous = None;
         let mut ticks = 0u8;
         loop {
+            let sleeping = matches!(*power.borrow(), Power::Sleeping);
             tokio::select! {
-                changed=policy.changed()=>{
+                changed=power.changed()=>{
+                    changed.map_err(|_|IO)?;
+                    // Also park on a coalesced sleep/wake. This invalidates
+                    // old UDP sockets even if the interface number is reused.
+                    let event = *power.borrow_and_update();
+                    let tunnel = tx.borrow().tunnel;
+                    tx.send_replace(Arc::new(Link { tunnel, ..Link::default() }));
+                    if matches!(event, Power::Waking(_)) {
+                        stream.write_u32(u32::MAX).await.map_err(|_|IO)?;
+                        current=policy.borrow_and_update().clone();
+                        let mut next=original(&current,false).await?;
+                        next.tunnel=tunnel;
+                        if power.has_changed().map_err(|_|IO)? {continue;}
+                        let checked = installed.sync(stream,&current,&next,true).await?;
+                        if power.has_changed().map_err(|_|IO)? {continue;}
+                        tx.send_replace(Arc::new(next));
+                        status.send_replace(checked);
+                        health=forward::Health::default();
+                        while observations.try_recv().is_ok() {}
+                        previous=None;
+                        ticks=0;
+                    }
+                }
+                changed=policy.changed(), if !sleeping=>{
                     changed.map_err(|_|IO)?;
                     let next=policy.borrow_and_update().clone();
                     if next.endpoints!=current.endpoints || next.controls!=current.controls || next.local != current.local {
@@ -492,14 +627,14 @@ async fn run_session(
                     health=forward::Health::default();
                     current=next;
                 }
-                Some(sample)=observations.recv()=>{
+                Some(sample)=observations.recv(), if !sleeping=>{
                     if installed.plan.full && health.failed(sample) {
                         installed.fallback=true;
                         let link=tx.borrow().clone();
                         status.send_replace(installed.sync(stream,&current,&link,true).await?);
                     }
                 }
-                _=retry_full.notified()=>{
+                _=retry_full.notified(), if !sleeping=>{
                     if installed.fallback && current.all_traffic {
                         renew(&tx,&current).await?;
                         installed.fallback=false;
@@ -510,6 +645,7 @@ async fn run_session(
                 }
                 _=heartbeat.tick()=>{
                     stream.write_u32(u32::MAX).await.map_err(|_|IO)?;
+                    if sleeping { continue; }
                     let sample=tokio::task::spawn_blocking(pagalink_platform::Network::read).await.ok().flatten();
                     ticks=(ticks+1)%6;
                     if pagalink_platform::Network::changed(&mut previous,sample) || ticks==0 {
@@ -534,6 +670,88 @@ mod tests {
     use nix::sys::socket::{ControlMessage, sendmsg};
     use std::io::IoSlice;
 
+    #[test]
+    fn wake_repair_keeps_cached_addresses_but_not_withdrawn_permissions() {
+        use pagalink_contracts::{Pattern, Protocol};
+        let mut repair = Repair::default();
+        let mut policy = Policy::default();
+        policy.add_resource(Protocol::ATrust, &Pattern::parse("db.corp.test").unwrap());
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02db\x04corp\x04test\x00\x00\x01\x00\x01";
+        let first = repair.names.answer(&policy, query).unwrap();
+        let wake = Instant::now();
+        assert!(repair.delay(Status::Running, IO, wake).is_some());
+        assert!(
+            repair
+                .delay(Status::Recovering, crate::service::TEMPORARY, wake)
+                .is_some()
+        );
+        assert_eq!(repair.names.answer(&policy, query).unwrap(), first);
+        assert!(repair.names.answer(&Policy::default(), query).is_none());
+    }
+
+    #[test]
+    fn wake_repair_is_bounded_and_keeps_fallback_mode() {
+        let mut retry = Repair::default();
+        let wake = Instant::now();
+        for status in [Status::Off, Status::Authorizing, Status::Failed(IO)] {
+            assert_eq!(retry.delay(status, IO, wake), None);
+        }
+        for reason in [CONFLICT, SETUP, "permission denied"] {
+            assert_eq!(retry.delay(Status::Full, reason, wake), None);
+        }
+        assert_eq!(
+            retry.delay(Status::Running, IO, wake - Duration::from_secs(31)),
+            None
+        );
+        assert_eq!(
+            retry.delay(Status::Fallback(FALLBACK), IO, wake),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            retry.delay(Status::Recovering, NO_EXIT, wake),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry.delay(Status::Recovering, DNS, wake),
+            Some(Duration::from_secs(4))
+        );
+        assert!(retry.fallback);
+        assert_eq!(retry.delay(Status::Recovering, ROUTES, wake), None);
+        assert_eq!(
+            retry.delay(Status::Full, IO, wake + Duration::from_millis(1)),
+            Some(Duration::from_secs(1))
+        );
+        assert!(!retry.fallback);
+    }
+
+    #[tokio::test]
+    async fn another_sleep_pauses_repair_and_stop_cancels_it() {
+        let (status, mut state) = watch::channel(Status::Running);
+        let (power, mut signals) = watch::channel(Power::Active);
+        let mut retry = Repair::default();
+        assert_eq!(retry.wait(&status, &mut signals, IO).await, Err(IO));
+        power.send_replace(Power::Sleeping);
+        let worker = tokio::spawn(async move {
+            tokio::select! {
+                _ = status.closed() => true,
+                _ = retry.wait(&status, &mut signals, IO) => false,
+            }
+        });
+        state.changed().await.unwrap();
+        assert_eq!(*state.borrow_and_update(), Status::Recovering);
+        power.send_replace(Power::Waking(Instant::now()));
+        state.changed().await.unwrap();
+        power.send_replace(Power::Sleeping);
+        state.changed().await.unwrap();
+        drop(state);
+        assert!(
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn stop_waits_for_helper_cleanup_even_with_a_pending_ack() {
         let (client, mut helper) = UnixStream::pair().unwrap();
@@ -542,10 +760,11 @@ mod tests {
             state: Some(state),
             task: Some(tokio::spawn(async move {
                 tx.closed().await;
-                release(client, Duration::from_secs(2)).await;
+                assert!(release(client, Duration::from_secs(2)).await);
             })),
             policy: None,
             retry_full: Default::default(),
+            power: None,
         };
         let stop = tokio::spawn(async move {
             controller.stop().await;
@@ -576,12 +795,14 @@ mod tests {
     #[tokio::test]
     async fn stalled_helper_cannot_hold_up_termination() {
         let (client, _helper) = UnixStream::pair().unwrap();
-        timeout(
-            Duration::from_secs(1),
-            release(client, Duration::from_millis(15)),
-        )
-        .await
-        .unwrap();
+        assert!(
+            !timeout(
+                Duration::from_secs(1),
+                release(client, Duration::from_millis(15)),
+            )
+            .await
+            .unwrap()
+        );
     }
 
     #[test]

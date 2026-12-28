@@ -823,6 +823,10 @@ pub fn run() -> pagalink_contracts::Result<()> {
     app.on_reopen(move |cx| show(cx, reopened.clone(), pending.clone(), Destination::Main));
     app.run(move |cx| {
         gpui_kit::init(cx);
+        let power = client.clone();
+        cx.on_system_sleep(move |_| power.system_sleep(true)).detach();
+        let power = client.clone();
+        cx.on_system_wake(move |_| power.system_sleep(false)).detach();
         let mut tray = Tray::new(&client, &cx.svg_renderer());
         let tray_online = tray.as_ref().map(Tray::availability).unwrap_or_default();
         let can_hide = tray_online.clone();
@@ -889,6 +893,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
             let mut checked = false;
             let mut reported = false;
             let mut close_started = false;
+            let mut slept = false;
             let mut reopened = false;
             let mut verifying = false;
             let mut live_before = Vec::new();
@@ -937,10 +942,19 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         live_before.extend(view.sessions.values().map(|s| (s.id,s.pid)));
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                         close_started = true;
-                    } else if verify_reopen && close_started && !reopened && cx.windows().is_empty() {
+                        // Drive the same wake path while tray-hidden, without
+                        // actually suspending the computer or touching utun.
+                        client.system_sleep(true);
+                    } else if verify_reopen && close_started && !slept && cx.windows().is_empty()
+                        && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Preparing && s.snapshot.is_some()) {
+                        slept = true;
+                        client.system_sleep(false);
+                    } else if verify_reopen && slept && !reopened && cx.windows().is_empty()
+                        && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Ready && s.snapshot.as_ref().is_some_and(|snap|snap.refresh_epoch>0)) {
                         reopened = true;
                         #[cfg(target_os="macos")]
                         assert!(tray.as_ref().is_some_and(Tray::vpn_badge_visible), "missing live VPN tray indicator");
+                        println!("Tray-hidden sleep and wake revalidated both demo sessions");
                         show(cx, client.clone(), opening.clone(), Destination::Main);
                         let _ = client.send(Action::ReadPluginVersions);
                     } else if let Some(destination) = reveal {

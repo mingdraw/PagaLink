@@ -35,6 +35,13 @@ impl View {
     }
 
     pub(crate) fn phase_label(&self, id: Uuid) -> &'static str {
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.phase == Phase::Preparing && s.snapshot.is_some())
+        {
+            return "正在复核";
+        }
         if let Some(s) = self.sessions.get(&id)
             && s.phase == Phase::Waiting
             && let Some(q) = &s.challenge

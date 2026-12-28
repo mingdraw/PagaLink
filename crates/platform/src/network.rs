@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, net::IpAddr, num::NonZeroU32};
 pub struct Network {
     links: BTreeSet<(Option<u32>, IpAddr)>,
     lan: BTreeSet<(Ipv4Net, NonZeroU32)>,
+    has_link: bool,
 }
 
 impl Network {
@@ -16,6 +17,7 @@ impl Network {
     fn from_links(interfaces: Vec<Interface>) -> Self {
         let mut links = BTreeSet::new();
         let mut lan = BTreeSet::new();
+        let mut has_link = false;
         for link in interfaces.into_iter()
             .filter(|link| link.is_oper_up() && !link.is_loopback() && !link.is_link_local())
             // Bringing up our own temporary interface must not invalidate
@@ -25,16 +27,26 @@ impl Network {
                    && !matches!(link.ip(), IpAddr::V6(ip) if ip.segments()==[0xfd7a,0x7061,0x6761,0x6c69,0,0,0,1]))
         {
             links.insert((link.index, link.ip()));
+            // Another VPN's utun can remain up while Wi-Fi is still waiting
+            // for DHCP. Keep tracking it for changes, not as a wake signal.
+            has_link |= !cfg!(target_os = "macos") || pagalink_underlay::physical(&link);
             if let Some(net) = pagalink_underlay::ipv4(&link)
                 && let Some(index) = link.index.and_then(NonZeroU32::new)
             {
                 lan.insert((net, index));
             }
         }
-        Self { links, lan }
+        Self {
+            links,
+            lan,
+            has_link,
+        }
     }
     pub fn local_interfaces(&self) -> impl Iterator<Item = (Ipv4Net, NonZeroU32)> + '_ {
         self.lan.iter().copied()
+    }
+    pub fn has_link(&self) -> bool {
+        self.has_link
     }
     pub fn changed(last: &mut Option<Self>, next: Option<Self>) -> bool {
         let Some(next) = next else { return false };
@@ -52,8 +64,11 @@ mod tests {
         let active = || Network {
             links: [(Some(1), IpAddr::from([192, 0, 2, 1]))].into(),
             lan: BTreeSet::new(),
+            has_link: true,
         };
         let mut last = None;
+        assert!(active().has_link());
+        assert!(!Network::from_links(vec![]).has_link());
         assert!(!Network::changed(&mut last, Some(active())));
         assert!(!Network::changed(&mut last, None));
         assert!(!Network::changed(&mut last, Some(active())));
@@ -84,6 +99,9 @@ mod tests {
             #[cfg(windows)]
             adapter_name: String::new(),
         };
+        assert!(Network::from_links(vec![nic("en0", 24)]).has_link());
+        #[cfg(target_os = "macos")]
+        assert!(!Network::from_links(vec![nic("utun3", 24)]).has_link());
         let mut point = nic("en1", 19);
         point.is_p2p = true;
         let mut down = nic("en2", 18);

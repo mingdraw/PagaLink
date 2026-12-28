@@ -26,6 +26,62 @@ fn a_captured_lan_port_cannot_fall_through_to_the_default_interface() {
     );
 }
 
+#[tokio::test]
+async fn direct_transfer_pauses_until_the_original_exit_is_revalidated() {
+    let tunnel = NonZeroU32::new(12);
+    let original = Arc::new(Link {
+        tunnel,
+        v4: NonZeroU32::new(8),
+        ..Default::default()
+    });
+    let addr: SocketAddr = "192.0.2.8:443".parse().unwrap();
+    for index in [8, 9] {
+        let (updates, link) = watch::channel(original.clone());
+        let router = Router {
+            engine: Engine::new(&Settings::default()).unwrap(),
+            names: Default::default(),
+            rules: watch::channel(Policy::default()).1,
+            link,
+            reports: mpsc::channel(1).0,
+        };
+        let (send, received) = tokio::sync::oneshot::channel();
+        let mut relay = std::pin::pin!(router.relay_direct(&original, addr.into(), async {
+            received.await.unwrap();
+            Ok((1, 0))
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut relay => panic!("completed before transfer"),
+            _ = std::future::ready(()) => {}
+        }
+        updates.send_replace(Arc::new(Link {
+            tunnel,
+            ..Default::default()
+        }));
+        assert!(router.upstream(addr, &[]).is_none());
+        send.send(()).unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut relay => panic!("polled transfer while suspended"),
+            _ = std::future::ready(()) => {}
+        }
+        updates.send_replace(Arc::new(Link {
+            tunnel,
+            v4: NonZeroU32::new(index),
+            ..Default::default()
+        }));
+        let outcome = timeout(Duration::from_secs(1), relay).await.unwrap();
+        if index == 8 {
+            outcome.unwrap();
+        } else {
+            assert_eq!(
+                outcome.unwrap_err().kind(),
+                io::ErrorKind::NetworkUnreachable
+            );
+        }
+    }
+}
+
 impl Link {
     // Translate only the final syscall address, after routing decisions,
     // loop prevention and interface binding have used the intended IP.
@@ -69,7 +125,7 @@ async fn ordinary_traffic(v6: bool) {
     ));
     let (_link, links) = watch::channel(Arc::new(link));
     let (tx, mut health) = mpsc::channel(8);
-    let pump = run(app, engine, rx, links, tx);
+    let pump = run(app, engine, rx, links, tx, Default::default());
     let addr = if v6 { "[::1]:0" } else { "127.0.0.1:0" };
     let web = tokio::net::TcpListener::bind(addr).await.unwrap();
     let echo = UdpSocket::bind(addr).await.unwrap();

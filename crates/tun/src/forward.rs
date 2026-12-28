@@ -104,6 +104,23 @@ impl Upstream {
     }
 }
 impl Link {
+    // A running device without a verified exit is parked across a power
+    // transition. Even a scoped resolver or a LAN route must wait.
+    fn parked(&self) -> bool {
+        self.tunnel.is_some() && self.v4.is_none() && self.v6.is_none()
+    }
+
+    fn interface(&self, route: Upstream) -> Option<NonZeroU32> {
+        route
+            .interface
+            .or(if route.addr.is_ipv4() {
+                self.v4
+            } else {
+                self.v6
+            })
+            .filter(|index| Some(*index) != self.tunnel)
+    }
+
     // Exercise the same OS interface options as forwarding, without
     // connecting to any remote host or opening a listening port.
     pub fn check_bindings(&self) -> io::Result<()> {
@@ -149,6 +166,9 @@ impl Link {
     }
 
     fn bind(&self, socket: SockRef<'_>, route: Upstream) -> io::Result<()> {
+        if self.parked() {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
         // IP_BOUND_IF / IPV6_BOUND_IF keeps the proxy's own connections on
         // the previous scoped route. Never fall through to the unbound socket.
         let dst = route.addr;
@@ -162,10 +182,8 @@ impl Link {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let index = route
-            .interface
-            .or(if dst.is_ipv4() { self.v4 } else { self.v6 })
-            .filter(|index| Some(*index) != self.tunnel)
+        let index = self
+            .interface(route)
             .ok_or(io::ErrorKind::NetworkUnreachable)?;
         if dst.is_ipv4() {
             socket.bind_device_by_index_v4(Some(index))
@@ -239,20 +257,54 @@ fn target(dst: SocketAddr) -> Option<Target> {
 }
 
 impl Router {
-    fn udp_direct(&self, dst: SocketAddr) -> bool {
-        if virtual_ip(dst.ip()) {
+    fn direct_allowed(&self, link: &Link, dst: SocketAddr) -> bool {
+        if link.parked() || virtual_ip(dst.ip()) {
             return false;
         }
-        self.link.borrow().bypass.contains(&dst)
+        link.bypass.contains(&dst)
             || dst.is_ipv6()
             || target(dst).is_some_and(|t| self.engine.unclaimed(&t))
     }
 
+    // Retain the transfer future (including partially written buffers) while
+    // checking the exit. A socket bound to the wrong interface is closed,
+    // never redialed. VPN streams have their own independent authorization.
+    async fn relay_direct(
+        &self,
+        original: &Arc<Link>,
+        route: Upstream,
+        transfer: impl Future<Output = io::Result<(u64, u64)>>,
+    ) -> io::Result<()> {
+        let mut links = self.link.clone();
+        let mut transfer = std::pin::pin!(transfer);
+        loop {
+            let link = links.borrow_and_update().clone();
+            if !link.parked() && !Arc::ptr_eq(original, &link) {
+                let interface = Upstream::ordinary(route.addr, &self.rules.borrow())
+                    .and_then(|upstream| link.interface(upstream));
+                if interface.is_none()
+                    || interface != original.interface(route)
+                    || !self.direct_allowed(&link, route.addr)
+                {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+            }
+            tokio::select! {
+                biased;
+                changed = links.changed() => changed.map_err(io::Error::other)?,
+                done = &mut transfer, if !link.parked() => return done.map(|_| ()),
+            }
+        }
+    }
+
     async fn connect(&self, mut local: TcpStream, dst: SocketAddr) -> io::Result<()> {
+        let link = self.link.borrow().clone();
+        if link.parked() {
+            return Ok(());
+        }
         if dst.port() == 53 && (dst.ip() == RESOLVER || !virtual_ip(dst.ip())) {
             return self.tcp_dns(local, dst).await;
         }
-        let link = self.link.borrow().clone();
         if virtual_ip(dst.ip()) {
             // Do not reconnect a cached virtual IP to an unrelated public
             // address when the route or session has since been withdrawn.
@@ -295,23 +347,27 @@ impl Router {
             let _ = self.reports.try_send((dst.ip(), reached));
         }
         let mut remote = direct?;
-        copy_bidirectional(&mut local, &mut remote).await?;
-        Ok(())
+        self.relay_direct(&link, upstream, copy_bidirectional(&mut local, &mut remote))
+            .await
     }
 
     fn upstream(&self, dst: SocketAddr, query: &[u8]) -> Option<Upstream> {
+        let link = self.link.borrow();
+        if link.parked() {
+            return None;
+        }
         if dst.port() == 53 {
             let (name, _, _) = dns::question(query)?;
             let gateway = self.rules.borrow().is_gateway(&name);
             // Only unmatched questions on our own resolver or gateway
             // bootstrap can reach this branch. A private IP grant covering
             // the original DNS server must not break unrelated lookups.
-            if let Some(route) = self.link.borrow().dns_upstream(dst, &name, gateway) {
+            if let Some(route) = link.dns_upstream(dst, &name, gateway) {
                 return Some(route);
             }
         }
         // Port 53 cannot be a direct fallback for an owned DNS server IP.
-        self.udp_direct(dst)
+        self.direct_allowed(&link, dst)
             .then(|| Upstream::ordinary(dst, &self.rules.borrow()))
             .flatten()
     }
@@ -390,6 +446,7 @@ impl Router {
             tokio::select! {
                 request=input.next()=>{
                     let Some((buf,src,dst))=request else {return Err(io::ErrorKind::BrokenPipe.into())};
+                    if links.has_changed().unwrap_or(true) {continue;}
                     if dst.port()==53 {
                         let local = self.names.answer(&self.rules.borrow(),&buf);
                         if let Some(answer)=local {
@@ -431,11 +488,14 @@ impl Router {
                         key
                     });
                 },
-                Some(msg)=rx.recv()=>{output.send(msg).await?;},
+                Some(msg)=rx.recv()=>{
+                    if !links.has_changed().unwrap_or(true) {output.send(msg).await?;}
+                },
                 changed=links.changed()=>{
                     changed.map_err(io::Error::other)?;
                     peers.clear();
                     tasks.shutdown().await;
+                    while rx.try_recv().is_ok() {}
                 }
                 Some(result)=tasks.join_next()=>{
                     let key=result.map_err(io::Error::other)?;
@@ -694,10 +754,11 @@ pub async fn run(
     rules: watch::Receiver<Policy>,
     link: watch::Receiver<Arc<Link>>,
     reports: mpsc::Sender<Observation>,
+    names: Arc<Names>,
 ) -> io::Result<()> {
     let router = Router {
         engine,
-        names: Arc::new(Names::default()),
+        names,
         rules,
         link,
         reports,

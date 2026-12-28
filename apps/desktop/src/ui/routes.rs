@@ -389,6 +389,7 @@ impl Dashboard {
             Status::Off if enabled => ("启动中", c.warn),
             Status::Off => ("未启用", c.sub),
             Status::Authorizing => ("启动中", c.warn),
+            Status::Recovering => ("恢复中", c.warn),
             Status::Running | Status::Full => ("已启用", c.good),
             Status::Fallback(_) => ("已回退", c.warn),
             Status::Failed(_) => ("启动失败", c.bad),
