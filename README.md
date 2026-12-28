@@ -2,15 +2,15 @@
 
 PagaLink 是一款桌面 VPN 聚合客户端。多个 VPN 独立登录，macOS 通过一张虚拟网卡接收流量。应用按域名、IP 和端口选择在线 VPN，再用该 VPN 的解析规则和隧道访问目标。多个 VPN 同时使用 `db.corp.test:5432` 或相同私网网段时，可以指定首选 VPN。
 
-**[PagaLink 0.1.0](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.0)** 支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
+**[PagaLink 0.1.1](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.1)** 支持 aTrust、EasyConnect、FortiClient、AnyConnect、Tailscale（官方或自建 Headscale）和 PagaGateway 中转。六种类型都可独立更新，同一类型能同时连接不同服务。各项回环测试和未验证范围见[验收记录](docs/验收记录.md)。
 
 | 平台 | Intel / AMD 64 位 | ARM 64 位 | 使用方法 |
 | --- | --- | --- | --- |
-| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
-| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_macos_arm64.dmg) | 打开 DMG，把 PagaLink 拖到「应用程序」 |
-| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/pagalink_v0.1.0_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
+| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
+| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_macos_arm64.dmg) | 打开 DMG，把 PagaLink 拖到「应用程序」 |
+| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/pagalink_v0.1.1_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
-用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.1.0/checksums.txt) 核对上表六个安装包的 SHA-256。需要[从源码构建](#从源码构建)时，可下载 GitHub 提供的 [v0.1.0 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.1.0.zip)。
+用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.1.1/checksums.txt) 核对上表六个安装包的 SHA-256。需要[从源码构建](#从源码构建)时，可下载 GitHub 提供的 [v0.1.1 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.1.1.zip)。
 
 Linux 版在 Ubuntu 22.04 上构建，需要带图形驱动的 X11 或 Wayland 桌面、D-Bus、XKB 和中文字体。若要保存凭据，请启用 Secret Service（如 GNOME Keyring）。
 
