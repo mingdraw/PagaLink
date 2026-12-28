@@ -52,10 +52,18 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         },
     );
     std::fs::create_dir_all(&dir).unwrap();
-    crate::tray::render_symbol(&cx.svg_renderer())
-        .expect("render tray SVG")
-        .save(dir.join("tray.png"))
-        .unwrap();
+    use crate::tray::Badge;
+    let symbol = crate::tray::render_symbol(&cx.svg_renderer()).expect("render tray SVG");
+    for (name, badge) in [
+        ("tray", Badge::Off),
+        ("tray-vpn", Badge::Vpn),
+        ("tray-tunnel", Badge::Tunnel),
+    ] {
+        badge
+            .paint(symbol.clone())
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    }
     let dashboard = cx.global::<DemoRoot>().0.clone();
     let id = view.config.profiles[0].id;
     cx.set_window_appearance(Some(WindowAppearance::Light));
@@ -931,6 +939,8 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         close_started = true;
                     } else if verify_reopen && close_started && !reopened && cx.windows().is_empty() {
                         reopened = true;
+                        #[cfg(target_os="macos")]
+                        assert!(tray.as_ref().is_some_and(Tray::vpn_badge_visible), "missing live VPN tray indicator");
                         show(cx, client.clone(), opening.clone(), Destination::Main);
                         let _ = client.send(Action::ReadPluginVersions);
                     } else if let Some(destination) = reveal {

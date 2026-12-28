@@ -18,13 +18,78 @@ use tray_icon::{
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::Tray;
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(not(target_os = "linux"))]
 pub struct Tray {
     icon: TrayIcon,
+    #[cfg(target_os = "macos")]
+    dot: Option<macos::Dot>,
+    #[cfg(target_os = "windows")]
+    symbol: RgbaImage,
     events: async_channel::Receiver<MenuEvent>,
     state: MenuState,
     commands: HashMap<MenuId, Command>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Badge {
+    #[default]
+    Off,
+    Vpn,
+    Tunnel,
+}
+
+impl Badge {
+    fn read(view: &View) -> Self {
+        use pagalink_tun::Status;
+        if matches!(
+            view.tun,
+            Status::Running | Status::Full | Status::Fallback(_)
+        ) {
+            Self::Tunnel
+        } else if view
+            .config
+            .profiles
+            .iter()
+            .any(|p| view.phase(p.id) == Phase::Ready)
+        {
+            Self::Vpn
+        } else {
+            Self::Off
+        }
+    }
+
+    fn colors(self) -> Option<([u8; 3], [u8; 3])> {
+        match self {
+            Self::Off => None,
+            Self::Vpn => Some(([255, 202, 40], [160, 90, 8])),
+            Self::Tunnel => Some(([52, 211, 110], [17, 113, 58])),
+        }
+    }
+
+    #[cfg(any(
+        not(target_os = "macos"),
+        test,
+        all(feature = "visual-check", debug_assertions)
+    ))]
+    pub(crate) fn paint(self, mut icon: RgbaImage) -> RgbaImage {
+        use image_codec::{Pixel, Rgba};
+        if let Some((fill, border)) = self.colors() {
+            // The 36 px symbol is drawn at 2x. Match the 5.5 pt AppKit dot.
+            for (x, y, pixel) in icon.enumerate_pixels_mut() {
+                let distance = (x as f32 - 29.).hypot(y as f32 - 29.);
+                for (radius, [r, g, b]) in [(5.5, border), (4.3, fill)] {
+                    let alpha = ((radius + 0.5 - distance).clamp(0., 1.) * 255.) as u8;
+                    if alpha != 0 {
+                        pixel.blend(&Rgba([r, g, b, alpha]));
+                    }
+                }
+            }
+        }
+        icon
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +136,7 @@ impl Vpn {
 struct MenuState {
     version: u64,
     entrance: String,
+    badge: Badge,
     vpns: Vec<Vpn>,
 }
 
@@ -79,6 +145,7 @@ impl MenuState {
         Self {
             version: view.version,
             entrance: view.unified_status(),
+            badge: Badge::read(view),
             vpns: view
                 .config
                 .profiles
@@ -219,6 +286,11 @@ fn dispatch(
 
 #[cfg(not(target_os = "linux"))]
 impl Tray {
+    #[cfg(target_os = "macos")]
+    pub fn vpn_badge_visible(&self) -> bool {
+        self.state.badge == Badge::Vpn && self.dot.as_ref().is_some_and(macos::Dot::visible)
+    }
+
     pub fn availability(&self) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(true))
     }
@@ -229,6 +301,10 @@ impl Tray {
         let wake = client.wake_sender();
         let (tx, events) = async_channel::bounded(16);
         let pixels = render_symbol(renderer)?;
+        #[cfg(target_os = "windows")]
+        let symbol = pixels.clone();
+        #[cfg(target_os = "windows")]
+        let pixels = state.badge.paint(pixels);
         let (width, height) = pixels.dimensions();
         let icon = TrayIconBuilder::new()
             .with_icon(Icon::from_rgba(pixels.into_raw(), width, height).ok()?)
@@ -242,6 +318,10 @@ impl Tray {
             let _ = wake.try_send(());
         }));
         Some(Self {
+            #[cfg(target_os = "macos")]
+            dot: macos::Dot::attach(&icon, state.badge),
+            #[cfg(target_os = "windows")]
+            symbol,
             icon,
             events,
             state,
@@ -262,6 +342,20 @@ impl Tray {
         if state != self.state
             && let Some((menu, commands)) = state.menu()
         {
+            if state.badge != self.state.badge {
+                #[cfg(target_os = "macos")]
+                if let Some(dot) = &self.dot {
+                    dot.set(state.badge);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let pixels = state.badge.paint(self.symbol.clone());
+                    let (width, height) = pixels.dimensions();
+                    if let Ok(icon) = Icon::from_rgba(pixels.into_raw(), width, height) {
+                        let _ = self.icon.set_icon(Some(icon));
+                    }
+                }
+            }
             self.icon.set_menu(Some(Box::new(menu)));
             self.commands = commands;
             self.state = state;
@@ -287,6 +381,40 @@ mod tests {
             if x == 0 || y == 0 || x == image.width() - 1 || y == image.height() - 1 {
                 assert_eq!(pixel[3], 0, "clipped tray symbol at {x},{y}");
             }
+        }
+    }
+
+    #[test]
+    fn badge_follows_live_tunnel_and_ready_sessions() {
+        use pagalink_tun::Status;
+        let mut config = Settings::default();
+        let [id, _] = crate::desktop::demo(&mut config);
+        let (client, _rx) = Client::for_test(config);
+        assert_eq!(Badge::read(&client.view()), Badge::Off);
+        client.test_tunnel(Status::Authorizing);
+        assert_eq!(Badge::read(&client.view()), Badge::Off);
+        let mut session = ready_status(id, 1, vec![]);
+        client.test_status(session.clone());
+        assert_eq!(Badge::read(&client.view()), Badge::Vpn);
+        for state in [Status::Running, Status::Full, Status::Fallback("test")] {
+            client.test_tunnel(state);
+            assert_eq!(Badge::read(&client.view()), Badge::Tunnel);
+        }
+        client.test_tunnel(Status::Failed("test"));
+        assert_eq!(Badge::read(&client.view()), Badge::Vpn);
+        session.phase = Phase::Preparing;
+        client.test_status(session);
+        assert_eq!(Badge::read(&client.view()), Badge::Off);
+        client.test_tunnel(Status::Running);
+        assert_eq!(Badge::read(&client.view()), Badge::Tunnel);
+
+        let base = RgbaImage::new(36, 36);
+        assert_eq!(Badge::Off.paint(base.clone()), base);
+        for badge in [Badge::Vpn, Badge::Tunnel] {
+            let icon = badge.paint(base.clone());
+            assert_eq!(icon.get_pixel(29, 29).0[..3], badge.colors().unwrap().0);
+            assert_eq!(icon.get_pixel(35, 35)[3], 0);
+            assert_eq!(icon.get_pixel(20, 20)[3], 0);
         }
     }
 

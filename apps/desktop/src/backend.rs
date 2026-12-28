@@ -659,10 +659,7 @@ impl Client {
     pub fn test_node_question(&self, q: Option<pagalink_core::NodeQuestion>) {
         Arc::make_mut(&mut self.data.write().unwrap()).node_question = q;
     }
-    #[cfg(any(
-        all(test, target_os = "macos"),
-        all(feature = "visual-check", debug_assertions)
-    ))]
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_tunnel(&self, status: pagalink_tun::Status) {
         Arc::make_mut(&mut self.data.write().unwrap()).tun = status;
     }

@@ -19,7 +19,7 @@ struct Indicator {
     wake: async_channel::Sender<()>,
     online: Arc<AtomicBool>,
     state: MenuState,
-    icon: ksni::Icon,
+    icon: RgbaImage,
 }
 
 impl Indicator {
@@ -65,7 +65,17 @@ impl ksni::Tray for Indicator {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![self.icon.clone()]
+        let pixels = self.state.badge.paint(self.icon.clone());
+        let (width, height) = pixels.dimensions();
+        let mut data = pixels.into_raw();
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.rotate_right(1); // RGBA to network-order ARGB
+        }
+        vec![ksni::Icon {
+            width: width as i32,
+            height: height as i32,
+            data,
+        }]
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -139,11 +149,6 @@ impl ksni::Tray for Indicator {
 impl Tray {
     pub fn new(client: &Client, renderer: &SvgRenderer) -> Option<Self> {
         let pixels = render_symbol(renderer)?;
-        let (width, height) = pixels.dimensions();
-        let mut data = pixels.into_raw();
-        for pixel in data.as_chunks_mut::<4>().0 {
-            pixel.rotate_right(1); // RGBA to network-order ARGB
-        }
         let (tx, events) = async_channel::bounded(16);
         let online = Arc::new(AtomicBool::new(false));
         let (state, mut updates) = watch::channel(MenuState::read(&client.view()));
@@ -152,11 +157,7 @@ impl Tray {
             wake: client.wake_sender(),
             online: online.clone(),
             state: updates.borrow().clone(),
-            icon: ksni::Icon {
-                width: width as i32,
-                height: height as i32,
-                data,
-            },
+            icon: pixels,
         };
         let ready = online.clone();
         std::thread::Builder::new()
