@@ -57,6 +57,13 @@ pub struct TcpAttempt {
     pub result: Result<()>,
     pub unified: bool,
 }
+impl TcpAttempt {
+    /// Latency and time are sampled with traffic counters. An entrance or
+    /// outcome change also needs an immediate status and journal update.
+    pub fn changed_outcome(self, previous: Option<Self>) -> bool {
+        previous.is_none_or(|p| p.result != self.result || p.unified != self.unified)
+    }
+}
 
 /// Keep no destination strings or response bodies. A per-session key makes
 /// these tags useful only for looking up an explicitly entered destination.
@@ -1157,23 +1164,32 @@ impl Engine {
             }
         }
         .await;
-        // Manual verification has its own result. Do not let it hide the
-        // outcome of the browser connection the user is investigating.
-        if expected.is_none() {
+        let changed = self.scoped(session, |s| {
+            // An Opened already in the pipe must not release a new stream
+            // after the power/network event that fenced its authorization.
+            if s.refresh_epoch != epoch || s.status.phase != Phase::Ready {
+                return Err(Fault::Stale);
+            }
+            // Manual verification has its own result. Do not let it hide the
+            // outcome of the browser connection the user is investigating.
+            if expected.is_some() || s.mux.is_none() {
+                return Ok(false);
+            }
             let attempt = TcpAttempt {
                 when: Instant::now(),
                 elapsed: start.elapsed(),
                 result: result.as_ref().map(|_| ()).map_err(|e| *e),
                 unified,
             };
-            let _ = self.scoped(session, |s| {
-                if s.mux.is_some() {
-                    s.tcp_history.record(tag, attempt);
-                    s.status.last_tcp = Some(attempt);
-                }
-                Ok(())
-            });
-            self.notify_change();
+            // Keep exact per-target diagnostics even when a burst of
+            // successful dials has no new state for the controller.
+            s.tcp_history.record(tag, attempt);
+            Ok(attempt.changed_outcome(s.status.last_tcp.replace(attempt)))
+        });
+        match changed {
+            Ok(true) => self.notify_change(),
+            Err(error) if result.is_ok() => return Err(error),
+            _ => {}
         }
         result.map(Some)
     }
@@ -1654,6 +1670,44 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_notice_distinguishes_error_and_entrance_changes_from_elapsed_time() {
+        let ok = TcpAttempt {
+            when: Instant::now(),
+            elapsed: Duration::ZERO,
+            result: Ok(()),
+            unified: false,
+        };
+        let later = TcpAttempt {
+            when: ok.when + Duration::from_secs(1),
+            elapsed: Duration::from_millis(15),
+            ..ok
+        };
+        assert!(ok.changed_outcome(None));
+        assert!(!later.changed_outcome(Some(ok)));
+        assert!(
+            TcpAttempt {
+                unified: true,
+                ..later
+            }
+            .changed_outcome(Some(ok))
+        );
+        let timeout = TcpAttempt {
+            result: Err(Fault::Timeout),
+            ..later
+        };
+        assert!(timeout.changed_outcome(Some(ok)));
+        assert!(!timeout.changed_outcome(Some(timeout)));
+        assert!(
+            TcpAttempt {
+                result: Err(Fault::Network),
+                ..later
+            }
+            .changed_outcome(Some(timeout))
+        );
+        assert!(ok.changed_outcome(Some(timeout)));
+    }
 
     #[test]
     fn routing_snapshot_changes_only_on_install_and_old_readers_keep_their_rules() {

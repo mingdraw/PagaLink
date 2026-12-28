@@ -646,6 +646,15 @@ impl Client {
         v.sessions.insert(status.id.profile, status);
         v.rebuild_conflicts();
     }
+    #[cfg(test)]
+    pub fn test_traffic(&self, received: u64, sent: u64, flows: usize) {
+        let mut view = self.data.write().unwrap();
+        for s in Arc::make_mut(&mut view).sessions.values_mut() {
+            s.received = received;
+            s.sent = sent;
+            s.flows = flows;
+        }
+    }
     #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_node_question(&self, q: Option<pagalink_core::NodeQuestion>) {
         Arc::make_mut(&mut self.data.write().unwrap()).node_question = q;

@@ -944,11 +944,12 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         appearance = view.config.appearance;
                         apply_appearance(appearance, cx);
                     }
-                    let changed = !std::sync::Arc::ptr_eq(&view, &last_view);
-                    if changed {
+                    if !std::sync::Arc::ptr_eq(&view, &last_view) {
+                        for handle in cx.windows() {
+                            let _ = handle.update(cx, |_, w, cx| refresh_view(&last_view, &view, w, cx));
+                        }
                         last_view = view.clone();
-                    }
-                    if (changed || (ticked && client.tick_needed())) && !cx.windows().is_empty() {
+                    } else if ticked && client.tick_needed() && !cx.windows().is_empty() {
                         cx.refresh_windows();
                     }
                     if let Some(count) = smoke && !checked && start.elapsed() > Duration::from_secs(3) {
@@ -990,6 +991,21 @@ pub fn run() -> pagalink_contracts::Result<()> {
     backend.join();
     Ok(())
 }
+pub(crate) fn refresh_view(
+    old: &crate::backend::View,
+    new: &crate::backend::View,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(root) = w.root::<gpui_kit::base::Root>().flatten()
+        && let Ok(dashboard) = root.read(cx).view().clone().downcast::<Dashboard>()
+    {
+        dashboard.update(cx, |d, cx| d.refresh_view(old, new, w, cx));
+    } else {
+        w.refresh();
+    }
+}
+
 pub(crate) fn is_system_dark(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,

@@ -1,7 +1,155 @@
 use super::*;
 use crate::backend::logs::Folder;
 
+// Keep the interactive views alive across counter updates, including between
+// mouse-down and mouse-up. GPUI can then repaint a hovered row independently.
+pub(super) struct Overview {
+    frame: Arc<View>,
+    colors: Colors,
+    unresolved: usize,
+    sidebar: Entity<Part>,
+    rows: Vec<Entity<Part>>,
+    can_connect: bool,
+}
+
+struct Part {
+    dashboard: WeakEntity<Dashboard>,
+    row: Option<usize>,
+    #[cfg(test)]
+    draws: usize,
+}
+
+impl Render for Part {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.draws += 1;
+        }
+        self.dashboard
+            .update(cx, |dashboard, cx| {
+                let Some(parts) = &dashboard.overview else {
+                    return div();
+                };
+                let v = &parts.frame;
+                match self.row {
+                    Some(i) => dashboard.vpn_row(v, i, parts.can_connect, parts.colors, cx),
+                    None => dashboard.nav(v, parts.unresolved, parts.colors, cx),
+                }
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
+
+impl Overview {
+    #[cfg(test)]
+    pub(super) fn paint_counts(&self, cx: &App) -> Vec<usize> {
+        std::iter::once(&self.sidebar)
+            .chain(&self.rows)
+            .map(|p| p.read(cx).draws)
+            .collect()
+    }
+    pub(super) fn sidebar(&self) -> AnyElement {
+        self.sidebar
+            .clone()
+            .cached(StyleRefinement::default().w(px(202.)).h_full().flex_none())
+            .into_any_element()
+    }
+}
+
 impl Dashboard {
+    pub(super) fn prepare_overview(&mut self, v: &Arc<View>, c: Colors, cx: &mut Ui) -> usize {
+        let unresolved = self
+            .overview
+            .as_ref()
+            .filter(|old| Arc::ptr_eq(&old.frame.conflicts, &v.conflicts))
+            .map_or_else(
+                || {
+                    v.conflicts
+                        .items
+                        .iter()
+                        .filter(|item| item.selected.is_none())
+                        .count()
+                },
+                |old| old.unresolved,
+            );
+        if self.page != Page::Home || v.config.profiles.is_empty() {
+            self.overview = None;
+            return unresolved;
+        }
+        let can_connect = v.config.profiles.iter().any(|p| !v.phase(p.id).active());
+        if let Some(parts) = &mut self.overview
+            && parts.colors.dark == c.dark
+            && Arc::ptr_eq(&parts.frame.config, &v.config)
+        {
+            parts.frame = v.clone();
+            parts.unresolved = unresolved;
+            parts.can_connect = can_connect;
+        } else {
+            let dashboard = cx.weak_entity();
+            let mut part = |row| {
+                cx.new(|_| Part {
+                    dashboard: dashboard.clone(),
+                    row,
+                    #[cfg(test)]
+                    draws: 0,
+                })
+            };
+            self.overview = Some(Overview {
+                frame: v.clone(),
+                colors: c,
+                unresolved,
+                can_connect,
+                sidebar: part(None),
+                rows: (0..v.config.profiles.len())
+                    .map(|i| part(Some(i)))
+                    .collect(),
+            });
+        }
+        unresolved
+    }
+
+    /// A publication can arrive while the pointer is moving or the user is
+    /// reordering profiles. Full invalidation is still required for structural
+    /// changes. Traffic only affects the totals and the corresponding rows.
+    pub(crate) fn refresh_view(&self, old: &View, new: &View, w: &mut Window, cx: &mut Ui) {
+        let Some(parts) = &self.overview else {
+            return w.refresh();
+        };
+        if !Arc::ptr_eq(&old.config, &new.config)
+            || !Arc::ptr_eq(&new.config, &parts.frame.config)
+            || old.version != new.version
+            || !Arc::ptr_eq(&old.conflicts, &new.conflicts)
+            || old.start_errors != new.start_errors
+            || old.sessions.len() != new.sessions.len()
+        {
+            return w.refresh();
+        }
+        for (profile, row) in new.config.profiles.iter().zip(&parts.rows) {
+            let id = profile.id;
+            match (old.sessions.get(&id), new.sessions.get(&id)) {
+                (None, None) => {}
+                (Some(a), Some(b))
+                    if a.id == b.id
+                        && a.phase == b.phase
+                        && a.error == b.error
+                        && a.authenticated == b.authenticated
+                        && a.synced_at == b.synced_at
+                        && a.last_grants == b.last_grants
+                        && a.snapshot.as_ref().map(|s| s.revision)
+                            == b.snapshot.as_ref().map(|s| s.revision)
+                        && a.challenge.as_ref().map(|q| q.id)
+                            == b.challenge.as_ref().map(|q| q.id) =>
+                {
+                    if a.sent != b.sent || a.received != b.received {
+                        App::notify(cx, row.entity_id());
+                    }
+                }
+                _ => return w.refresh(),
+            }
+        }
+        cx.notify();
+    }
+
     fn open_logs(&mut self, profile: Option<Uuid>, cx: &mut Ui) {
         let view = self.client.view();
         let key = match profile {
@@ -115,6 +263,13 @@ impl Dashboard {
                     });
                 } else {
                     self.queue.push_back(p.id);
+                }
+            }
+        }
+        if let Some(parts) = &self.overview {
+            for (p, part) in parts.frame.config.profiles.iter().zip(&parts.rows) {
+                if self.selected.contains(&p.id) {
+                    App::notify(cx, part.entity_id());
                 }
             }
         }
@@ -266,7 +421,8 @@ impl Dashboard {
             });
         }
         column = column.child(card(c).px(px(2.)).py(px(7.)).child(metrics));
-        let can_connect = v.config.profiles.iter().any(|p| !v.phase(p.id).active());
+        let parts = self.overview.as_ref().expect("nonempty overview");
+        let can_connect = parts.can_connect;
         let start = if self.selected.is_empty() {
             "连接全部".into()
         } else {
@@ -315,138 +471,160 @@ impl Dashboard {
                         }),
                 ),
         );
-        for (index, p) in v.config.profiles.iter().enumerate() {
-            let id = p.id;
-            let phase = v.phase(id);
-            let problem = v.connection_error(id);
-            let approval = v.approval_notice(id);
-            let detail_color = if approval.is_some() {
-                c.warn
-            } else if problem.is_some() {
-                c.bad
+        for (index, part) in parts.rows.iter().enumerate() {
+            // Two text lines (23 + 20), vertical padding (8) and the drop
+            // target's top/bottom gutters. Keep the hit area in the cache.
+            let height = if index + 1 == count { 63. } else { 75. };
+            section = section.child(line(c)).child(
+                part.clone().cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(px(height))
+                        .flex_none(),
+                ),
+            );
+        }
+        column.child(section)
+    }
+
+    fn vpn_row(&self, v: &View, index: usize, can_connect: bool, c: Colors, cx: &mut Ui) -> Div {
+        let count = v.config.profiles.len();
+        let p = &v.config.profiles[index];
+        let id = p.id;
+        let phase = v.phase(id);
+        let problem = v.connection_error(id);
+        let approval = v.approval_notice(id);
+        let detail_color = if approval.is_some() {
+            c.warn
+        } else if problem.is_some() {
+            c.bad
+        } else {
+            c.sub
+        };
+        let detail = if let Some((_, message)) = approval {
+            message.to_owned()
+        } else if let Some(message) = &problem {
+            message.clone()
+        } else if let Some(s) = v.sessions.get(&id).filter(|s| s.phase == Phase::Ready)
+            && let Some(snapshot) = s.snapshot.as_ref()
+        {
+            if s.sent > 0 || s.received > 0 {
+                format!(
+                    "{}  ·  {} 项路由  ·  ↓ {}  ↑ {}",
+                    p.protocol.label(),
+                    snapshot.resources.len(),
+                    bytes(s.received),
+                    bytes(s.sent)
+                )
             } else {
-                c.sub
-            };
-            let detail = if let Some((_, message)) = approval {
-                message.to_owned()
-            } else if let Some(message) = &problem {
-                message.clone()
-            } else if let Some(s) = v.sessions.get(&id).filter(|s| s.phase == Phase::Ready)
-                && let Some(snapshot) = s.snapshot.as_ref()
-            {
-                if s.sent > 0 || s.received > 0 {
-                    format!(
-                        "{}  ·  {} 项路由  ·  ↓ {}  ↑ {}",
-                        p.protocol.label(),
-                        snapshot.resources.len(),
-                        bytes(s.received),
-                        bytes(s.sent)
-                    )
-                } else {
-                    format!(
-                        "{}  ·  {} 项路由",
-                        p.protocol.label(),
-                        snapshot.resources.len()
-                    )
-                }
-            } else {
-                p.protocol.label().to_owned()
-            };
-            let check = if self.selected.contains(&id) {
-                "square-check"
-            } else {
-                "square"
-            };
-            let identity = row()
-                .id(SharedString::from(format!("detail{id}")))
-                .cursor_pointer()
-                .flex_1()
-                .min_w_0()
-                .gap(px(9.))
-                .when(count > 1, |r| r.child(order::grip(c)))
-                .child(profile_icon(p, c))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0()
-                        .child(title(p.alias.clone(), 15., c.ink).truncate())
-                        .child(text(detail, 12., detail_color).truncate()),
-                );
-            let mut r = row()
-                .w_full()
-                .gap(px(11.))
-                .rounded(px(8.))
-                .px(px(6.))
-                .py(px(4.))
-                .hover(move |s| s.bg(rgb(c.base)))
-                .when(can_connect && phase.active(), |r| r.child(div().w(px(30.))))
-                .when(!phase.active(), |r| {
-                    r.child(btn(
-                        cx,
-                        c,
-                        format!("check{id}"),
-                        check,
-                        "",
-                        Style::Link,
-                        move |s, _, _| {
-                            if !s.selected.insert(id) {
-                                s.selected.remove(&id);
-                            }
-                        },
-                    ))
-                })
-                .child(order::source(identity, v, index, c, cx))
-                .child(status_badge(v, id, c).mr(px(8.)));
-            let action = if phase == Phase::Waiting {
-                "去验证"
-            } else if phase.active() {
-                "断开"
-            } else {
-                "连接"
-            };
-            r = r
-                .child(btn(
+                format!(
+                    "{}  ·  {} 项路由",
+                    p.protocol.label(),
+                    snapshot.resources.len()
+                )
+            }
+        } else {
+            p.protocol.label().to_owned()
+        };
+        let check = if self.selected.contains(&id) {
+            "square-check"
+        } else {
+            "square"
+        };
+        let identity = row()
+            .id(SharedString::from(format!("detail{id}")))
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .gap(px(9.))
+            .when(count > 1, |r| r.child(order::grip(c)))
+            .child(profile_icon(p, c))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0()
+                    .child(title(p.alias.clone(), 15., c.ink).truncate())
+                    .child(text(detail, 12., detail_color).truncate()),
+            );
+        // GPUI needs a stateful hitbox to invalidate hover immediately,
+        // even when no traffic update would otherwise redraw this row.
+        let mut r = row()
+            .id(("overview-row", index))
+            .w_full()
+            .gap(px(11.))
+            .rounded(px(8.))
+            .px(px(6.))
+            .py(px(4.))
+            .hover(move |s| s.bg(rgb(c.base)))
+            .when(can_connect && phase.active(), |r| r.child(div().w(px(30.))))
+            .when(!phase.active(), |r| {
+                r.child(btn(
                     cx,
                     c,
-                    format!("start{id}"),
+                    format!("check{id}"),
+                    check,
                     "",
-                    action,
-                    if phase.active() && phase != Phase::Waiting {
-                        Style::Normal
-                    } else {
-                        Style::Primary
-                    },
-                    move |s, w, cx| {
-                        if phase == Phase::Waiting {
-                            s.go(Page::Details(id), w, cx);
-                        } else if phase.active() {
-                            s.send(Action::Stop(id));
-                        } else {
-                            s.connect(id, w, cx);
+                    Style::Link,
+                    move |s, _, cx| {
+                        if !s.selected.insert(id) {
+                            s.selected.remove(&id);
+                        }
+                        if let Some(part) =
+                            s.overview.as_ref().and_then(|parts| parts.rows.get(index))
+                        {
+                            App::notify(cx, part.entity_id());
                         }
                     },
                 ))
-                .child(btn(
-                    cx,
-                    c,
-                    format!("go{id}"),
-                    "chevron-right",
-                    "",
-                    Style::Link,
-                    move |s, w, cx| s.go(Page::Details(id), w, cx),
-                ));
-            // Include the whitespace beside the divider in the drop target.
-            let slot = div()
-                .w_full()
-                .pt(px(12.))
-                .when(index + 1 < count, |d| d.pb(px(12.)))
-                .child(r);
-            section = section
-                .child(line(c))
-                .child(order::target(slot, id, index, c, cx));
-        }
-        column.child(section)
+            })
+            .child(order::source(identity, v, index, c, cx))
+            .child(status_badge(v, id, c).mr(px(8.)));
+        let action = if phase == Phase::Waiting {
+            "去验证"
+        } else if phase.active() {
+            "断开"
+        } else {
+            "连接"
+        };
+        r = r
+            .child(btn(
+                cx,
+                c,
+                format!("start{id}"),
+                "",
+                action,
+                if phase.active() && phase != Phase::Waiting {
+                    Style::Normal
+                } else {
+                    Style::Primary
+                },
+                move |s, w, cx| {
+                    if phase == Phase::Waiting {
+                        s.go(Page::Details(id), w, cx);
+                    } else if phase.active() {
+                        s.send(Action::Stop(id));
+                    } else {
+                        s.connect(id, w, cx);
+                    }
+                },
+            ))
+            .child(btn(
+                cx,
+                c,
+                format!("go{id}"),
+                "chevron-right",
+                "",
+                Style::Link,
+                move |s, w, cx| s.go(Page::Details(id), w, cx),
+            ));
+        // Include the whitespace beside the divider in the drop target.
+        let slot = div()
+            .w_full()
+            .pt(px(12.))
+            .when(index + 1 < count, |d| d.pb(px(12.)))
+            .child(r);
+        order::target(slot, id, index, c, cx)
     }
 
     pub(super) fn preferences(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {

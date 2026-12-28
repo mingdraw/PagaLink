@@ -617,6 +617,42 @@ async fn t08_mfa_cannot_be_replayed_or_cross_profiles() {
 }
 
 #[tokio::test]
+async fn repeated_tcp_outcomes_keep_target_diagnostics_without_per_open_notifications() {
+    let lab = Lab::new(false).await;
+    lab.start(lab.a).await;
+    let mut events = lab.engine.subscribe();
+    let db = Target::new(DB, 5432).unwrap();
+    let ssh = Target::new("ssh.corp.test", 22).unwrap();
+    drop(lab.engine.open(Some(lab.a), db.clone()).await.unwrap());
+    assert!(events.has_changed().unwrap());
+    events.borrow_and_update();
+    let first = lab.engine.diagnose(Some(lab.a), &db).recent_tcp.unwrap();
+    for _ in 0..8 {
+        drop(lab.engine.open(Some(lab.a), ssh.clone()).await.unwrap());
+    }
+    assert!(!events.has_changed().unwrap());
+    let status = lab.engine.status(lab.a).unwrap();
+    assert_eq!(status.opened, 9);
+    assert_eq!(
+        lab.engine.diagnose(Some(lab.a), &db).recent_tcp,
+        Some(first)
+    );
+    assert_eq!(
+        lab.engine.diagnose(Some(lab.a), &ssh).recent_tcp,
+        status.last_tcp
+    );
+    assert!(
+        status
+            .last_tcp
+            .is_some_and(|a| a.when >= first.when && a.result.is_ok())
+    );
+    drop(lab.engine.open(None, ssh.clone()).await.unwrap());
+    assert!(events.has_changed().unwrap());
+    assert!(lab.engine.diagnose(None, &ssh).recent_tcp.unwrap().unified);
+    lab.finish().await;
+}
+
+#[tokio::test]
 async fn t09_multiple_network_changes_await_latest_health_confirmation() {
     let lab = Lab::new(false).await;
     lab.both().await;

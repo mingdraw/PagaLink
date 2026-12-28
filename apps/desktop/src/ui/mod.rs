@@ -465,6 +465,7 @@ fn on_enter(
 pub struct Dashboard {
     client: Client,
     page: Page,
+    overview: Option<overview::Overview>,
     selected: HashSet<Uuid>,
     protocol: Protocol,
     fields: Vec<Entity<InputState>>,
@@ -520,6 +521,7 @@ impl Dashboard {
         Self {
             client,
             page: Page::Home,
+            overview: None,
             selected: HashSet::new(),
             protocol: Protocol::ATrust,
             fields: vec![],
@@ -1044,12 +1046,7 @@ impl Render for Dashboard {
                 self.error = Some("配置已更新，请重新确认要登录的 VPN。".into());
             }
         }
-        let unresolved = view
-            .conflicts
-            .items
-            .iter()
-            .filter(|item| item.selected.is_none())
-            .count();
+        let unresolved = self.prepare_overview(&view, c, cx);
         let body = match self.page {
             Page::Home => self.home(&view, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),
@@ -1174,7 +1171,10 @@ impl Render for Dashboard {
             .bg(rgb(c.base))
             .text_color(rgb(c.ink))
             .text_size(px(14.))
-            .child(self.nav(&view, unresolved, c, cx))
+            .child(match &self.overview {
+                Some(parts) => parts.sidebar(),
+                None => self.nav(&view, unresolved, c, cx).into_any_element(),
+            })
             .child(
                 main.child(
                     div()

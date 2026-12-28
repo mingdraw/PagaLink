@@ -359,10 +359,7 @@ impl Journal {
             // A burst of connections with the same result creates only one
             // entry. No host, address, target hash or request body is logged.
             if let Some(tcp) = s.last_tcp
-                && before
-                    .filter(|p| p.id == s.id)
-                    .and_then(|p| p.last_tcp)
-                    .is_none_or(|prev| prev.result != tcp.result || prev.unified != tcp.unified)
+                && tcp.changed_outcome(before.filter(|p| p.id == s.id).and_then(|p| p.last_tcp))
             {
                 record(format!(
                     "{}  TCP {}  {} ms{}",

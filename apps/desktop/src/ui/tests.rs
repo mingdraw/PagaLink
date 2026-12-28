@@ -144,6 +144,203 @@ fn select_all(window: &mut Window, cx: &mut App) {
     window.press(key, cx);
 }
 
+#[gpui_kit::test]
+fn overview_hover_and_traffic_repaint_only_the_affected_rows(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, MouseMoveEvent};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    let (client, _rx, handle) = open_dashboard(cx, 1080., 800., cfg);
+    client.test_status(ready_status(a, 1, vec![]));
+    cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        let main = w
+            .root::<Root>()
+            .flatten()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Dashboard>()
+            .unwrap();
+        let counts = |cx: &App| main.read(cx).overview.as_ref().unwrap().paint_counts(cx);
+        let positions = [a, b].map(|id| {
+            w.find(SharedString::from(format!("detail{id}")))
+                .bounds()
+                .center()
+        });
+        let first = counts(cx);
+        for (i, position) in positions.into_iter().enumerate() {
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: w.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+            assert_eq!(counts(cx), vec![first[0], first[1] + i + 1, first[2] + i]);
+        }
+        let hovered = counts(cx);
+        let old = client.view();
+        client.test_traffic(456_123, 17_876, 6);
+        crate::desktop::refresh_view(&old, &client.view(), w, cx);
+        w.draw(cx).clear(cx);
+        assert_eq!(counts(cx), vec![hovered[0], hovered[1] + 1, hovered[2]]);
+        let old = client.view();
+        client.test_status(ready_status(b, 1, vec![]));
+        crate::desktop::refresh_view(&old, &client.view(), w, cx);
+        w.draw(cx).clear(cx);
+        assert_eq!(
+            w.find(SharedString::from(format!("start{b}"))).label(),
+            Some("断开")
+        );
+        assert!(counts(cx)[0] > hovered[0]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn overview_buttons_survive_traffic_between_mouse_down_and_up(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    mount(cx, 1080., 800., cfg, |w, client, rx, cx| {
+        client.test_status(ready_status(a, 1, vec![]));
+        w.render_frame(cx);
+        let start = w
+            .find(SharedString::from(format!("start{a}")))
+            .bounds()
+            .center();
+        let check = w
+            .find(SharedString::from(format!("check{b}")))
+            .bounds()
+            .center();
+        for (i, position) in [start, check].into_iter().enumerate() {
+            let modifiers = w.modifiers();
+            let button = MouseButton::Left;
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+            w.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+            let old = client.view();
+            client.test_traffic(10_000 + i as u64, 50, 4);
+            crate::desktop::refresh_view(&old, &client.view(), w, cx);
+            w.draw(cx).clear(cx);
+            w.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::Stop(id)) if id == a));
+        assert!(rx.is_empty());
+        assert_eq!(w.find("all-on").label(), Some("连接所选 (1)"));
+    });
+}
+
+// Exercise actual GPUI hit testing, layout and paint, excluding gateway
+// simulation, fixture setup, the system compositor and any frame pacing.
+#[gpui_kit::test]
+#[ignore = "local frame cost measurement, run with --release --ignored --nocapture"]
+fn overview_frame_cost(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, MouseMoveEvent};
+    use pagalink_contracts::{Channel, Profile, Resource};
+    for (count, online) in [(6, 2), (16, 16)] {
+        let mut cfg = Settings::default();
+        for i in 0..count {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("测试连接 {i}");
+            cfg.profiles.push(p);
+        }
+        let ids = cfg.profiles.iter().map(|p| p.id).collect::<Vec<_>>();
+        mount(cx, 1080., 800., cfg, |w, client, _, cx| {
+            for (index, &id) in ids.iter().enumerate().take(online) {
+                let routes = (0..if index == 0 { 1960 } else { 1 })
+                    .map(|n| Resource {
+                        pattern: Pattern::parse(&format!("vpn{index}-{n}.test")).unwrap(),
+                        first: 443,
+                        last: 443,
+                        channel: Channel::Simulated,
+                    })
+                    .collect();
+                client.test_status(ready_status(id, 1, routes));
+            }
+            client.test_traffic(1 << 20, 300_000, 17);
+            w.render_frame(cx);
+            let positions = [ids[0], ids[1]].map(|id| {
+                w.find(SharedString::from(format!("detail{id}")))
+                    .bounds()
+                    .center()
+            });
+            for (hover, traffic) in [(true, false), (false, true), (true, true)] {
+                let mut samples = Vec::with_capacity(240);
+                for i in 0..260 {
+                    let previous = client.view();
+                    if traffic {
+                        client.test_traffic(
+                            (i + 10) * 131_072,
+                            (i + 4) * 8192,
+                            10 + i as usize % 8,
+                        );
+                    }
+                    let view = client.view();
+                    let start = std::time::Instant::now();
+                    if !Arc::ptr_eq(&previous, &view) {
+                        crate::desktop::refresh_view(&previous, &view, w, cx);
+                    }
+                    if hover {
+                        w.dispatch_event(
+                            MouseMoveEvent {
+                                position: positions[i as usize % 2],
+                                pressed_button: None,
+                                modifiers: w.modifiers(),
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    }
+                    w.draw(cx).clear(cx);
+                    if i >= 20 {
+                        samples.push(start.elapsed().as_micros());
+                    }
+                }
+                samples.sort_unstable();
+                println!(
+                    "profiles={count} online={online} hover={hover} traffic={traffic} p50={}us p95={}us",
+                    samples[120], samples[227]
+                );
+            }
+        });
+    }
+}
+
 fn apply(client: &Client, rx: &Receiver<Action>, window: &mut Window, cx: &mut App) {
     let Action::Save(v, cfg) = rx.try_recv().expect("expected save") else {
         panic!("wrong action")
