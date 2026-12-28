@@ -1,6 +1,6 @@
 # PagaLink 开发约定
 
-适用于整个工作区。本文沿用「落地架构设计与开发验证计划」会话中最终确认的架构和交付方式。改动前按需查阅 [实现说明](docs/实现说明.md)、[使用与构建说明](README.md)、[本机验收记录](docs/验收记录.md) 和 [真实网关验收清单](docs/网关验收.md)。早期草案中的每项目 SOCKS5、macOS 无虚拟网卡等设想已被后续决策取代。
+适用于整个工作区。本文沿用「落地架构设计与开发验证计划」会话中最终确认的架构和交付方式。改动前按需查阅 [实现说明](docs/architecture.md)、[使用与构建说明](README.md)、[本机验收记录](docs/verification-log.md) 和 [真实网关验收清单](docs/gateway-checklist.md)。早期草案中的每项目 SOCKS5、macOS 无虚拟网卡等设想已被后续决策取代。
 
 ## 产品目标
 
@@ -16,7 +16,7 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 | --- | --- |
 | `apps/desktop` | GPUI Kit 窗口、托盘、交互与后台编排。UI 通过有界队列提交命令，读取不可变视图。阻塞操作、数据库和网络工作放在后台。 |
 | `crates/core` | 管理会话进程、本机入口、候选路由、冲突、授权预检和诊断。业务拨号交给选定会话。 |
-| `apps/session` | 每种 VPN 独立构建[会话插件](docs/VPN插件.md)。每个活动配置独占一个普通权限的 `pagalink-session-<插件标识>` 进程，负责认证、资源刷新、最终授权、DNS、拨号及退出。 |
+| `apps/session` | 每种 VPN 独立构建[会话插件](docs/plugins.md)。每个活动配置独占一个普通权限的 `pagalink-session-<插件标识>` 进程，负责认证、资源刷新、最终授权、DNS、拨号及退出。 |
 | `crates/contracts` | 共享标识、目标规范化、资源、结构化错误和版本化 IPC。保持独立于 UI、厂商实现和系统网络。 |
 | `crates/transport`、`crates/gateway-tls` | 前者提供适配器契约、流控、会话内 DNS 和原出口选择，后者提供网关 TLS 与指定证书校验。 |
 | `adapters/atrust`、`adapters/easyconnect` | 分别封装 `libreatrust-core` 的授权托管 TCP 和 `ec-compat` 的用户态 L3 栈。协议差异在适配层处理，缺失的能力明确报错。 |
@@ -66,7 +66,7 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 
 - 新提交采用英文 Conventional Commits。标题写成 `type(scope): imperative summary`，技术正文也用英文。一个提交聚焦一项改动。优先使用稳定的小写模块名，单个 VPN 用插件标识，例如 `fix(atrust): restore routes after reconnect`。跨模块可省略 scope。版本准备使用 `chore(release): prepare vX.Y.Z`。
 - 用户可见的功能、修复、性能优化和回退分别用 `feat`、`fix`、`perf`、`revert`。在提交末尾单独写 `Release-note: <中文用户说明>`，每项一行。内部维护用 `docs`、`test`、`ci`、`build`、`refactor`、`style` 或 `chore`，默认不进升级日志。其他无需展示的提交标记 `Release-note: skip`。
-- 按[提交约定与检索方法](docs/自动更新.md#从提交生成更新说明)检查更新记录。用 `python3 scripts/release_notes.py --log <上个版本标签>..HEAD` 检索待发布变更。发布前核对中文说明、插件范围和版本标签。
+- 按[提交约定与检索方法](docs/releases.md#从提交生成更新说明)检查更新记录。用 `python3 scripts/release_notes.py --log <上个版本标签>..HEAD` 检索待发布变更。发布前核对中文说明、插件范围和版本标签。
 - 发版时直接推送版本标签触发 [PagaLink releases](.github/workflows/release.yml)，无需提前单独运行 `Desktop verification`。确认工作流已在目标提交上启动后，返回标签和运行链接即可。默认不等待结果或持续监控，用户反馈问题时再排查。
 
 ## 验证与交付

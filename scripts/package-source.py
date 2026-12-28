@@ -15,17 +15,8 @@ from archives import RESOURCES, dependency_manifest, place
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md", "CHANGELOG.md",
        "packaging/PagaLink.png", "packaging/PagaLink-tray.svg",
-       "docs/连接概览.png", "docs/添加连接.png", "docs/查看登录方式.png", "docs/选择认证域.png",
-       "docs/FortiClient.png", "docs/AnyConnect.png", "docs/Tailscale.png",
-       "docs/Headscale.png", "docs/PagaGateway.png", "docs/插件管理.png",
-       "docs/Tailscale登录.png", "docs/局域网重叠.png", "docs/中继退避.png",
-       "docs/检查网关.png", "docs/网关证书不匹配.png", "docs/信任网关证书.png",
-       "docs/登录与自动连接.png", "docs/空路由.png", "docs/统一路由.png", "docs/日志目录.png",
-       "docs/路由冲突.png", "docs/已存首选.png", "docs/资源与路由.png",
-       "docs/终端授信.png", "docs/短信确认.png", "docs/直接上线.png", "docs/空闲保活.png",
-       "docs/保活倒计时.png", "docs/保活暂停.png",
-       "docs/添加路由.png", "docs/离线路由.png", "docs/安装网卡组件.png",
-       "docs/点选验证码.png", "docs/连接时确认证书.png", "docs/接入节点校验.png")
+       "docs/images/overview.png", "docs/images/tray-popover.png",
+       "docs/images/routes.png", "docs/images/command-palette.png")
 TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core",
          "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/notices",
          "tests", "docs", "packaging", "scripts", ".github/workflows")

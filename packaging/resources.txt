@@ -1,3 +1,3 @@
 # Optional loose data files, one repository-relative path per line.
 # Keep this list empty while supporting direct upgrades from v0.1.1/v0.1.2.
-# Use embedded assets and licenses.zip for those clients. See docs/自动更新.md.
+# Use embedded assets and licenses.zip for those clients. See docs/releases.md.

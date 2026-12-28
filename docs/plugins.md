@@ -24,7 +24,7 @@
 | [Tailscale](../adapters/tailscale) | 插件 ID 为 `tailscale`。官方和自建 Headscale 是同一类型的两种控制服务。每个 VPN 独占用户态节点。详见[外层连接和证书适配](../third_party/tailscale-rs/PAGALINK.md)。 |
 | [PagaGateway](../adapters/pagagateway) | 插件 ID 为 `pagagateway`。直接实现 Page v1 的 TLS 中转访问端，按目标建立 TCP 连接。 |
 
-手动 IP 路由和域名绑定分别由 `manual_ip` 与 `manual_domain` 控制。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。四种类型的字段和维护方式见[新增连接](新增连接.md)。
+手动 IP 路由和域名绑定分别由 `manual_ip` 与 `manual_domain` 控制。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。四种类型的字段和维护方式见[协议配置与连接指南](protocols.md)。
 
 ## 插件通信兼容性
 
@@ -60,13 +60,13 @@
 
 ## 查看本机版本
 
-[插件管理](插件管理.png)按 `Protocol::SUPPORTED` 列出六种插件。Tailscale 官方和 Headscale 共用一行，测试用的 Demo 不展示。版本来自本机插件握手时返回的 `PluginInfo.version`。桌面构建号、厂商客户端版本、网关服务端版本和 IPC 版本与它各自独立。
+「插件管理」按 `Protocol::SUPPORTED` 列出六种插件。Tailscale 官方和 Headscale 共用一行，测试用的 Demo 不展示。版本来自本机插件握手时返回的 `PluginInfo.version`。桌面构建号、厂商客户端版本、网关服务端版本和 IPC 版本与它各自独立。
 
 首次打开页面和点击「重新读取」时，桌面后端为每种类型启动一个临时进程，只执行本机握手和退出。IPC 列给出本次探测实际选中的协议，页脚显示主程序支持的范围。某个插件无法启动、握手不兼容或超时，其他行仍会显示各自的结果。页面不连接更新源，不下载、安装或替换程序。在线会话继续使用原有进程。若其插件版本或 IPC 与本机读取结果不同，会在该行下方单独标注。
 
 ## 更新已有类型
 
-[独立发布](自动更新.md#单独发布一个插件)使用形如 `plugin-atrust-v0.1.8` 的 Git 标签。工作流从对应的主程序正式版取得底包，调用下方同一套单插件构建与校验脚本，以独立预发布版提供应用副本。切换后可在「插件管理」确认版本。主程序自动更新会核对全部插件版本，遇到比当前插件更旧的候选时停止。
+[独立发布](releases.md#单独发布一个插件)使用形如 `plugin-atrust-v0.1.8` 的 Git 标签。工作流从对应的主程序正式版取得底包，调用下方同一套单插件构建与校验脚本，以独立预发布版提供应用副本。切换后可在「插件管理」确认版本。主程序自动更新会核对全部插件版本，遇到比当前插件更旧的候选时停止。
 
 **从构建 37 或更早版本升级时请完整更换应用。** IPC 19 不在支持范围内。配置数据库仍使用原有迁移规则，首次保存新增类型后升为版本 9，回退到构建 34 或更早版本需要对应的旧配置备份。
 
@@ -76,7 +76,7 @@
 
 PagaGateway 在收到 `ready` 后用 `with_vectored_writes` 启用业务流的向量写入。aTrust 用 `drain_on_read_error` 在读异常时等待已交付的完整块得到确认，超时或撤权会结束等待。两个选项都默认关闭。此处的 Rust 接口变化要求重新编译受影响的源码，已经构建的旧插件仍按原协议通信。
 
-构建 43 的 aTrust 升至 0.1.4，减少资源刷新时的重复查表和主机名分配。PagaGateway 仍为 0.1.3。[逐块确认](实现说明.md)由主程序在 PagaGateway 下载方向启用，流窗口、确认消息格式和 IPC 版本保持不变。旧主程序单独换入新插件仍按原有批次处理下载。新主程序配合支持 IPC 20 或 21 的旧中转插件也能逐块确认。
+构建 43 的 aTrust 升至 0.1.4，减少资源刷新时的重复查表和主机名分配。PagaGateway 仍为 0.1.3。[逐块确认](architecture.md)由主程序在 PagaGateway 下载方向启用，流窗口、确认消息格式和 IPC 版本保持不变。旧主程序单独换入新插件仍按原有批次处理下载。新主程序配合支持 IPC 20 或 21 的旧中转插件也能逐块确认。
 
 构建 44 的 PagaGateway 升至 0.1.4，调整 macOS 低延迟连接的持续上传缓冲。其余五个插件的版本与构建 43 相同，IPC 版本不变。
 
@@ -140,7 +140,7 @@ PAGALINK_APP_BUILD=39 PAGALINK_TEST_APP=1 cargo test --locked -p pagalink-sessio
 2. 在 `adapters/<id>` 实现 `Adapter` 和 `Tunnel`，以适配器自己的 `env!("CARGO_PKG_VERSION")` 生成插件信息。登录、网关检查、资源刷新和最终授权都在插件进程内完成。新协议不应复用其他厂商的认证、持久会话或证书例外。
 3. 在 [apps/session/Cargo.toml](../apps/session/Cargo.toml) 声明可选适配器依赖、同名 feature、默认功能及 `pagalink-session-<id>` 二进制。入口可参考 [atrust.rs](../apps/session/src/bin/atrust.rs)。[打包脚本](../scripts/plugins.py)从显式二进制目标生成文件清单。核对单插件依赖树、声明和目标平台签名。
 4. 复用现有登录表单和网关预检时按能力选择流程。若需新输入或挑战，补充受限的结构化消息、界面及取消逻辑。复核针对厂商的终端标识、认证域、节点策略、重试错误和提示文案。
-5. 运行下列短测，补充新协议的回环网关、同类型双配置同址访问、单侧失败和另一侧长连接用例。再按[真实网关验收清单](网关验收.md)记录获准的实测结果。
+5. 运行下列短测，补充新协议的回环网关、同类型双配置同址访问、单侧失败和另一侧长连接用例。再按[真实网关验收清单](gateway-checklist.md)记录获准的实测结果。
 
 ```sh
 cargo test --locked -p pagalink-session --test plugins --test gateway_login --test isolation --test protocols

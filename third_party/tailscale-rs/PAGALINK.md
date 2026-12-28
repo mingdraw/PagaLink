@@ -19,4 +19,4 @@
 
 ## 维护与验证
 
-本目录使用发布版的库源码及清单，省略依赖上游工作区的命令行示例和公网探测测试。升级组件时核对实际调用点、跨平台出口、签名校验、重试节奏和许可。运行 `cargo test --locked -p pagalink-session --test protocols` 和[本机 Headscale 联调](../../docs/网关验收.md#可重复的本机联调)。打包会核验补丁目录、版本、许可和依赖归属。
+本目录使用发布版的库源码及清单，省略依赖上游工作区的命令行示例和公网探测测试。升级组件时核对实际调用点、跨平台出口、签名校验、重试节奏和许可。运行 `cargo test --locked -p pagalink-session --test protocols` 和[本机 Headscale 联调](../../docs/gateway-checklist.md#可重复的本机联调)。打包会核验补丁目录、版本、许可和依赖归属。
