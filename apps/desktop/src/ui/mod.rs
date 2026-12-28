@@ -1,6 +1,7 @@
 use crate::backend::{Action, Client, View};
 use async_channel::{Receiver, Sender, TryRecvError};
 use gpui_kit::{
+    base::FocusTrapElement as _,
     component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder as _,
     *,
@@ -329,7 +330,7 @@ fn btn(
     let label: SharedString = label.into();
     let id: SharedString = id.into();
     let node = row().id(id.clone());
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     let node = gpui_kit::test::TestSupportExt::test_support(node);
     let accessible_label = if label.is_empty() {
         SharedString::from(match name {
@@ -394,6 +395,38 @@ fn btn(
         cx.notify();
     }))
     .into_any_element()
+}
+
+fn alert_dialog(
+    id: &'static str,
+    heading: &'static str,
+    focus: &FocusHandle,
+    panel: Div,
+    cx: &mut Ui,
+    cancel: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0x0b172e80))
+        .flex()
+        .items_center()
+        .justify_center()
+        .role(Role::AlertDialog)
+        .aria_label(heading)
+        .track_focus(focus)
+        .focus_trap(id, focus)
+        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                cancel(s, w, cx);
+                cx.notify();
+            }
+        }))
+        .child(panel)
+        .into_any_element()
 }
 
 fn cancel_row(cx: &mut Ui, c: Colors, id: &'static str, back: Page) -> Div {
@@ -466,6 +499,7 @@ pub struct Dashboard {
     client: Client,
     page: Page,
     overview: Option<overview::Overview>,
+    batch: Option<overview::BatchDialog>,
     selected: HashSet<Uuid>,
     protocol: Protocol,
     fields: Vec<Entity<InputState>>,
@@ -522,6 +556,7 @@ impl Dashboard {
             client,
             page: Page::Home,
             overview: None,
+            batch: None,
             selected: HashSet::new(),
             protocol: Protocol::ATrust,
             fields: vec![],
@@ -680,6 +715,7 @@ impl Dashboard {
     }
 
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
+        self.cancel_batch(window, cx);
         self.awaiting_resume = None;
         self.error = None;
         self.field_error = None;
@@ -1130,7 +1166,9 @@ impl Render for Dashboard {
                     })),
             );
         }
-        let dialog = self.connection_dialog(&view, c, window, cx);
+        let dialog = self
+            .connection_dialog(&view, c, window, cx)
+            .or_else(|| self.batch_dialog(c, cx));
         let now_ts = now();
         let needs_tick = self.toast.is_some()
             || self.certificate_dialog.is_some()

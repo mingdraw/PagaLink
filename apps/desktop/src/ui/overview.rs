@@ -1,6 +1,30 @@
 use super::*;
 use crate::backend::logs::Folder;
 
+#[derive(Clone, Copy)]
+enum BatchAction {
+    Connect,
+    Disconnect,
+}
+
+impl BatchAction {
+    fn targets(self, view: &View) -> impl Iterator<Item = (Uuid, Option<SessionId>)> + '_ {
+        view.config.profiles.iter().filter_map(move |p| {
+            let session = view.sessions.get(&p.id);
+            let active = session.is_some_and(|s| s.phase.active());
+            (active == matches!(self, Self::Disconnect)).then_some((p.id, session.map(|s| s.id)))
+        })
+    }
+}
+
+pub(super) struct BatchDialog {
+    action: BatchAction,
+    version: u64,
+    targets: Vec<(Uuid, Option<SessionId>)>,
+    focus: FocusHandle,
+    pub(super) previous: Option<FocusHandle>,
+}
+
 // Keep the interactive views alive across counter updates, including between
 // mouse-down and mouse-up. GPUI can then repaint a hovered row independently.
 pub(super) struct Overview {
@@ -248,8 +272,123 @@ impl Dashboard {
             self.go(Page::Login(id), w, cx);
         }
     }
-    pub(super) fn parallel(&mut self, w: &mut Window, cx: &mut Ui) {
+    fn ask_batch(&mut self, action: BatchAction, w: &mut Window, cx: &mut Ui) {
+        if self.batch.is_some() || self.certificate_dialog.is_some() {
+            return;
+        }
         let view = self.client.view();
+        let targets: Vec<_> = action.targets(&view).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let previous = w.focused(cx);
+        let focus = cx.focus_handle();
+        w.focus(&focus, cx);
+        self.batch = Some(BatchDialog {
+            action,
+            version: view.version,
+            targets,
+            focus,
+            previous,
+        });
+    }
+
+    pub(super) fn cancel_batch(&mut self, w: &mut Window, cx: &mut Ui) {
+        if let Some(dialog) = self.batch.take()
+            && let Some(previous) = dialog.previous
+        {
+            w.focus(&previous, cx);
+        }
+    }
+
+    fn confirm_batch(&mut self, w: &mut Window, cx: &mut Ui) {
+        let Some(dialog) = &self.batch else { return };
+        let action = dialog.action;
+        let view = self.client.view();
+        // Traffic updates are harmless, but a new session must not inherit a
+        // pending confirmation, even when the number of VPNs stays the same.
+        let current = dialog.version == view.version
+            && action.targets(&view).eq(dialog.targets.iter().copied());
+        self.cancel_batch(w, cx);
+        if !current {
+            self.error = Some("VPN 配置或连接状态已变化，请重新确认。".into());
+            return;
+        }
+        match action {
+            BatchAction::Connect => self.parallel(&view, w, cx),
+            BatchAction::Disconnect => self.send(Action::StopAll),
+        }
+    }
+
+    pub(super) fn batch_dialog(&self, c: Colors, cx: &mut Ui) -> Option<AnyElement> {
+        let dialog = self.batch.as_ref()?;
+        let count = dialog.targets.len();
+        let (heading, message, symbol, color, label, style) = match dialog.action {
+            BatchAction::Connect => (
+                "连接全部 VPN？",
+                format!("将连接 {count} 个尚未连接的 VPN。已建立的连接不受影响。"),
+                "play",
+                c.blue,
+                "确认连接",
+                Style::Primary,
+            ),
+            BatchAction::Disconnect => (
+                "断开全部 VPN？",
+                format!("将断开 {count} 个 VPN，正在进行的登录和数据传输会中断。"),
+                "unplug",
+                c.bad,
+                "确认断开",
+                Style::Danger,
+            ),
+        };
+        let panel = col()
+            .w(px(428.))
+            .gap(px(18.))
+            .p(px(22.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(c.line))
+            .rounded(px(16.))
+            .shadow_xl()
+            .child(
+                row()
+                    .child(mark(symbol, color, c.soft(color)))
+                    .child(title(heading, 19., c.ink)),
+            )
+            .child(text(message, 14., c.ink))
+            .child(
+                row()
+                    .justify_end()
+                    .child(btn(
+                        cx,
+                        c,
+                        "cancel-batch",
+                        "",
+                        "取消",
+                        Style::Normal,
+                        Self::cancel_batch,
+                    ))
+                    .child(btn(
+                        cx,
+                        c,
+                        "confirm-batch",
+                        symbol,
+                        label,
+                        style,
+                        Self::confirm_batch,
+                    )),
+            );
+        Some(alert_dialog(
+            "overview-batch",
+            heading,
+            &dialog.focus,
+            panel,
+            cx,
+            Self::cancel_batch,
+        ))
+    }
+
+    fn parallel(&mut self, view: &View, w: &mut Window, cx: &mut Ui) {
         self.queue.clear();
         for p in &view.config.profiles {
             if (self.selected.is_empty() || self.selected.contains(&p.id))
@@ -454,7 +593,7 @@ impl Dashboard {
                                     "unplug",
                                     "全部断开",
                                     Style::Normal,
-                                    |s, _, _| s.send(Action::StopAll),
+                                    |s, w, cx| s.ask_batch(BatchAction::Disconnect, w, cx),
                                 ))
                             },
                         )
@@ -466,7 +605,13 @@ impl Dashboard {
                                 "play",
                                 start,
                                 Style::Primary,
-                                |s, w, cx| s.parallel(w, cx),
+                                |s, w, cx| {
+                                    if s.selected.is_empty() {
+                                        s.ask_batch(BatchAction::Connect, w, cx);
+                                    } else {
+                                        s.parallel(&s.client.view(), w, cx);
+                                    }
+                                },
                             ))
                         }),
                 ),

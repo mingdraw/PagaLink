@@ -1,7 +1,6 @@
 //! The active connection and the optional, read-only check have separate lifetimes.
 use super::*;
 use crate::backend::CertificateDecision;
-use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,9 +331,14 @@ impl Dashboard {
             return None;
         };
         if current != Some(request) {
-            let previous = match self.certificate_dialog.take() {
-                Some(d) => d.previous,
-                None => w.focused(cx),
+            // A certificate decision replaces a pending batch confirmation.
+            // Restore the original focus, never the dismissed prompt.
+            let previous = if let Some(d) = self.certificate_dialog.take() {
+                d.previous
+            } else if let Some(d) = self.batch.take() {
+                d.previous
+            } else {
+                w.focused(cx)
             };
             let focus = cx.focus_handle();
             w.focus(&focus, cx);
@@ -474,30 +478,14 @@ impl Dashboard {
             )
             .child(line(c))
             .child(actions);
-        Some(
-            div()
-                .id("connection-certificate")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x0b172e80))
-                .flex()
-                .items_center()
-                .justify_center()
-                .role(Role::AlertDialog)
-                .aria_label(heading)
-                .track_focus(&dialog.focus)
-                .focus_trap("certificate-modal", &dialog.focus)
-                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        s.decide_connection(request, false, w, cx);
-                        cx.notify();
-                    }
-                }))
-                .child(panel)
-                .into_any_element(),
-        )
+        Some(alert_dialog(
+            "connection-certificate",
+            heading,
+            &dialog.focus,
+            panel,
+            cx,
+            move |s, w, cx| s.decide_connection(request, false, w, cx),
+        ))
     }
 
     pub(super) fn review_certificate(

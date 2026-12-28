@@ -90,6 +90,20 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         let dark = dashboard.read(cx).is_dark(w);
         set_theme(dark, cx);
         w.render_frame(cx);
+        if matches!(
+            name,
+            "connect-all" | "disconnect-all" | "disconnect-all-dark"
+        ) {
+            w.click(
+                if name == "connect-all" {
+                    "all-on"
+                } else {
+                    "all-off"
+                },
+                cx,
+            );
+            assert!(w.find("confirm-batch").visible() && w.find("cancel-batch").visible());
+        }
         if name == "text-captcha" {
             dashboard.update(cx, |d, cx| d.preview_text_captcha(w, cx));
             w.render_frame(cx);
@@ -523,6 +537,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         Page::Home,
         Some(detached(config.clone())),
     );
+    capture("connect-all", Page::Home, None);
     if let Some(shared) = shared {
         capture("unified-port", Page::Mapping(None, Some(shared)), None);
     } else {
@@ -608,6 +623,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         Page::Home,
         Some(live(Appearance::Auto, false)),
     );
+    capture("disconnect-all", Page::Home, None);
     capture("resources-live", Page::Details(id), None);
     capture("logs", Page::Preferences, None);
     capture(
@@ -674,6 +690,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     consent.test_status(status);
     capture("certificate-dialog", Page::Details(id), Some(consent));
     capture("overview-dark", Page::Home, Some(dark_client));
+    capture("disconnect-all-dark", Page::Home, None);
     capture("plugins-dark", Page::Plugins, None);
     capture("routes-dark", Page::Rules, None);
     capture("settings-dark", Page::Preferences, None);

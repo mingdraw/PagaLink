@@ -265,6 +265,95 @@ fn overview_buttons_survive_traffic_between_mouse_down_and_up(cx: &mut TestAppCo
     });
 }
 
+#[gpui_kit::test]
+fn overview_connect_all_requires_confirmation_before_starting_or_prompting(
+    cx: &mut TestAppContext,
+) {
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    let mut manual = Profile::demo(false);
+    manual.protocol = Protocol::ATrust;
+    manual.gateway = "https://vpn.example".into();
+    manual.username = "tester".into();
+    let id = manual.id;
+    cfg.profiles.push(manual);
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        client.test_status(ready_status(a, 1, vec![]));
+        client.test_resumable(b, true);
+        w.render_frame(cx);
+        w.click("all-on", cx);
+        assert!(rx.is_empty());
+        assert_eq!(w.find("confirm-batch").label(), Some("确认连接"));
+        w.click("all-off", cx);
+        assert!(rx.is_empty(), "buttons behind the dialog are blocked");
+        w.click("cancel-batch", cx);
+        assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
+        w.click("all-on", cx);
+        w.press("escape", cx);
+        assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
+        w.click("all-on", cx);
+        w.click("confirm-batch", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Start { profile, .. }) if profile == b));
+        supply_methods(w, cx, &rx, id, &["staff"]);
+        assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn overview_disconnect_all_requires_confirmation_and_keeps_selection(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    mount(cx, 1080., 800., cfg, |w, client, rx, cx| {
+        client.test_status(ready_status(a, 1, vec![]));
+        client.test_resumable(b, true);
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("check{b}")), cx);
+        w.click("all-off", cx);
+        assert!(rx.is_empty());
+        assert_eq!(w.find("confirm-batch").label(), Some("确认断开"));
+        w.press("escape", cx);
+        assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
+        w.click("all-off", cx);
+        w.click("cancel-batch", cx);
+        assert_eq!(w.find("all-on").label(), Some("连接所选 (1)"));
+        w.click("all-off", cx);
+        client.test_status(ready_status(a, 2, vec![]));
+        client.test_traffic(1024, 2048, 2);
+        w.render_frame(cx);
+        assert!(rx.is_empty());
+        w.click("confirm-batch", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::StopAll)));
+        assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
+        w.click("all-on", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Start { profile, .. }) if profile == b));
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn overview_batch_confirmation_cannot_affect_changed_targets(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        client.test_resumable(a, true);
+        client.test_resumable(b, true);
+        w.click("all-on", cx);
+        client.test_status(ready_status(a, 1, vec![]));
+        w.click("confirm-batch", cx);
+        assert!(rx.is_empty() && w.try_find("confirm-batch").is_none());
+        w.click("all-off", cx);
+        let mut next = ready_status(a, 2, vec![]);
+        next.id.generation += 1;
+        client.test_status(next);
+        w.click("confirm-batch", cx);
+        assert!(rx.is_empty() && w.try_find("confirm-batch").is_none());
+        w.click("all-on", cx);
+        client.apply_test_save(0, client.view().copy_config());
+        w.click("confirm-batch", cx);
+        assert!(rx.is_empty() && w.try_find("confirm-batch").is_none());
+    });
+}
+
 // Exercise actual GPUI hit testing, layout and paint, excluding gateway
 // simulation, fixture setup, the system compositor and any frame pacing.
 #[gpui_kit::test]
@@ -415,6 +504,8 @@ fn tray_destinations_reuse_the_login_flow_and_ignore_stale_connections(cx: &mut 
     let mut config = Settings::default();
     let [a, b] = crate::desktop::demo(&mut config);
     mount(cx, 1080., 800., config, |w, client, rx, cx| {
+        w.click("all-on", cx);
+        assert!(w.find("confirm-batch").visible() && rx.is_empty());
         let main = w
             .root::<Root>()
             .flatten()
@@ -427,6 +518,7 @@ fn tray_destinations_reuse_the_login_flow_and_ignore_stale_connections(cx: &mut 
         let mut open = |request| {
             main.update(cx, |s, cx| s.open_from_tray(request, w, cx));
             w.render_frame(cx);
+            assert!(w.try_find("confirm-batch").is_none());
             main.read(cx).page
         };
         assert!(open(Destination::Page(Page::Preferences)) == Page::Preferences);
@@ -2586,6 +2678,16 @@ fn certificate_dialog_continues_only_the_displayed_login_and_resets_each_time(
             assert_eq!(decision, expected);
             assert!(rx.is_empty());
         };
+        w.click("all-on", cx);
+        assert!(w.find("confirm-batch").visible() && rx.is_empty());
+        let incoming = prompt(b, 1);
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-batch").is_none());
+        w.press("escape", cx);
+        check(&incoming, CertificateDecision::Cancel);
+        finish(b);
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-batch").is_none());
         w.click(SharedString::from(format!("go{a}")), cx);
         w.click("connect", cx);
         w.click("login-password", cx);
