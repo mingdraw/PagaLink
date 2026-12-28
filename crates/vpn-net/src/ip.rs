@@ -204,6 +204,9 @@ pub trait Framing: Send + Sync + 'static {
     fn lifetime(&self) -> Option<Duration> {
         None
     }
+    fn expiry_reason(&self) -> Fault {
+        Fault::Reauthenticate
+    }
     fn heartbeat(&self, sequence: u8) -> Vec<u8>;
     fn close(&self) -> Vec<u8>;
 }
@@ -297,7 +300,7 @@ async fn bridge(
             None => std::future::pending().await,
         }
     };
-    tokio::select! {res=incoming=>res,res=outgoing=>res,_=expiry=>Err(Fault::Reauthenticate)}
+    tokio::select! {res=incoming=>res,res=outgoing=>res,_=expiry=>Err(framing.expiry_reason())}
 }
 
 struct Rules {

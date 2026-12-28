@@ -181,7 +181,8 @@ impl Tunnel for Service {
             }
             DemoAction::Exit => std::process::exit(70),
             DemoAction::Stall => std::thread::park(),
-            DemoAction::Expire => return Err(Fault::Reauthenticate),
+            DemoAction::Expire => return Err(Fault::SessionEnded(SessionEnd::Timeout)),
+            DemoAction::Kick => return Err(Fault::SessionEnded(SessionEnd::Administrator)),
             DemoAction::DropChannel => return Err(Fault::Network),
             DemoAction::Refresh => {}
             fault => state.fault = Some(fault),

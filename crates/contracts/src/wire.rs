@@ -13,7 +13,7 @@ pub use negotiation::*;
 /// Frozen build-38 bootstrap and legacy session encoding.
 pub const BASELINE: u16 = 20;
 /// Highest implemented session protocol. Never used to guess a peer's version.
-pub const VERSION: u16 = 21;
+pub const VERSION: u16 = 24;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_FLOWS: usize = 64;
 pub const MAX_RESOURCES: usize = 8192;
@@ -21,6 +21,8 @@ pub const CHUNK: usize = 16 * 1024;
 pub const WINDOW: usize = 8;
 pub const CODE_TTL: u64 = 120;
 pub const SEND_ATRUST_SMS: &str = "send-atrust-sms";
+pub const BIND_ATRUST_DEVICE: &str = "bind-atrust-device";
+pub const REPORT_AND_BIND_ATRUST_DEVICE: &str = "report-and-bind-atrust-device";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId {
@@ -71,6 +73,73 @@ impl LoginRealm {
     }
 }
 
+/// A display row only. Device IDs never leave the originating session plugin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedTerminal {
+    pub name: String,
+    pub platform: String,
+    pub bound_at: String,
+}
+
+impl std::fmt::Debug for TrustedTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedTerminal").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSelection {
+    pub limit: u32,
+    pub required: u8,
+    pub devices: Vec<TrustedTerminal>,
+}
+
+impl TerminalSelection {
+    const PREFIX: &'static str = "replace-atrust-devices:";
+
+    pub fn valid(&self) -> bool {
+        self.limit > 0
+            && (1..=32).contains(&self.devices.len())
+            && (1..=self.devices.len()).contains(&(self.required as usize))
+            && self.devices.iter().enumerate().all(|(index, d)| {
+                !self.devices[..index].contains(d)
+                    && !(d.name.is_empty() && d.platform.is_empty())
+                    && [&d.name, &d.platform, &d.bound_at]
+                        .into_iter()
+                        .all(|s| s.trim() == s && LoginRealm::valid_label(s))
+            })
+    }
+
+    /// Send sorted, distinct zero-based row numbers, bound to the challenge ID.
+    pub fn answer(&self, rows: &[usize]) -> Option<Secret> {
+        if !self.valid()
+            || rows.len() != self.required as usize
+            || rows.windows(2).any(|w| w[0] >= w[1])
+            || rows.last()? >= &self.devices.len()
+        {
+            return None;
+        }
+        let values = rows
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        Some(Secret::new(format!("{}{values}", Self::PREFIX)))
+    }
+
+    pub fn selected(&self, answer: &Secret) -> Option<Vec<usize>> {
+        let rows = answer
+            .expose()
+            .strip_prefix(Self::PREFIX)?
+            .split(',')
+            .map(str::parse)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let expected = self.answer(&rows)?;
+        answer.matches(expected.expose().as_bytes()).then_some(rows)
+    }
+}
+
 /// Read-only discovery. Never forward arbitrary URLs, messages or authentication
 /// material. A method outside the password flow only has a display label.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,14 +181,33 @@ pub enum ChallengeKind {
         status: u16,
     },
     ATrustSmsDispatch,
+    /// Only the latter case requests permission to report the active link.
+    ATrustBind {
+        report_link: bool,
+    },
+    ATrustReplace(TerminalSelection),
+    /// IPC 24. The image can be answered normally, or with explicit
+    /// permission for one initial terminal report on this login.
+    ATrustCaptcha,
 }
 impl ChallengeKind {
+    pub fn confirmation(&self) -> Option<&'static str> {
+        match self {
+            Self::ATrustSmsDispatch => Some(SEND_ATRUST_SMS),
+            Self::ATrustBind { report_link: false } => Some(BIND_ATRUST_DEVICE),
+            Self::ATrustBind { report_link: true } => Some(REPORT_AND_BIND_ATRUST_DEVICE),
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Sms | Self::ATrustSms { .. } => "短信验证码",
             Self::ATrustSmsDispatch => "等待确认发送短信",
+            Self::ATrustBind { .. } => "等待绑定授信终端",
+            Self::ATrustReplace(_) => "授信终端已满",
             Self::Otp => "动态口令",
-            Self::Captcha => "图形验证码",
+            Self::Captcha | Self::ATrustCaptcha => "图形验证码",
             Self::Radius => "RADIUS 验证",
             Self::Demo => "模拟验证码（输入 246810）",
             Self::LoginRealm(_) => "选择认证域",
@@ -171,6 +259,7 @@ pub enum DemoAction {
     Recover,
     DropChannel,
     RevokeDbAddress,
+    Kick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +388,12 @@ pub enum Message {
     // IPC 21 validates Init before accepting any authentication material.
     Initialized,
     Notice(Notice),
+    /// Keep permission out of free-form captcha input. No answer text can
+    /// opt in to disclosing a physical address.
+    ATrustCaptchaWithLink {
+        id: Uuid,
+        value: Secret,
+    },
 }
 
 impl Message {
@@ -310,6 +405,11 @@ impl Message {
                 | Self::ResumeLogin { .. }
                 | Self::SessionExpired(_)
                 | Self::Answer { .. }
+                | Self::ATrustCaptchaWithLink { .. }
+                | Self::Challenge(Challenge {
+                    kind: ChallengeKind::ATrustReplace(_),
+                    ..
+                })
                 | Self::Publish(_, Some(_), _)
                 | Self::Notice(_)
         )

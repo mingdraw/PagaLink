@@ -243,6 +243,191 @@ async fn negotiation_tags_and_first_optional_topic_stay_stable() {
 }
 
 #[test]
+fn initial_mac_is_scoped_to_two_compatible_atrust_peers() {
+    let atrust = Protocol::ATrust.plugin().ipc;
+    for peer in [
+        IpcOffer::LEGACY,
+        IpcOffer::CURRENT, // build 54, IPC 24 without automatic reporting
+        IpcOffer { max: 23, ..atrust },
+        Protocol::EasyConnect.plugin().ipc,
+        atrust,
+    ] {
+        let agreement = atrust.negotiate(peer).unwrap();
+        assert_eq!(agreement, peer.negotiate(atrust).unwrap());
+        let ipc = agreement.session(session());
+        assert_eq!(ipc.reports_atrust_mac(), peer == atrust);
+        assert_eq!(ipc.supports_captcha_link(), peer.max >= 24);
+    }
+    for protocol in Protocol::SUPPORTED {
+        let offer = protocol.plugin().ipc;
+        assert_eq!(
+            offer
+                .negotiate(offer)
+                .unwrap()
+                .session(session())
+                .reports_atrust_mac(),
+            *protocol == Protocol::ATrust
+        );
+    }
+}
+
+#[test]
+fn terminal_binding_and_end_reasons_require_current_peers() {
+    let current = IpcOffer::CURRENT;
+    for max in BASELINE..=VERSION {
+        let ipc = current
+            .negotiate(IpcOffer { max, ..current })
+            .unwrap()
+            .session(session());
+        let check = |make: &dyn Fn() -> Message, allowed| {
+            assert_eq!(ipc.frame(make()).is_ok(), allowed);
+            assert_eq!(
+                ipc.accept(Frame {
+                    version: max,
+                    session: session(),
+                    msg: make(),
+                })
+                .is_ok(),
+                allowed
+            );
+        };
+        let binding = || {
+            Message::Challenge(Challenge {
+                id: Uuid::new_v4(),
+                kind: ChallengeKind::ATrustBind { report_link: true },
+                expires_at: now() + CODE_TTL,
+                image: vec![],
+            })
+        };
+        let failure = Fault::SessionEnded(crate::SessionEnd::Timeout);
+        check(&binding, max >= 22);
+        check(
+            &|| {
+                Message::Challenge(Challenge {
+                    id: Uuid::new_v4(),
+                    kind: ChallengeKind::ATrustCaptcha,
+                    expires_at: now() + CODE_TTL,
+                    image: vec![0],
+                })
+            },
+            max >= 24,
+        );
+        let consent = || Message::ATrustCaptchaWithLink {
+            id: Uuid::new_v4(),
+            value: Secret::new("fixture"),
+        };
+        assert!(consent().is_sensitive());
+        check(&consent, max >= 24);
+        let replace = |required, name: &str| {
+            Message::Challenge(Challenge {
+                id: Uuid::new_v4(),
+                kind: ChallengeKind::ATrustReplace(TerminalSelection {
+                    limit: 1,
+                    required,
+                    devices: vec![TrustedTerminal {
+                        name: name.into(),
+                        platform: "Windows".into(),
+                        bound_at: String::new(),
+                    }],
+                }),
+                expires_at: now() + CODE_TTL,
+                image: vec![],
+            })
+        };
+        assert!(replace(1, "office").is_sensitive());
+        check(&|| replace(1, "office"), max >= 23);
+        check(&|| replace(0, "office"), false);
+        check(&|| replace(2, "office"), false);
+        check(&|| replace(1, "not\na label"), false);
+        check(&|| replace(1, "https://not-a-label.example"), false);
+        check(&|| Message::Failure(failure), max >= 22);
+        for problem in [
+            crate::AuthProblem::ReportRejected,
+            crate::AuthProblem::CheckRejected,
+            crate::AuthProblem::BindingRejected,
+            crate::AuthProblem::ReplacementRejected,
+        ] {
+            let rejected = Fault::AuthRejected(problem, Some(10_000_006));
+            check(&|| Message::Failure(rejected), max >= 24);
+            check(
+                &|| Message::Stream {
+                    flow: 1,
+                    signal: Signal::Reset(rejected),
+                },
+                false,
+            );
+            let Message::Failure(sent) = ipc.frame(ipc.failure(rejected)).unwrap().msg else {
+                panic!()
+            };
+            assert_eq!(
+                sent,
+                if max < 24 {
+                    Fault::AuthResponse
+                } else {
+                    rejected
+                }
+            );
+        }
+        check(&|| Message::Demo(DemoAction::Kick), max >= 22);
+        for phase in [
+            Phase::SessionTimedOut,
+            Phase::ForcedOffline,
+            Phase::SessionEnded,
+        ] {
+            check(&|| Message::Phase(phase), max >= 22);
+        }
+        check(
+            &|| Message::Failure(Fault::EasySessionEnded(crate::SessionEnd::Timeout)),
+            true,
+        );
+        check(
+            &|| Message::Stream {
+                flow: 1,
+                signal: Signal::Reset(failure),
+            },
+            false,
+        );
+        for reason in [
+            crate::SessionEnd::DeviceRemoved,
+            crate::SessionEnd::DeviceExpired,
+        ] {
+            let invalid = Fault::EasySessionEnded(reason);
+            check(&|| Message::Failure(invalid), false);
+            check(
+                &|| Message::Stream {
+                    flow: 1,
+                    signal: Signal::Reset(invalid),
+                },
+                false,
+            );
+            let fault = Fault::SessionEnded(reason);
+            let Message::Failure(sent) = ipc.failure(fault) else {
+                panic!()
+            };
+            assert_eq!(
+                sent,
+                if max < 22 {
+                    Fault::TailnetExpired
+                } else {
+                    fault
+                }
+            );
+        }
+        let Message::Failure(reason) = ipc.frame(ipc.failure(failure)).unwrap().msg else {
+            panic!()
+        };
+        assert_eq!(
+            reason,
+            if max < 22 {
+                Fault::Reauthenticate
+            } else {
+                failure
+            }
+        );
+    }
+}
+
+#[test]
 fn highest_common_version_and_only_mutually_supported_features() {
     let host = IpcOffer::CURRENT;
     let extra = 1 << 63;
@@ -254,14 +439,20 @@ fn highest_common_version_and_only_mutually_supported_features() {
     };
     let agreed = host.negotiate(future).unwrap();
     assert_eq!(agreed, future.negotiate(host).unwrap());
-    assert_eq!(agreed.version(), 21);
+    assert_eq!(agreed.version(), VERSION);
     assert_eq!(agreed.enabled, NOTICES);
     assert_eq!(
         IpcOffer::LEGACY.negotiate(host).unwrap().session(session()),
         IpcSession::legacy(session())
     );
     for (peer, error) in [
-        (IpcOffer { min: 22, ..future }, Fault::PluginVersion),
+        (
+            IpcOffer {
+                min: VERSION + 1,
+                ..future
+            },
+            Fault::PluginVersion,
+        ),
         (
             IpcOffer {
                 required: extra,

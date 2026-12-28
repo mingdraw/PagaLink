@@ -136,6 +136,7 @@ fn configuration(reply: &Response) -> Result<(Policy, Cstp)> {
     // refresh it. A server disconnect, an expired lease or a required
     // rekey ends the policy and all streams, including between refreshes.
     let mut lifetime = None;
+    let mut session_timeout = None;
     for name in [
         "X-CSTP-Lease-Duration",
         "X-CSTP-Session-Timeout",
@@ -154,6 +155,13 @@ fn configuration(reply: &Response) -> Result<(Policy, Cstp)> {
             let seconds = value.parse::<u32>().map_err(|_| Fault::ResourceResponse)?;
             if seconds > 0 {
                 lifetime = Some(lifetime.map_or(seconds, |old: u32| old.min(seconds)));
+                if matches!(
+                    name,
+                    "X-CSTP-Session-Timeout" | "X-CSTP-Session-Timeout-Remaining"
+                ) {
+                    session_timeout =
+                        Some(session_timeout.map_or(seconds, |old: u32| old.min(seconds)));
+                }
             }
         }
     }
@@ -162,6 +170,7 @@ fn configuration(reply: &Response) -> Result<(Policy, Cstp)> {
         Cstp {
             interval: Duration::from_secs(interval),
             lifetime: lifetime.map(|n| Duration::from_secs(n.into())),
+            session_timeout: lifetime.is_some() && lifetime == session_timeout,
         },
     ))
 }
@@ -169,6 +178,7 @@ fn configuration(reply: &Response) -> Result<(Policy, Cstp)> {
 struct Cstp {
     interval: Duration,
     lifetime: Option<Duration>,
+    session_timeout: bool,
 }
 
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -199,7 +209,7 @@ async fn read_cstp<'a>(
         0 => Ok(Inbound::Ip(payload)),
         3 => Ok(Inbound::Respond(frame(4, payload))),
         4 | 7 => Ok(Inbound::Ignore),
-        5 | 9 => Err(Fault::Reauthenticate),
+        5 | 9 => Err(Fault::SessionEnded(SessionEnd::Ended)),
         8 => Err(Fault::Unsupported),
         _ => Err(Fault::Protocol),
     }
@@ -222,6 +232,13 @@ impl Framing for Cstp {
     fn lifetime(&self) -> Option<Duration> {
         self.lifetime
     }
+    fn expiry_reason(&self) -> Fault {
+        if self.session_timeout {
+            Fault::SessionEnded(SessionEnd::Timeout)
+        } else {
+            Fault::Reauthenticate
+        }
+    }
     fn heartbeat(&self, _: u8) -> Vec<u8> {
         frame(3, &[])
     }
@@ -238,6 +255,14 @@ mod tests {
         let mut response=&b"HTTP/1.1 200 OK\r\nX-CSTP-Address: 10.7.1.3\r\nX-CSTP-Session-Timeout: 0\r\nX-CSTP-Session-Timeout-Remaining: 120\r\nX-CSTP-Lease-Duration: 1800\r\nX-CSTP-Rekey-Time: 10\r\n\r\n"[..];
         let (_, codec) = configuration(&http::headers(&mut response).await.unwrap()).unwrap();
         assert_eq!(codec.lifetime(), Some(Duration::from_secs(120)));
+        assert_eq!(
+            codec.expiry_reason(),
+            Fault::SessionEnded(SessionEnd::Timeout)
+        );
+        let mut response=&b"HTTP/1.1 200 OK\r\nX-CSTP-Address: 10.7.1.3\r\nX-CSTP-Session-Timeout: 120\r\nX-CSTP-Lease-Duration: 60\r\n\r\n"[..];
+        let (_, codec) = configuration(&http::headers(&mut response).await.unwrap()).unwrap();
+        assert_eq!(codec.lifetime(), Some(Duration::from_secs(60)));
+        assert_eq!(codec.expiry_reason(), Fault::Reauthenticate);
     }
     #[tokio::test]
     async fn cstp_handles_split_includes_control_echo_and_disconnect() {
@@ -255,7 +280,7 @@ mod tests {
         assert_eq!(pong, frame(4, b"test"));
         assert!(matches!(
             read_cstp(&mut frame(9, &[]).as_slice(), &mut buf).await,
-            Err(Fault::Reauthenticate)
+            Err(Fault::SessionEnded(SessionEnd::Ended))
         ));
         assert!(matches!(
             read_cstp(&mut b"STF\x01\xff\xff\x00\x00".as_slice(), &mut buf).await,

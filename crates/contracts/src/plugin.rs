@@ -78,7 +78,11 @@ impl Protocol {
         // Keep each capability opt-in, including when adding another protocol.
         PluginSpec {
             id,
-            ipc: IpcOffer::CURRENT,
+            ipc: if matches!(self, ATrust) {
+                IpcOffer::ATRUST
+            } else {
+                IpcOffer::CURRENT
+            },
             capabilities: Capabilities {
                 data_plane,
                 probe,

@@ -451,7 +451,12 @@ impl View {
             None if s.authenticated => "认证已完成",
             None => "认证未完成",
         };
-        let policy = if s.last_grants == 0 && s.phase == Phase::Ready {
+        let policy = if matches!(
+            s.phase,
+            Phase::SessionTimedOut | Phase::ForcedOffline | Phase::SessionEnded
+        ) {
+            "通道已关闭".into()
+        } else if s.last_grants == 0 && s.phase == Phase::Ready {
             "未获取到 TCP 路由".into()
         } else if s.last_grants == 0 {
             "通道未就绪".into()
@@ -1759,8 +1764,8 @@ impl Worker {
                     self.notice(format!("自动连接信息未能更新，{e}"));
                 }
                 self.credentials_dirty = true;
-            } else if s.phase == Phase::Reauthenticate
-                && matches!(s.error, Some(Fault::Reauthenticate | Fault::TailnetExpired))
+            } else if !s.phase.active()
+                && s.error.is_some_and(Fault::invalidates_session)
                 && ((previous.resumable.contains(id) && self.store.has_session(*id))
                     || (!s.authenticated
                         && previous.terminal_only.contains(id)

@@ -99,8 +99,12 @@ impl Colors {
         match phase {
             Phase::Ready => self.good,
             Phase::Offline => self.sub,
-            Phase::Unsupported | Phase::Failed => self.bad,
-            Phase::Waiting | Phase::Reauthenticate | Phase::Degraded => self.warn,
+            Phase::Unsupported | Phase::Failed | Phase::ForcedOffline => self.bad,
+            Phase::Waiting
+            | Phase::Reauthenticate
+            | Phase::Degraded
+            | Phase::SessionTimedOut
+            | Phase::SessionEnded => self.warn,
             _ => self.blue,
         }
     }
@@ -855,11 +859,12 @@ impl Dashboard {
             let approval = view.approval_notice(id).is_some();
             let color = if approval { c.warn } else { c.state(phase) };
             let status_color = match phase {
-                _ if approval => c.warn,
-                Phase::Ready => c.good,
-                Phase::Waiting | Phase::Reauthenticate | Phase::Degraded => c.warn,
-                Phase::Failed | Phase::Unsupported => c.bad,
-                _ => c.sub,
+                Phase::Starting
+                | Phase::Authenticating
+                | Phase::Preparing
+                | Phase::Reconnecting
+                | Phase::Stopping => c.sub,
+                _ => color,
             };
             let item = row()
                 .id(SharedString::from(format!("vpn-{id}")))

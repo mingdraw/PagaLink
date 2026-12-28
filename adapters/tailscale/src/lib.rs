@@ -227,9 +227,9 @@ impl Routes {
 fn check_state(state: &DeviceState) -> Result<()> {
     match state {
         DeviceState::Running => Ok(()),
-        DeviceState::Expired | DeviceState::NodeRemoved | DeviceState::NeedsLogin(_) => {
-            Err(Fault::TailnetExpired)
-        }
+        DeviceState::Expired => Err(Fault::SessionEnded(SessionEnd::DeviceExpired)),
+        DeviceState::NodeRemoved => Err(Fault::SessionEnded(SessionEnd::DeviceRemoved)),
+        DeviceState::NeedsLogin(_) => Err(Fault::TailnetExpired),
         DeviceState::Failed(e) if e.is_permanent() => Err(Fault::TailnetExpired),
         _ => Err(Fault::Network),
     }
@@ -240,7 +240,7 @@ async fn current(device: &Device, accept_routes: bool) -> Result<Routes> {
     check_state(&status.state)?;
     let me = status.self_node.as_ref().ok_or(Fault::Network)?;
     if me.expired {
-        return Err(Fault::TailnetExpired);
+        return Err(Fault::SessionEnded(SessionEnd::DeviceExpired));
     }
     if me.online == Some(false) || status.tun || status.active_exit_node.is_some() {
         return Err(Fault::Network);
@@ -618,6 +618,18 @@ mod tests {
             changed = p.clone();
             changed.id = Uuid::new_v4();
             assert!(configure(&changed, Some(&state)).is_err());
+        }
+    }
+    #[test]
+    fn controller_removal_and_expiry_are_distinct_from_startup_login_and_network_loss() {
+        for (state, reason) in [
+            (DeviceState::Expired, SessionEnd::DeviceExpired),
+            (DeviceState::NodeRemoved, SessionEnd::DeviceRemoved),
+        ] {
+            let fault = check_state(&state).unwrap_err();
+            assert_eq!(fault, Fault::SessionEnded(reason));
+            assert_eq!(fault.login_fault(), Fault::TailnetExpired);
+            assert!(!fault.is_session_network_error(Protocol::Tailscale));
         }
     }
     #[test]

@@ -447,6 +447,48 @@ pub(super) async fn otp(engine: &Engine, p: &Profile) -> ProfileStatus {
     ready(engine, id).await
 }
 
+#[tokio::test]
+async fn live_cstp_and_ppp_termination_frames_end_only_the_signalled_session() {
+    timeout(WAIT, async {
+        let any_ep = Endpoint::new().await;
+        let forti_ep = Endpoint::new().await;
+        let (a, f) = tokio::join!(
+            tls_profile(&any_ep, Protocol::AnyConnect),
+            tls_profile(&forti_ep, Protocol::FortiClient)
+        );
+        let engine = engine(vec![a.clone(), f.clone()], vec![]);
+        let (any, forti_session, mut cstp, mut tunnel) = tokio::join!(
+            otp(&engine, &a),
+            otp(&engine, &f),
+            anyconnect(&any_ep),
+            forti(&forti_ep)
+        );
+        let stopped = |s: &ProfileStatus| !s.phase.active();
+        let check = |s: ProfileStatus| {
+            assert_eq!(s.phase, Phase::SessionEnded);
+            assert_eq!(s.error, Some(Fault::SessionEnded(SessionEnd::Ended)));
+            assert!(s.snapshot.is_none() && s.pid.is_none() && s.attempts == 0);
+        };
+        send(&mut cstp, b"STF\x01\x00\x00\x09\x00").await;
+        check(status(&engine, any.id, stopped).await);
+        let remaining = engine.status(f.id).unwrap();
+        assert_eq!(remaining.phase, Phase::Ready);
+        assert_eq!(remaining.id, forti_session.id);
+
+        ppp(&mut tunnel, LCP, &[5, 77, 0, 4]).await;
+        let logout = async {
+            let mut s = BufReader::new(forti_ep.accept().await.unwrap());
+            request(&mut s, "GET /remote/logout").await;
+            http(&mut s, "", "").await;
+        };
+        let (end, ()) = tokio::join!(status(&engine, forti_session.id, stopped), logout);
+        check(end);
+        engine.shutdown().await;
+    })
+    .await
+    .expect("server termination did not reach the host");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_cstp_and_ppp_authenticate_then_resolve_and_dial_the_same_service() {
     timeout(Duration::from_secs(35), async {

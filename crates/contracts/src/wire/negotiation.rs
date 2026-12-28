@@ -12,6 +12,9 @@ pub const NEGOTIATION_ENV: &str = "PAGALINK_IPC_NEGOTIATE";
 /// Diagnostic topics have their own schema IDs. This bit gives no permission
 /// to change routing, credentials, login phases or stream state.
 pub const NOTICES: u64 = 1;
+// This policy is local to the two aTrust peers. An older host with an
+// unchecked per-captcha option must never opt in by updating its plugin.
+const ATRUST_INITIAL_MAC: u64 = 1 << 1;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
 
@@ -38,6 +41,10 @@ impl IpcOffer {
         supported: NOTICES,
         required: 0,
     };
+    pub const ATRUST: Self = Self {
+        supported: Self::CURRENT.supported | ATRUST_INITIAL_MAC,
+        ..Self::CURRENT
+    };
 
     pub fn negotiate(self, peer: Self) -> Result<IpcAgreement> {
         for offer in [self, peer] {
@@ -52,7 +59,11 @@ impl IpcOffer {
         if version < self.min.max(peer.min) {
             return Err(Fault::PluginVersion);
         }
-        let available = if version >= 21 { NOTICES } else { 0 };
+        let available = match version {
+            24.. => NOTICES | ATRUST_INITIAL_MAC,
+            21.. => NOTICES,
+            _ => 0,
+        };
         let enabled = self.supported & peer.supported & available;
         if (self.required | peer.required) & !enabled != 0 {
             return Err(Fault::PluginCapability);
@@ -107,6 +118,37 @@ impl IpcSession {
         self.version() >= 21
     }
 
+    pub fn supports_binding(self) -> bool {
+        self.version() >= 22
+    }
+
+    pub fn supports_terminal_selection(self) -> bool {
+        self.version() >= 23
+    }
+
+    pub fn supports_captcha_link(self) -> bool {
+        self.version() >= 24
+    }
+
+    pub fn reports_atrust_mac(self) -> bool {
+        self.agreement.enabled & ATRUST_INITIAL_MAC != 0
+    }
+
+    /// Old hosts still receive the revocation and stop, without a new wire tag.
+    pub fn failure(self, reason: Fault) -> Message {
+        if let Fault::AuthRejected(problem, _) = reason
+            && self.version() < 24
+            && problem.requires_ipc24()
+        {
+            return Message::Failure(Fault::AuthResponse);
+        }
+        Message::Failure(if self.version() < 22 {
+            reason.login_fault()
+        } else {
+            reason
+        })
+    }
+
     fn permits(self, msg: &Message) -> Result<()> {
         // Keep this exhaustive. An added variant must explicitly choose its
         // wire versions and required features before any pipe can carry it.
@@ -117,6 +159,60 @@ impl IpcSession {
             | Message::Negotiate(_)
             | Message::Agreement(_) => Err(Fault::Protocol),
             Message::Initialized if !self.confirms_init() => Err(Fault::Protocol),
+            Message::Challenge(Challenge {
+                kind: ChallengeKind::ATrustCaptcha,
+                ..
+            })
+            | Message::ATrustCaptchaWithLink { .. }
+                if !self.supports_captcha_link() =>
+            {
+                Err(Fault::Protocol)
+            }
+            Message::Failure(Fault::AuthRejected(problem, _))
+                if self.version() < 24 && problem.requires_ipc24() =>
+            {
+                Err(Fault::Protocol)
+            }
+            Message::Stream {
+                signal: Signal::Reset(Fault::AuthRejected(problem, _)),
+                ..
+            } if problem.requires_ipc24() => Err(Fault::Protocol),
+            Message::Challenge(Challenge {
+                kind: ChallengeKind::ATrustBind { .. },
+                ..
+            }) if !self.supports_binding() => Err(Fault::Protocol),
+            Message::Challenge(Challenge {
+                kind: ChallengeKind::ATrustReplace(selection),
+                image,
+                ..
+            }) if !self.supports_terminal_selection()
+                || !image.is_empty()
+                || !selection.valid() =>
+            {
+                Err(Fault::Protocol)
+            }
+            Message::Demo(DemoAction::Kick)
+            | Message::Failure(Fault::SessionEnded(_))
+            | Message::Phase(Phase::SessionTimedOut | Phase::ForcedOffline | Phase::SessionEnded)
+                if self.version() < 22 =>
+            {
+                Err(Fault::Protocol)
+            }
+            // A whole-session revocation is never an individual TCP reset.
+            Message::Stream {
+                signal: Signal::Reset(Fault::SessionEnded(_)),
+                ..
+            } => Err(Fault::Protocol),
+            Message::Failure(Fault::EasySessionEnded(
+                crate::SessionEnd::DeviceExpired | crate::SessionEnd::DeviceRemoved,
+            ))
+            | Message::Stream {
+                signal:
+                    Signal::Reset(Fault::EasySessionEnded(
+                        crate::SessionEnd::DeviceExpired | crate::SessionEnd::DeviceRemoved,
+                    )),
+                ..
+            } => Err(Fault::Protocol),
             Message::DerpRetry(_) if self.version() != BASELINE => Err(Fault::Protocol),
             Message::Notice(n)
                 if self.agreement.enabled & NOTICES == 0
@@ -130,6 +226,7 @@ impl IpcSession {
             | Message::Phase(_)
             | Message::Challenge(_)
             | Message::Answer { .. }
+            | Message::ATrustCaptchaWithLink { .. }
             | Message::Publish(..)
             | Message::OpenTcp { .. }
             | Message::Stream { .. }

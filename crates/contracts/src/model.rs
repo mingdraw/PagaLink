@@ -1112,6 +1112,9 @@ pub enum Phase {
     Unsupported,
     Stopping,
     Failed,
+    SessionTimedOut,
+    ForcedOffline,
+    SessionEnded,
 }
 impl Phase {
     pub fn label(self) -> &'static str {
@@ -1128,6 +1131,9 @@ impl Phase {
             Self::Unsupported => "暂不支持",
             Self::Stopping => "断开中",
             Self::Failed => "连接失败",
+            Self::SessionTimedOut => "会话超时",
+            Self::ForcedOffline => "被强制下线",
+            Self::SessionEnded => "会话已结束",
         }
     }
     pub fn active(self) -> bool {

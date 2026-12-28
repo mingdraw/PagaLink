@@ -656,12 +656,33 @@ async fn t09_transient_reconnect_does_not_replay_streams_or_retry_expiry() {
     let mut new_socket = lab.socket(0).await;
     greeting(&mut new_socket, "A 10.0.0.8:5432\n").await;
     lab.engine.demo_action(next.id, DemoAction::Expire).unwrap();
-    let stopped = lab.phase(lab.a, Phase::Reauthenticate).await;
+    let stopped = lab.phase(lab.a, Phase::SessionTimedOut).await;
+    assert_eq!(
+        stopped.error,
+        Some(Fault::SessionEnded(SessionEnd::Timeout))
+    );
+    assert!(stopped.snapshot.is_none() && stopped.pid.is_none());
     assert_eq!(stopped.id, next.id);
     assert_eq!(stopped.attempts, 1);
     closed(&mut new_socket).await;
     assert_eq!(lab.engine.status(lab.b).unwrap().id, other.id);
     echo(&mut peer, "B after expiry").await;
+    let fresh = lab.start(lab.a).await;
+    assert_ne!(fresh.id, stopped.id);
+    let mut kicked = lab.socket(0).await;
+    greeting(&mut kicked, "A 10.0.0.8:5432\n").await;
+    lab.engine.demo_action(fresh.id, DemoAction::Kick).unwrap();
+    let forced = lab.phase(lab.a, Phase::ForcedOffline).await;
+    assert_eq!(
+        forced.error,
+        Some(Fault::SessionEnded(SessionEnd::Administrator))
+    );
+    assert_eq!(forced.id, fresh.id);
+    assert_eq!(forced.attempts, 0);
+    assert!(forced.snapshot.is_none() && forced.pid.is_none() && !forced.phase.active());
+    closed(&mut kicked).await;
+    echo(&mut peer, "B after forced logout").await;
+    assert_eq!(lab.engine.status(lab.b).unwrap().id, other.id);
     lab.finish().await;
 }
 

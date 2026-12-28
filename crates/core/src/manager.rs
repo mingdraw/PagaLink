@@ -24,6 +24,28 @@ pub use nodes::NodeQuestion;
 
 const CLEANUP: Duration = Duration::from_secs(4);
 const MAX_SESSIONS: usize = 16;
+
+fn terminal_phase(error: Fault) -> Phase {
+    match error {
+        Fault::EasySessionEnded(reason) | Fault::SessionEnded(reason) => match reason {
+            SessionEnd::Timeout | SessionEnd::DeviceExpired => Phase::SessionTimedOut,
+            SessionEnd::OtherLogin
+            | SessionEnd::Administrator
+            | SessionEnd::Replaced
+            | SessionEnd::DeviceRemoved => Phase::ForcedOffline,
+            SessionEnd::OutsideHours | SessionEnd::Ended => Phase::SessionEnded,
+        },
+        Fault::Reauthenticate
+        | Fault::TailnetExpired
+        | Fault::TailnetRegistration
+        | Fault::RelayAuth
+        | Fault::PasswordRequired
+        | Fault::Expired
+        | Fault::Authentication => Phase::Reauthenticate,
+        Fault::Unsupported => Phase::Unsupported,
+        _ => Phase::Failed,
+    }
+}
 /// Only a fresh read from an opted-in credential store can authorize silent re-login.
 pub type PasswordSource = Arc<dyn Fn(Uuid) -> Result<Secret> + Send + Sync>;
 
@@ -640,6 +662,23 @@ impl Engine {
         )
     }
     pub fn answer(&self, id: SessionId, challenge: Uuid, value: Secret) -> Result<()> {
+        self.answer_challenge(id, challenge, value, false)
+    }
+    pub fn answer_atrust_captcha_with_link(
+        &self,
+        id: SessionId,
+        challenge: Uuid,
+        value: Secret,
+    ) -> Result<()> {
+        self.answer_challenge(id, challenge, value, true)
+    }
+    fn answer_challenge(
+        &self,
+        id: SessionId,
+        challenge: Uuid,
+        value: Secret,
+        report_link: bool,
+    ) -> Result<()> {
         self.scoped(id, |s| {
             if value.expose().is_empty() || value.expose().len() > 512 {
                 return Err(Fault::Authentication);
@@ -653,8 +692,16 @@ impl Engine {
             if now() >= q.expires_at {
                 return Err(Fault::Expired);
             }
-            if q.kind == ChallengeKind::ATrustSmsDispatch
-                && !value.matches(SEND_ATRUST_SMS.as_bytes())
+            if report_link && q.kind != ChallengeKind::ATrustCaptcha {
+                return Err(Fault::Authentication);
+            }
+            if let Some(expected) = q.kind.confirmation()
+                && !value.matches(expected.as_bytes())
+            {
+                return Err(Fault::Authentication);
+            }
+            if let ChallengeKind::ATrustReplace(choices) = &q.kind
+                && choices.selected(&value).is_none()
             {
                 return Err(Fault::Authentication);
             }
@@ -664,9 +711,16 @@ impl Engine {
                 .as_ref()
                 .ok_or(Fault::ProfileOffline)?
                 .out
-                .send(Message::Answer {
-                    id: challenge,
-                    value,
+                .send(if report_link {
+                    Message::ATrustCaptchaWithLink {
+                        id: challenge,
+                        value,
+                    }
+                } else {
+                    Message::Answer {
+                        id: challenge,
+                        value,
+                    }
                 })
         })?;
         self.notify_change();
@@ -1213,18 +1267,7 @@ impl Engine {
                 } else {
                     let err = result.err().unwrap_or(Fault::ProcessLost);
                     s.status.error = Some(err);
-                    s.status.phase = match err {
-                        Fault::Reauthenticate
-                        | Fault::TailnetExpired
-                        | Fault::TailnetRegistration
-                        | Fault::RelayAuth
-                        | Fault::PasswordRequired
-                        | Fault::Expired
-                        | Fault::Authentication
-                        | Fault::EasySessionEnded(_) => Phase::Reauthenticate,
-                        Fault::Unsupported => Phase::Unsupported,
-                        _ => Phase::Failed,
-                    };
+                    s.status.phase = terminal_phase(err);
                 }
             }
             // Publish completion under the same lock as the terminal phase.
@@ -1360,7 +1403,9 @@ impl Engine {
                     };
                     last=Instant::now();
                     match msg {
-                        Message::Failure(reason)=>break Err(reason),
+                        // A local lease change or rekey can also require a login.
+                        // Only a plugin with evidence of logout may report one.
+                        Message::Failure(reason)=>break Err(if *ready { reason } else { reason.login_fault() }),
                         Message::Stopped=>break Err(Fault::ProcessLost),
                         Message::Pong=>{},
                         Message::Stream{flow,signal}=>if let Err(e)=mux.dispatch(flow,signal){break Err(e)},
@@ -1399,6 +1444,22 @@ impl Engine {
         result
     }
     fn event(&self, id: SessionId, msg: Message) -> Result<()> {
+        if let Message::Challenge(q) = &msg
+            && (q.kind.confirmation().is_some()
+                || matches!(q.kind, ChallengeKind::ATrustReplace(_)))
+        {
+            let state = self.state.lock().unwrap();
+            if !q.image.is_empty()
+                || state
+                    .profiles
+                    .get(&id.profile)
+                    .ok_or(Fault::Stale)?
+                    .protocol
+                    != Protocol::ATrust
+            {
+                return Err(Fault::Protocol);
+            }
+        }
         if let Message::DerpRetry(retry) = &msg {
             let state = self.state.lock().unwrap();
             let profile = state.profiles.get(&id.profile).ok_or(Fault::Stale)?;
@@ -1543,6 +1604,24 @@ impl Engine {
         };
         self.notify_change();
         Some(done)
+    }
+    /// Cancel only the login prompt the user actually saw. A delayed click
+    /// must not tear down a new challenge or a replacement session.
+    pub fn cancel_challenge(&self, id: SessionId, challenge: Uuid) -> Result<()> {
+        self.scoped(id, |s| {
+            if s.status.phase != Phase::Waiting
+                || s.status
+                    .challenge
+                    .as_ref()
+                    .is_none_or(|q| q.id != challenge)
+            {
+                return Err(Fault::Stale);
+            }
+            s.stop();
+            Ok(())
+        })?;
+        self.notify_change();
+        Ok(())
     }
     pub fn request_disconnect(&self, profile: Uuid) {
         let _ = self.begin_disconnect(profile);

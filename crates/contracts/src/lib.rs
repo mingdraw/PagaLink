@@ -36,17 +36,37 @@ pub enum AuthProblem {
     TerminalPending,
     #[error("网关已批准终端授信，请重新连接以完成登录")]
     TerminalApproved,
-    #[error("授信终端数量已达上限，请联系管理员清理旧设备")]
+    #[error("授信终端数量已达上限，当前无法自助移除。请在终端管理中核对绑定，或联系管理员")]
     TerminalLimit,
     #[error("终端已绑定其他账号，请联系管理员核对绑定关系")]
     TerminalInUse,
     #[error("网关未识别本机的终端上报，请联系管理员核对终端接入要求")]
     TerminalReport,
-    #[error("网关要求厂商客户端完成终端认证，PagaLink 无法代办")]
+    #[error("网关未识别当前终端，无法完成授信。请核对终端绑定要求或联系管理员")]
     TerminalClient,
+    /// IPC 24. The primary factor has already issued a ticket. These are
+    /// separate failures and must not trigger another password submission.
+    #[error("网关未接受终端信息上报，无法继续授信。请核对终端接入要求")]
+    ReportRejected,
+    #[error("网关未通过登录复核，请重新连接或联系管理员核对终端状态")]
+    CheckRejected,
+    #[error("网关未接受终端绑定申请，未移除任何旧终端。请核对自助绑定权限")]
+    BindingRejected,
+    #[error("网关未确认终端替换结果，请核对已绑定的终端后再试")]
+    ReplacementRejected,
 }
 
 impl AuthProblem {
+    pub(crate) fn requires_ipc24(self) -> bool {
+        matches!(
+            self,
+            Self::ReportRejected
+                | Self::CheckRejected
+                | Self::BindingRejected
+                | Self::ReplacementRejected
+        )
+    }
+
     /// Documented aTrust terminal replies only. Login success and SMS
     /// dispatch receipts never establish that the terminal was approved.
     pub fn terminal_reply(code: u32) -> Option<Self> {
@@ -101,7 +121,7 @@ pub enum EasyStage {
 
 /// Only fixed categories may cross the worker boundary, never the logout body.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EasySessionEnd {
+pub enum SessionEnd {
     #[error("网关报告账号已在其他设备登录")]
     OtherLogin,
     #[error("管理员已断开连接")]
@@ -114,7 +134,13 @@ pub enum EasySessionEnd {
     Replaced,
     #[error("登录会话已结束，请重新连接")]
     Ended,
+    #[error("控制服务器已移除此设备，请重新注册")]
+    DeviceRemoved,
+    #[error("设备授权已过期，请重新输入预授权密钥")]
+    DeviceExpired,
 }
+// Preserve the public name and the six original discriminants for IPC 20/21.
+pub use SessionEnd as EasySessionEnd;
 
 /// Contains no upstream error strings, hostnames or authentication data.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +344,9 @@ pub enum Fault {
     LoginForm,
     #[error("无法确定 AnyConnect 用户组，请在「编辑连接」中核对用户组后重试")]
     AnyConnectGroup,
+    /// IPC 22. Older plugins retain the EasyConnect-specific variant above.
+    #[error("{0}")]
+    SessionEnded(SessionEnd),
     // Local negotiation errors. Never add these to the frozen v20 fault table.
     #[serde(skip)]
     #[error("主程序与该 VPN 插件没有共同的通信版本，请更换兼容的插件")]
@@ -328,6 +357,25 @@ pub enum Fault {
 }
 
 impl Fault {
+    /// Before the first usable snapshot, there is no online session to
+    /// disconnect. Older clients also only understand these login faults.
+    pub fn login_fault(self) -> Self {
+        match self {
+            Self::SessionEnded(SessionEnd::DeviceExpired | SessionEnd::DeviceRemoved) => {
+                Self::TailnetExpired
+            }
+            Self::SessionEnded(_) => Self::Reauthenticate,
+            other => other,
+        }
+    }
+
+    pub fn invalidates_session(self) -> bool {
+        matches!(
+            self,
+            Self::Reauthenticate | Self::TailnetExpired | Self::SessionEnded(_)
+        )
+    }
+
     /// Session-level transport failures only. Never use this classification
     /// to retry a login submission, an individual dial or a business request.
     pub fn is_session_network_error(self, protocol: Protocol) -> bool {

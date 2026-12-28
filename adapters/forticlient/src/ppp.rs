@@ -1,6 +1,6 @@
 //! FortiGate TLS record envelope with synchronous PPP (RFC 1661/1332).
 //! Negotiate one IPv4 link. No system pppd, default route, or PAP credentials.
-use pagalink_contracts::{Fault, Result, Uuid};
+use pagalink_contracts::{Fault, Result, SessionEnd, Uuid};
 use pagalink_vpn_net::{
     http::{self, Socket},
     ip::{Framing, Inbound, Policy},
@@ -258,7 +258,7 @@ impl Framing for Ppp {
                 let (code, id, body) = parse_control(data)?;
                 match (proto, code) {
                     (LCP, 9) => Ok(Inbound::Respond(echo(self.magic, id, body))),
-                    (_, 5 | 6) => Err(Fault::Reauthenticate),
+                    (_, 5 | 6) => Err(Fault::SessionEnded(SessionEnd::Ended)),
                     (_, 1) => Err(Fault::Network),
                     _ => Ok(Inbound::Ignore),
                 }

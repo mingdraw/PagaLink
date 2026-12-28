@@ -60,6 +60,13 @@ impl Tcp {
     }
 }
 
+/// A single challenge reply. Device reporting is never inferred from the
+/// text of a password, code, or challenge answer.
+pub struct ChallengeReply {
+    pub value: Secret,
+    pub report_link: bool,
+}
+
 pub enum LoginEvent {
     SessionExpired {
         terminal: Option<Secret>,
@@ -67,7 +74,7 @@ pub enum LoginEvent {
     },
     Challenge {
         challenge: Challenge,
-        reply: oneshot::Sender<Secret>,
+        reply: oneshot::Sender<ChallengeReply>,
     },
     Preparing,
 }
@@ -75,6 +82,8 @@ pub enum LoginEvent {
 pub struct Prompts {
     sender: mpsc::Sender<LoginEvent>,
     certificate_review: bool,
+    /// Negotiated for this login only. The address never enters IPC.
+    pub report_atrust_mac: bool,
     pub resume: Option<Arc<Secret>>,
 }
 impl Prompts {
@@ -84,6 +93,7 @@ impl Prompts {
             Self {
                 sender,
                 certificate_review: false,
+                report_atrust_mac: false,
                 resume: None,
             },
             receiver,
@@ -126,6 +136,9 @@ impl Prompts {
         Ok(())
     }
     pub async fn ask(&self, kind: ChallengeKind, image: Vec<u8>) -> Result<Secret> {
+        Ok(self.ask_with_reply(kind, image).await?.value)
+    }
+    async fn ask_with_reply(&self, kind: ChallengeKind, image: Vec<u8>) -> Result<ChallengeReply> {
         if image.len() > 512 * 1024 {
             return Err(Fault::Unsupported);
         }
@@ -159,6 +172,10 @@ impl Prompts {
     /// Only for a synchronous protocol library already running on a blocking worker.
     pub fn ask_blocking(&self, kind: ChallengeKind, image: Vec<u8>) -> Result<Secret> {
         tokio::runtime::Handle::current().block_on(self.ask(kind, image))
+    }
+    pub fn atrust_captcha_blocking(&self, image: Vec<u8>) -> Result<ChallengeReply> {
+        tokio::runtime::Handle::current()
+            .block_on(self.ask_with_reply(ChallengeKind::ATrustCaptcha, image))
     }
     /// Authentication succeeded. The tunnel and its routes still have to
     /// be negotiated and validated before the session may become ready.

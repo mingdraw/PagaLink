@@ -5,7 +5,7 @@ mod handshake_tests;
 mod portal;
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::{
-    Adapter, LoginEvent, Prompts, Tunnel,
+    Adapter, ChallengeReply, LoginEvent, Prompts, Tunnel,
     mux::{self, Inbox, Mux, Outbox},
 };
 use std::{sync::Arc, time::Duration};
@@ -190,7 +190,7 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     let out = Outbox::start(ipc, stdout);
     let drained = out.clone();
     let save_session = plugin.capabilities.resume && profile.auto_connect;
-    let login = login(id, profile, adapter, &out, &mut input);
+    let login = login(ipc, profile, adapter, &out, &mut input);
     let result = match tokio::select! {
         _=out.failed()=>return Err(Fault::ProcessLost),
         res=timeout(Duration::from_secs(360),login)=>res.unwrap_or(Err(Fault::Timeout))
@@ -210,17 +210,17 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
             if let Err(err) = result
                 && err != Fault::Cancelled
             {
-                if save_session && matches!(err, Fault::Reauthenticate | Fault::TailnetExpired) {
+                if save_session && err.invalidates_session() {
                     let _ = out.send(Message::SessionExpired(tunnel.take_terminal_login()));
                 }
-                let _ = out.send(Message::Failure(err));
+                let _ = out.send(ipc.failure(err));
             }
             let _ = timeout(Duration::from_secs(3), tunnel.shutdown()).await;
             result
         }
         Err(e) => {
             if e != Fault::Cancelled {
-                let _ = out.send(Message::Failure(e));
+                let _ = out.send(ipc.failure(e));
             }
             Err(e)
         }
@@ -238,7 +238,7 @@ async fn receive(input: &mut Inbox) -> Result<Message> {
     input.recv().await.ok_or(Fault::ProcessLost)?
 }
 async fn login(
-    id: SessionId,
+    ipc: IpcSession,
     profile: Profile,
     adapter: &dyn Adapter,
     out: &Outbox,
@@ -271,6 +271,10 @@ async fn login(
     };
     out.send(Message::Phase(Phase::Authenticating))?;
     let (mut prompts, mut questions) = Prompts::channel();
+    prompts.report_atrust_mac = profile.protocol == Protocol::ATrust && ipc.reports_atrust_mac();
+    let legacy_link_prompt = profile.protocol == Protocol::ATrust
+        && ipc.supports_captcha_link()
+        && !prompts.report_atrust_mac;
     let can_retire = resume.is_some();
     prompts.resume = resume;
     if interactive {
@@ -284,7 +288,9 @@ async fn login(
                 .map_err(|error| adapter.portal_error(error))?
                 .to_string();
         }
-        adapter.authenticate(id, profile, password, prompts).await
+        adapter
+            .authenticate(ipc.id, profile, password, prompts)
+            .await
     };
     tokio::pin!(task);
     let mut pending = None;
@@ -301,14 +307,31 @@ async fn login(
                     out.send(Message::SessionExpired(terminal))?;
                     sent.send(()).map_err(|_| Fault::Cancelled)?;
                 }
-                LoginEvent::Challenge{challenge,reply} if pending.is_none() && !preparing=>{
+                LoginEvent::Challenge{mut challenge,reply} if pending.is_none() && !preparing=>{
+                    if challenge.kind == ChallengeKind::ATrustCaptcha && !legacy_link_prompt {
+                        challenge.kind = ChallengeKind::Captcha;
+                    }
+                    if let ChallengeKind::ATrustBind { report_link } = challenge.kind
+                        && !ipc.supports_binding()
+                    {
+                        return Err(if report_link {
+                            Fault::AuthRejected(AuthProblem::TerminalClient, Some(75_500_503))
+                        } else {
+                            Fault::AuthRejected(AuthProblem::TerminalRequired, None)
+                        });
+                    }
+                    if matches!(challenge.kind, ChallengeKind::ATrustReplace(_))
+                        && !ipc.supports_terminal_selection()
+                    {
+                        return Err(Fault::AuthRejected(AuthProblem::TerminalLimit, None));
+                    }
                     let certificate = match &challenge.kind {
                         ChallengeKind::Certificate(cert) if first_prompt && interactive => Some(cert.sha256),
                         ChallengeKind::Certificate(_) => return Err(Fault::Protocol),
                         _ => None,
                     };
                     first_prompt = false;
-                    pending=Some((challenge.id,challenge.expires_at,certificate,reply));
+                    pending=Some((challenge.id,challenge.expires_at,certificate,challenge.kind == ChallengeKind::ATrustCaptcha,reply));
                     out.send(Message::Challenge(challenge))?;
                 }
                 LoginEvent::Preparing if pending.is_none() && !preparing=>{
@@ -320,17 +343,19 @@ async fn login(
             msg=receive(input)=> match msg? {
                 Message::Stop=>return Err(Fault::Cancelled),
                 Message::Ping=>out.send(Message::Pong)?,
-                message @ (Message::Answer { .. } | Message::ConfirmCertificate { .. })=>{
-                    let Some((expected,expiry,certificate,reply))=pending.take() else{return Err(Fault::Stale)};
-                    let value = match (message, certificate) {
-                        (Message::Answer{id,value}, None) if id == expected => value,
+                message @ (Message::Answer { .. } | Message::ATrustCaptchaWithLink { .. } | Message::ConfirmCertificate { .. })=>{
+                    let Some((expected,expiry,certificate,captcha,reply))=pending.take() else{return Err(Fault::Stale)};
+                    let (value,report_link) = match (message, certificate) {
+                        (Message::Answer{id,value}, None) if id == expected => (value,false),
+                        (Message::ATrustCaptchaWithLink{id,value}, None)
+                            if id == expected && captcha && !value.expose().is_empty() => (value,true),
                         (Message::ConfirmCertificate{id,sha256}, Some(digest))
-                            if id == expected && sha256 == digest => Secret::new("confirmed"),
+                            if id == expected && sha256 == digest => (Secret::new("confirmed"),false),
                         _ => return Err(Fault::Stale),
                     };
                     if now()>=expiry {return Err(Fault::Expired)}
                     if value.expose().len()>512 {return Err(Fault::Authentication)}
-                    reply.send(value).map_err(|_|Fault::Expired)?;
+                    reply.send(ChallengeReply{value,report_link}).map_err(|_|Fault::Expired)?;
                     out.send(Message::Phase(Phase::Authenticating))?;
                 }
                 _=>return Err(Fault::Protocol),
@@ -476,7 +501,9 @@ async fn work(
                                 Ok(Dial::Review(_)) if purpose == TcpPurpose::IdleCheck => peer.fail(Fault::NodeChanged),
                                 Ok(Dial::Review(cert)) => peer.review(cert),
                                 Ok(Dial::Connected(socket))=>{ let _ = peer.attach(socket, purpose).await; }
-                                Err(e)=>peer.fail(e),
+                                // The control loop owns session revocation. A concurrent
+                                // dial can only fail its own stream, even on old IPC.
+                                Err(e)=>peer.fail(e.login_fault()),
                             }
                         });
                     }

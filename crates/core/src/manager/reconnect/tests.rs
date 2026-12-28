@@ -27,6 +27,44 @@ fn fixture() -> (Engine, Profile, SessionId, CancellationToken) {
 }
 
 #[test]
+fn terminal_phase_distinguishes_remote_logout_from_network_and_prompt_errors() {
+    for (reason, phase) in [
+        (SessionEnd::Timeout, Phase::SessionTimedOut),
+        (SessionEnd::DeviceExpired, Phase::SessionTimedOut),
+        (SessionEnd::DeviceRemoved, Phase::ForcedOffline),
+        (SessionEnd::OtherLogin, Phase::ForcedOffline),
+        (SessionEnd::Administrator, Phase::ForcedOffline),
+        (SessionEnd::Replaced, Phase::ForcedOffline),
+        (SessionEnd::OutsideHours, Phase::SessionEnded),
+        (SessionEnd::Ended, Phase::SessionEnded),
+    ] {
+        for error in [Fault::EasySessionEnded(reason), Fault::SessionEnded(reason)] {
+            assert_eq!(terminal_phase(error), phase);
+            assert!(!phase.active());
+            assert!(!retryable(Protocol::ATrust, true, 0, error));
+            assert!(!retryable(Protocol::EasyConnect, true, 0, error));
+        }
+    }
+    for error in [
+        Fault::Expired,
+        Fault::Authentication,
+        Fault::PasswordRequired,
+        Fault::Reauthenticate,
+    ] {
+        assert_eq!(terminal_phase(error), Phase::Reauthenticate);
+    }
+    for error in [
+        Fault::Timeout,
+        Fault::GatewayTimeout,
+        Fault::Network,
+        Fault::ProcessLost,
+        REFRESH,
+    ] {
+        assert_eq!(terminal_phase(error), Phase::Failed);
+    }
+}
+
+#[test]
 fn only_established_easyconnect_sessions_start_recovery_on_gateway_timeouts() {
     for error in [
         REFRESH,

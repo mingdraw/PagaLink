@@ -7233,7 +7233,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-anyconnect"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7352,7 +7352,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-forticlient"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -7447,7 +7447,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-tailscale"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "geiserx_tailscale",

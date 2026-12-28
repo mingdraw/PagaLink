@@ -551,7 +551,7 @@ fn plugin_inventory_counts_parallel_profiles_and_compares_live_versions(cx: &mut
         w.click("blocks", cx);
         assert_eq!(
             w.find("plugin-atrust").label(),
-            Some("aTrust · 2.0.1 · IPC 21 · 2 / 2 · 可用 · 在线 VPN 仍在使用 1.9.0 · IPC 20")
+            Some(format!("aTrust · 2.0.1 · IPC {VERSION} · 2 / 2 · 可用 · 在线 VPN 仍在使用 1.9.0 · IPC 20").as_str())
         );
         let mut previous = ready_status(profiles[1].id, 1, vec![]);
         previous.plugin_version = Some(plugin_build("2.0.1", BASELINE));
@@ -576,7 +576,7 @@ fn plugin_inventory_counts_parallel_profiles_and_compares_live_versions(cx: &mut
         w.render_frame(cx);
         assert_eq!(
             w.find("plugin-atrust").label(),
-            Some("aTrust · 2.0.1 · IPC 21 · 1 / 2 · 可用")
+            Some(format!("aTrust · 2.0.1 · IPC {VERSION} · 1 / 2 · 可用").as_str())
         );
         assert!(rx.is_empty());
     });
