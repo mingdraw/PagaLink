@@ -221,7 +221,7 @@ async fn handle(
             if socks {
                 reply(&mut socket, 0).await?;
             }
-            flow.relay(socket).await
+            flow.relay_tcp(socket).await
         }
         Err(e) => {
             if socks {

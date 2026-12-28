@@ -22,6 +22,57 @@ fn packet(id: SessionId, signal: Signal) -> Frame {
 }
 
 #[tokio::test]
+async fn full_data_queue_keeps_control_priority_and_ordered_fin() {
+    timeout(Duration::from_secs(2), async {
+        for peer in [IpcOffer::LEGACY, IpcOffer::CURRENT] {
+            let ipc = IpcOffer::CURRENT
+                .negotiate(peer)
+                .unwrap()
+                .session(session());
+            let (writer, reader) = duplex(17);
+            let out = Outbox::start(ipc, writer);
+            // Fill synchronously, before the writer can take its first batch.
+            for i in 1..MAX_FLOWS {
+                out.data
+                    .try_send(StreamWrite {
+                        flow: i as u64,
+                        bytes: Some(vec![i as u8]),
+                    })
+                    .unwrap();
+            }
+            out.ordered(1, None).await.unwrap();
+            assert_eq!(out.data.capacity(), 0);
+            tokio::select! {
+                biased;
+                _ = out.ordered(2, Some(vec![0])) => panic!("exceeded data queue limit"),
+                _ = std::future::ready(()) => {}
+            }
+            out.send(Message::Ping).unwrap();
+            let mut frames = FrameReader::new(ipc, reader);
+            assert!(matches!(frames.recv().await, Ok(Message::Ping)));
+            for i in 1..MAX_FLOWS {
+                assert!(matches!(
+                    frames.recv().await,
+                    Ok(Message::Stream { flow, signal: Signal::Data(bytes) })
+                        if flow == i as u64 && bytes == [i as u8]
+                ));
+            }
+            assert!(matches!(
+                frames.recv().await,
+                Ok(Message::Stream {
+                    flow: 1,
+                    signal: Signal::Fin
+                })
+            ));
+            out.finish().await;
+            assert!(matches!(frames.recv().await, Err(Fault::ProcessLost)));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stream_dispatch_waits_for_activation_and_the_previous_command() {
     timeout(Duration::from_secs(2), async {
         let id = session();
@@ -190,6 +241,108 @@ async fn partial_vectored_writes_drain_before_fin_and_credit() {
                 signal: Signal::Fin
             }
         ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn local_tcp_returns_all_credits_and_can_still_send_after_fin() {
+    timeout(Duration::from_secs(2), async {
+        let id = session();
+        let (output, mut replies) = duplex(4096);
+        let mux = Mux::new(Outbox::start(IpcSession::legacy(id), output));
+        let flow = mux
+            .register(1, Target::new("echo.lab.test", 443).unwrap())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        for i in 0..WINDOW as u8 {
+            mux.dispatch(1, Signal::Data(vec![i; 5])).unwrap();
+        }
+        mux.dispatch(1, Signal::Fin).unwrap();
+        let relay = tokio::spawn(flow.relay_tcp(stream));
+        for i in 0..WINDOW as u8 {
+            let mut bytes = [0; 5];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [i; 5]);
+            assert!(matches!(
+                Frame::read(&mut replies).await.unwrap().accept(id).unwrap(),
+                Message::Stream {
+                    flow: 1,
+                    signal: Signal::Credit
+                }
+            ));
+        }
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        peer.write_all(&[42]).await.unwrap();
+        assert!(matches!(
+            Frame::read(&mut replies).await.unwrap().accept(id).unwrap(),
+            Message::Stream { flow: 1, signal: Signal::Data(data) } if data == [42]
+        ));
+        mux.dispatch(1, Signal::Credit).unwrap();
+        peer.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+        assert!(matches!(
+            Frame::read(&mut replies).await.unwrap().accept(id).unwrap(),
+            Message::Stream {
+                flow: 1,
+                signal: Signal::Fin
+            }
+        ));
+        assert_eq!(mux.count(), 0);
+        assert_eq!(mux.stats.queued.load(Ordering::Relaxed), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_local_batch_never_credits_partially_delivered_data() {
+    timeout(Duration::from_secs(2), async {
+        for cancel in [false, true] {
+            let (control, mut signals) = mpsc::channel(WINDOW);
+            let (data, _data) = mpsc::channel(WINDOW);
+            let mux = Mux::new(Outbox {
+                control,
+                data,
+                failed: CancellationToken::new(),
+            });
+            let flow = mux
+                .register(1, Target::new("echo.lab.test", 443).unwrap())
+                .unwrap();
+            let (stream, mut peer) = duplex(3);
+            mux.dispatch(1, Signal::Data(vec![1, 2])).unwrap();
+            mux.dispatch(1, Signal::Data(vec![3; 8])).unwrap();
+            let relay = tokio::spawn(flow.relay(stream));
+            // A complete first block and part of the second fit, never both.
+            let mut prefix = [0; 3];
+            peer.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, [1, 2, 3]);
+            assert_eq!(mux.stats.queued.load(Ordering::Relaxed), 10);
+            if cancel {
+                mux.dispatch(1, Signal::Reset(Fault::AccessDenied)).unwrap();
+            } else {
+                drop(peer);
+            }
+            assert!(relay.await.unwrap().is_err());
+            assert_eq!(mux.count(), 0);
+            assert_eq!(mux.stats.queued.load(Ordering::Relaxed), 0);
+            assert_eq!(mux.stats.received.load(Ordering::Relaxed), 0);
+            if !cancel {
+                assert!(matches!(
+                    signals.try_recv(),
+                    Ok(Message::Stream {
+                        flow: 1,
+                        signal: Signal::Reset(_)
+                    })
+                ));
+            }
+            assert!(signals.try_recv().is_err());
+        }
     })
     .await
     .unwrap();

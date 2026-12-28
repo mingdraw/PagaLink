@@ -180,7 +180,7 @@ async fn parallel_downloads_in_one_atrust_session() {
                     tls
                 });
                 let (app, stream) = local_tcp_pair().await;
-                forwarders.push(tokio::spawn(flow.unwrap().relay(stream)));
+                forwarders.push(tokio::spawn(flow.unwrap().relay_tcp(stream)));
                 sockets.push((app, peer));
             }
             for width in [1400usize, 32769] {
@@ -310,7 +310,7 @@ async fn run_mixed(measure: bool) {
             let flow = engine.open(Some(id), service).await.unwrap();
             let pair: (Box<dyn pagalink_transport::Stream>, _) = if measure && id != other {
                 let (app, stream) = local_tcp_pair().await;
-                (Box::new(app), tokio::spawn(flow.relay(stream)))
+                (Box::new(app), tokio::spawn(flow.relay_tcp(stream)))
             } else {
                 let (app, stream) = tokio::io::duplex(4096);
                 (Box::new(app), tokio::spawn(flow.relay(stream)))

@@ -23,16 +23,32 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_QUEUE: usize = MAX_FLOWS * (WINDOW + 4);
 
+// Only payloads and FIN must use the ordered queue. Keep the much larger
+// control message variants out of its slots and out of pending send futures.
+struct StreamWrite {
+    flow: u64,
+    bytes: Option<Vec<u8>>, // None is FIN, as on the receiving side.
+}
+
+impl StreamWrite {
+    fn message(self) -> Message {
+        Message::Stream {
+            flow: self.flow,
+            signal: self.bytes.map_or(Signal::Fin, Signal::Data),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Outbox {
     control: mpsc::Sender<Message>,
-    data: mpsc::Sender<Message>,
+    data: mpsc::Sender<StreamWrite>,
     failed: CancellationToken,
 }
 impl Outbox {
     pub fn start(ipc: IpcSession, mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
         let (control, mut high) = mpsc::channel(CONTROL_QUEUE);
-        let (data, mut normal) = mpsc::channel(MAX_FLOWS);
+        let (data, mut normal) = mpsc::channel::<StreamWrite>(MAX_FLOWS);
         let failed = CancellationToken::new();
         let ended = failed.clone();
         tokio::spawn(async move {
@@ -41,14 +57,14 @@ impl Outbox {
                 let msg = tokio::select! {
                     biased;
                     Some(msg) = high.recv() => msg,
-                    Some(msg) = normal.recv() => msg,
+                    Some(write) = normal.recv() => write.message(),
                     else => break,
                 };
                 let ok = timeout(WRITE_TIMEOUT, async {
                     ipc.frame(msg)?
                         .write_batch(&mut writer, &mut scratch, || {
                             high.try_recv()
-                                .or_else(|_| normal.try_recv())
+                                .or_else(|_| normal.try_recv().map(StreamWrite::message))
                                 .ok()
                                 .map(|msg| ipc.frame(msg))
                                 .transpose()
@@ -86,9 +102,9 @@ impl Outbox {
     fn signal(&self, flow: u64, signal: Signal) -> Result<()> {
         self.send(Message::Stream { flow, signal })
     }
-    async fn ordered(&self, flow: u64, signal: Signal) -> Result<()> {
+    async fn ordered(&self, flow: u64, bytes: Option<Vec<u8>>) -> Result<()> {
         self.data
-            .send(Message::Stream { flow, signal })
+            .send(StreamWrite { flow, bytes })
             .await
             .map_err(|_| Fault::ProcessLost)
     }
@@ -399,20 +415,26 @@ impl Flow {
         }
         self.accept(required)?;
         let drain = socket.drain_on_error;
-        if socket.vectored {
-            return self.forward::<true>(socket.stream(), drain).await;
+        let vectored = socket.vectored;
+        let halves = tokio::io::split(socket.stream());
+        if vectored {
+            return self.forward::<true>(halves, drain).await;
         }
-        self.forward::<false>(socket.stream(), drain).await
+        self.forward::<false>(halves, drain).await
     }
     pub async fn relay(self, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
-        self.forward::<false>(stream, false).await
+        self.forward::<false>(tokio::io::split(stream), false).await
+    }
+    /// Both directions stay in one task, so a local TCP socket can lend its
+    /// halves without the allocation and lock required by a generic split.
+    pub async fn relay_tcp(self, mut stream: tokio::net::TcpStream) -> Result<()> {
+        self.forward::<false>(stream.split(), false).await
     }
     async fn forward<const VECTORED: bool>(
         mut self,
-        stream: impl AsyncRead + AsyncWrite + Unpin,
+        (mut input, mut output): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
         drain_on_error: bool,
     ) -> Result<()> {
-        let (mut input, mut output) = tokio::io::split(stream);
         let out = &self.mux.out;
         let id = self.id;
         let stats = &self.mux.stats;
@@ -436,7 +458,7 @@ impl Flow {
                     }
                 };
                 if n == 0 {
-                    return out.ordered(id, Signal::Fin).await;
+                    return out.ordered(id, None).await;
                 }
                 credit.forget();
                 let data = if n >= CHUNK / 2 {
@@ -446,7 +468,7 @@ impl Flow {
                     buf.clear();
                     data
                 };
-                out.ordered(id, Signal::Data(data)).await?;
+                out.ordered(id, Some(data)).await?;
                 progress.fetch_add(1, Ordering::Relaxed);
                 stats.sent.fetch_add(n as u64, Ordering::Relaxed);
             }
