@@ -278,7 +278,15 @@ impl Gateway {
             response.len()
         );
         stream.write_all(reply.as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
+        stream.flush().await.unwrap();
+        // On Windows the client can close after reading Content-Length,
+        // before the fixture finishes sending TLS close_notify.
+        if let Err(error) = stream.shutdown().await {
+            assert!(
+                cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset,
+                "fixture shutdown failed: {error}"
+            );
+        }
         body
     }
 
