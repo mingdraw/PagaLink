@@ -374,22 +374,33 @@ class Releases(unittest.TestCase):
                 "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
                 "browser_download_url": f"{REPO}/releases/download/{tag}/{path.name}"}
 
+    def publish_inputs(self, spec, case):
+        folder = self.work / (spec.tag + case)
+        folder.mkdir()
+        for target in TARGETS:
+            (folder / spec.asset(target)).write_bytes(b"fixture")
+        text = self.work / "notes.md"
+        text.write_text("Release notes", encoding="utf-8")
+        return folder, text
+
     def test_publish_is_draft_until_every_digest_matches(self):
         for spec, broken in [(self.app, False), (self.plugin, False), (self.app, True)]:
-            folder = self.work / (spec.tag + str(broken))
-            folder.mkdir()
-            packages = sorted(folder / spec.asset(t) for t in TARGETS)
-            for package in packages:
-                package.write_bytes(b"fixture")
-            text = self.work / "notes.md"
-            text.write_text("Release notes", encoding="utf-8")
+            folder, text = self.publish_inputs(spec, str(broken))
+            packages = sorted(folder.iterdir())
             calls = []
 
             def fake_api(path, method="GET", data=None):
                 if "?per_page=" in path:
                     return []
+                if path == f"repos/{assets.SLUG}/commits/refs/tags/{spec.tag}":
+                    self.assertEqual(method, "GET")
+                    calls.append(("tag", None))
+                    return {"sha": "sha"}
                 calls.append((method, data))
                 if method == "POST":
+                    self.assertNotIn("target_commitish", data)
+                    self.assertEqual(data["tag_name"], spec.tag)
+                    self.assertTrue(data["draft"])
                     return {"id": 42}
                 if method == "GET":
                     entries = [self.asset(p, spec.tag) for p in folder.iterdir()]
@@ -406,14 +417,57 @@ class Releases(unittest.TestCase):
                         assets.publish(spec, folder, text)
                 else:
                     assets.publish(spec, folder, text)
-                self.assertTrue(calls[0][1]["draft"])
+                self.assertEqual([c[0] for c in calls], ["tag", "POST", "GET"] +
+                                 ([] if broken else ["tag", "PATCH"]))
                 command.assert_called_once_with(["gh", "release", "upload", spec.tag, "--repo", assets.SLUG,
                                                  *packages, folder / "checksums.txt"], check=True)
-                if broken:
-                    self.assertNotIn("PATCH", [c[0] for c in calls])
-                else:
+                if not broken:
                     self.assertEqual(calls[-1], ("PATCH", {"draft": False, "prerelease": bool(spec.plugin),
                                                           "make_latest": "false" if spec.plugin else "true"}))
+
+    def test_missing_or_moved_tag_stops_before_draft(self):
+        for case, response in [("missing", subprocess.CalledProcessError(1, "gh")),
+                               ("moved", {"sha": "different"})]:
+            folder, text = self.publish_inputs(self.app, case)
+            with patch.object(assets, "git", return_value="sha"), patch("subprocess.run") as upload, \
+                    patch.object(assets, "api", side_effect=[[], response]) as api:
+                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    assets.publish(self.app, folder, text)
+                api.assert_called_with(f"repos/{assets.SLUG}/commits/refs/tags/{self.app.tag}")
+                upload.assert_not_called()
+
+    def test_resume_old_sha_draft_rechecks_tag_after_upload(self):
+        spec = self.app
+        draft = {"id": 42, "tag_name": spec.tag, "draft": True, "name": spec.title, "assets": [],
+                 "body": "Release notes\n<!-- pagalink-ci: sha -->", "target_commitish": "sha",
+                 "author": {"login": "github-actions[bot]"}}
+        for remote in ["sha", "moved"]:
+            folder, text = self.publish_inputs(spec, remote)
+
+            def fake_api(path, method="GET", data=None):
+                if "?per_page=" in path:
+                    return [draft]
+                if path == f"repos/{assets.SLUG}/commits/refs/tags/{spec.tag}":
+                    return {"sha": remote if upload.called else "sha"}
+                if path == f"repos/{assets.SLUG}":
+                    return {"default_branch": "main"}
+                self.assertEqual(path, f"{assets.API}/42")
+                entries = [self.asset(p, spec.tag) for p in folder.iterdir()]
+                if method == "GET":
+                    return dict(draft, assets=entries)
+                self.assertEqual(method, "PATCH")
+                self.assertEqual(remote, "sha")
+                self.assertEqual(data["target_commitish"], "main")
+                return dict(draft, **data, assets=entries, html_url="test only")
+
+            with patch.object(assets, "git", return_value="sha"), patch("subprocess.run") as upload, \
+                    patch.object(assets, "api", fake_api):
+                if remote == "moved":
+                    with self.assertRaisesRegex(ValueError, "remote tag"):
+                        assets.publish(spec, folder, text)
+                else:
+                    assets.publish(spec, folder, text)
+                self.assertIn("--clobber", upload.call_args.args[0])
 
 
 if __name__ == "__main__":

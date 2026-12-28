@@ -157,19 +157,27 @@ def drafts_and_latest(spec, head):
     return matching[0], latest
 
 
+def verify_remote_tag(tag, head):
+    # Resolve the commit, not the tag object: annotated tags have a separate SHA.
+    if api(f"repos/{SLUG}/commits/refs/tags/{tag}")["sha"] != head:
+        raise ValueError(f"remote tag {tag} does not match release checkout {head}")
+
+
 def publish(spec, folder, notes):
     files = inventory(spec, folder)
     head = git("rev-parse", "HEAD")
     if git("rev-parse", f"refs/tags/{spec.tag}^{{commit}}") != head:
         raise ValueError("release checkout does not match its Git tag")
     existing, latest = drafts_and_latest(spec, head)
-    # The public release must never advertise a partial, failed or unchecked upload.
-    data = {"tag_name": spec.tag, "target_commitish": head, "name": spec.title,
+    # The tag already exists. Pinning target_commitish to the build SHA triggers
+    # a workflows-write check if main changed its workflows during the build.
+    data = {"tag_name": spec.tag, "name": spec.title,
             "body": notes.read_text(encoding="utf-8") + f"\n<!-- pagalink-ci: {head} -->",
             "draft": True, "prerelease": bool(spec.plugin)}
     if existing and ({a["name"] for a in existing["assets"]} - {p.name for p in files}
                      or existing["body"] != data["body"] or existing["name"] != data["name"]):
         raise ValueError("draft has been edited externally, inspect before retrying")
+    verify_remote_tag(spec.tag, head)
     draft = existing or api(API, "POST", data)
     path = f"{API}/{draft['id']}"
     subprocess.run(["gh", "release", "upload", spec.tag, "--repo", SLUG,
@@ -179,8 +187,12 @@ def publish(spec, folder, notes):
         raise ValueError("unexpected GitHub draft")
     for asset in files:
         verify_asset(uploaded, asset)
-    published = api(path, "PATCH", {"draft": False, "prerelease": bool(spec.plugin),
-                                    "make_latest": "true" if latest else "false"})
+    update = {"draft": False, "prerelease": bool(spec.plugin), "make_latest": "true" if latest else "false"}
+    if uploaded.get("target_commitish") == head:
+        # PATCH also checks the saved target on drafts created by older scripts.
+        update["target_commitish"] = api(f"repos/{SLUG}")["default_branch"]
+    verify_remote_tag(spec.tag, head)
+    published = api(path, "PATCH", update)
     if published["draft"] or published["prerelease"] != bool(spec.plugin):
         raise ValueError("unexpected GitHub release state")
     for asset in files:
