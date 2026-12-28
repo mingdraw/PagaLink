@@ -204,6 +204,16 @@ impl Slot {
             m.close();
         }
     }
+    fn stop(&mut self) {
+        self.cancel.cancel();
+        self.revoke();
+        self.status.phase = if *self.finished.borrow() {
+            Phase::Offline
+        } else {
+            Phase::Stopping
+        };
+        self.status.error = None;
+    }
     fn request_refresh(&mut self, routes: &[Resource]) -> Result<()> {
         self.status.phase = Phase::Preparing;
         self.idle.pause();
@@ -1528,14 +1538,7 @@ impl Engine {
         let done = {
             let mut st = self.state.lock().unwrap();
             let s = st.sessions.get_mut(&profile)?;
-            s.cancel.cancel();
-            s.revoke();
-            s.status.phase = if *s.finished.borrow() {
-                Phase::Offline
-            } else {
-                Phase::Stopping
-            };
-            s.status.error = None;
+            s.stop();
             s.finished.clone()
         };
         self.notify_change();
@@ -1555,7 +1558,10 @@ impl Engine {
             st.shutting_down = true;
             st.sessions.keys().copied().collect::<Vec<_>>()
         };
-        // Revoke every session before waiting for any plugin to exit.
+        self.disconnect_many(ids).await;
+    }
+    /// Revoke every affected session before waiting for any plugin to exit.
+    pub async fn disconnect_many(&self, ids: impl IntoIterator<Item = Uuid>) {
         let pending: Vec<_> = ids
             .into_iter()
             .filter_map(|id| self.begin_disconnect(id))

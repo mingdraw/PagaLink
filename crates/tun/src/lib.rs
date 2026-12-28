@@ -62,15 +62,16 @@ impl Controller {
         }
     }
     pub async fn stop(&mut self) {
+        // Dropping the only status receiver cancels setup or forwarding.
+        // Let the task release its control connection before returning.
+        self.state = None;
         #[cfg(target_os = "macos")]
         {
             self.policy = None;
         }
         if let Some(task) = self.task.take() {
-            task.abort();
             let _ = task.await;
         }
-        self.state = None;
     }
     pub fn start(
         &mut self,

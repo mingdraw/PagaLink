@@ -766,7 +766,13 @@ impl Backend {
         temporary: Option<tempfile::TempDir>,
         directory: &Path,
     ) -> Result<Self> {
-        let config = live_settings(store.load_shared()?, temporary.is_some())?;
+        let mut config = live_settings(store.load_shared()?, temporary.is_some())?;
+        // A crash or an older build can leave an enabled flag behind. Never
+        // acquire a system tunnel from a previous desktop's request.
+        if temporary.is_none() && config.tunnel_enabled {
+            Arc::make_mut(&mut config).tunnel_enabled = false;
+            store.disable_tunnel()?;
+        }
         let passwords = store.passwords();
         let sessions = store.sessions();
         let engine = Engine::new(&config)?
@@ -798,6 +804,7 @@ impl Backend {
             .build()
             .map_err(|_| Fault::ProcessLost)?;
         let mut worker = Worker {
+            commands: rx,
             store,
             updater,
             logs: logs::Journal::default(),
@@ -818,7 +825,7 @@ impl Backend {
         let handle = thread::Builder::new()
             .name("pagalink-control".into())
             .spawn(move || {
-                runtime.block_on(worker.run(rx));
+                runtime.block_on(worker.run());
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 // AppKit can exit the process inside quit(). Drop the lock and temporary
                 // database before advertising shutdown to the UI, including on Windows.
@@ -826,7 +833,7 @@ impl Backend {
                 drop(worker);
                 drop(temporary);
                 Arc::make_mut(&mut data.write().unwrap()).stopped = true;
-                let _ = wake_tx.try_send(());
+                wake_tx.close();
             })
             .map_err(|_| Fault::ProcessLost)?;
         Ok(Self {
@@ -915,6 +922,7 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
 }
 
 struct Worker {
+    commands: Receiver<Action>,
     store: Store,
     updater: update::Controller,
     logs: logs::Journal,
@@ -958,7 +966,8 @@ impl Worker {
             self.notice("旧凭据已停用。系统凭据库尚未完成清理，下次启动时将重试。");
         }
     }
-    async fn run(&mut self, rx: Receiver<Action>) {
+    async fn run(&mut self) {
+        let rx = self.commands.clone();
         let mut engine_events = self.engine.subscribe();
         let timer = |period| {
             let mut tick = interval(period);
@@ -970,26 +979,34 @@ impl Worker {
         let mut interfaces = timer(Duration::from_secs(3));
         let mut maintenance = timer(Duration::from_secs(60));
         let mut previous = None;
-        if cfg!(target_os = "macos") && !self.view.temporary {
+        if !rx.is_closed() && cfg!(target_os = "macos") && !self.view.temporary {
             self.service_jobs.spawn(pagalink_tun::manage_service(
                 pagalink_tun::ServiceAction::Check,
             ));
         } else {
             self.view.service = pagalink_tun::ServiceState::Unavailable;
         }
-        self.bind().await;
+        if !rx.is_closed() {
+            self.bind().await;
+        }
         if !self.view.temporary && std::env::var("PAGALINK_ROLLED_BACK").as_deref() == Ok("1") {
             self.notice("更新未完成，已重新打开原版本。请前往发布页手动更新。");
         }
         self.warn_vault_cleanup();
         self.engine.controller_tick();
         self.publish(false);
-        loop {
+        let mut last = None;
+        while !rx.is_closed() {
             let mut poll = false;
             tokio::select! {
                 biased;
                 cmd=rx.recv()=>{
                     let Ok(action) = cmd else { break };
+                    // async-channel can still deliver queued commands after close.
+                    if rx.is_closed() {
+                        last = Some(action);
+                        break;
+                    }
                     self.engine.controller_tick();
                     let starting = match &action {
                         Action::Start { profile, .. } => Some(*profile),
@@ -1077,16 +1094,43 @@ impl Worker {
             }
             self.publish(poll);
         }
-        self.plugin_jobs.shutdown().await;
-        self.service_jobs.shutdown().await;
-        self.tunnel.stop().await;
-        self.checks.shutdown().await;
-        self.login_checks.shutdown().await;
-        self.demo_tests.shutdown().await;
-        self.entries.shutdown().await;
         // Drain any last session update before the engine revokes its slots.
         self.publish(false);
-        self.engine.shutdown().await;
+        // Revoke all VPNs, close listeners and release the system tunnel
+        // together. No slow child or probe should keep other paths alive.
+        tokio::join!(
+            biased;
+            self.engine.shutdown(),
+            self.entries.shutdown(),
+            self.tunnel.stop(),
+            self.checks.shutdown(),
+            self.login_checks.shutdown(),
+            self.demo_tests.shutdown(),
+            self.plugin_jobs.shutdown(),
+            self.service_jobs.shutdown(),
+        );
+        self.view.socks.clear();
+        self.view.ports.clear();
+        // Preserve accepted local edits in FIFO order without reopening a
+        // listener or sending queued login, verification or service requests.
+        while let Some(action) = last.take().or_else(|| rx.try_recv().ok()) {
+            if matches!(
+                action,
+                Action::Save(..)
+                    | Action::MoveProfile { .. }
+                    | Action::Forget(_)
+                    | Action::Update(update::Command::Automatic(_))
+            ) && let Err(error) = self.handle(action, &mut previous).await
+            {
+                self.notice(error.to_string());
+            }
+        }
+        if self.view.config.tunnel_enabled {
+            Arc::make_mut(&mut self.view.config).tunnel_enabled = false;
+            if let Err(error) = self.store.disable_tunnel() {
+                self.notice(error.to_string());
+            }
+        }
         self.remember.clear();
         self.publish(false);
         self.updater.shutdown();
@@ -1137,6 +1181,9 @@ impl Worker {
         self.sync_tunnel().await;
     }
     async fn sync_tunnel(&mut self) {
+        if self.commands.is_closed() {
+            return;
+        }
         let enabled = cfg!(target_os = "macos")
             && !self.view.temporary
             && self.view.config.tunnel_enabled
@@ -1157,16 +1204,26 @@ impl Worker {
         }
         prepare_entries(&mut config);
         invalidate_entries(&self.view.config, &mut config);
+        if self.commands.is_closed() {
+            config.tunnel_enabled = false;
+        }
         let config = Arc::new(config);
         let prepared = Engine::prepare(&config)?;
         self.login_checks.shutdown().await;
+        let mut changed = Vec::new();
         for p in &self.view.config.profiles {
             if !config.profiles.contains(p) {
                 self.remember.remove(&p.id);
-                self.engine.disconnect(p.id).await;
+                changed.push(p.id);
             }
         }
+        self.engine.disconnect_many(changed).await;
         self.store.save_shared(&config)?;
+        if self.commands.is_closed() {
+            self.view.config = config;
+            self.view.version += 1;
+            return Ok(());
+        }
         self.engine.configure_prepared(&prepared)?;
         self.view.checks.retain(|id, _| {
             self.view
@@ -1364,6 +1421,9 @@ impl Worker {
                         (stored, session, None, false)
                     }
                 };
+                if self.commands.is_closed() {
+                    return Err(Fault::Cancelled);
+                }
                 let keep = keep.then(|| Secret::new(password.expose()));
                 let id = self
                     .engine
@@ -1769,6 +1829,65 @@ mod tests {
             let router = Router::compile(&self.config).unwrap();
             self.replace_sessions(previous, sessions, &router)
         }
+    }
+
+    #[test]
+    fn exit_releases_the_store_and_forgets_only_tunnel_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let guard = tempfile::tempdir().unwrap();
+        let guard_path = guard.path().to_owned();
+        let mut db = Store::open(directory.path()).unwrap();
+        let mut cfg = Settings {
+            tunnel_all: true,
+            appearance: Appearance::Dark,
+            ..Default::default()
+        };
+        crate::desktop::demo(&mut cfg);
+        db.save(&cfg).unwrap();
+        let mut backend = Backend::start(db, Some(guard), directory.path()).unwrap();
+        let client = backend.client.clone();
+        let view = client.view();
+        let mut enabled = view.copy_config();
+        enabled.tunnel_enabled = true;
+        client
+            .send(Action::Save(view.version, enabled.clone()))
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !client.view().config.tunnel_enabled {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "settings not applied"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let done = client.wake_sender();
+        assert!(!done.is_closed());
+        // An already accepted edit remains durable even if quit races the worker.
+        enabled.profiles[0].alias = "退出前改名".into();
+        client
+            .send(Action::Save(client.view().version, enabled.clone()))
+            .unwrap();
+        client.quit();
+        client.quit();
+        assert!(client.send(Action::RetryTunnel).is_err());
+        while !done.is_closed() {
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "shutdown not signaled"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!guard_path.exists());
+        let stopped = client.view();
+        assert!(stopped.stopped && stopped.socks.is_empty());
+        assert_eq!(stopped.tun, pagalink_tun::Status::Off);
+        enabled.tunnel_enabled = false;
+        assert_eq!(*stopped.config, enabled);
+        assert_eq!(
+            Store::open(directory.path()).unwrap().load().unwrap(),
+            enabled
+        );
+        backend.join();
     }
 
     #[test]

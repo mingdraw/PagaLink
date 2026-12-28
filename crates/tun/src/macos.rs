@@ -396,9 +396,42 @@ async fn update(stream: &mut UnixStream, domains: &str) -> Result<(), &'static s
 
 pub async fn run(
     engine: Engine,
+    policy: watch::Receiver<Policy>,
+    status: &watch::Sender<Status>,
+    retry_full: &tokio::sync::Notify,
+) -> Result<(), &'static str> {
+    let mut connection = None;
+    let result = tokio::select! {
+        biased;
+        _ = status.closed() => Ok(()),
+        result = run_session(engine, policy, status, retry_full, &mut connection) => result,
+    };
+    // The packet pump and the local utun descriptor are now dropped. Keep
+    // only the control stream for the helper's cleanup acknowledgment.
+    if let Some(stream) = connection {
+        release(stream, Duration::from_secs(2)).await;
+    }
+    result
+}
+
+async fn release(mut stream: UnixStream, limit: Duration) {
+    // The helper tears down DNS, routes and its own utun before closing its
+    // end. A partially received setup response or update ACK can precede EOF.
+    let _ = timeout(limit, async {
+        stream.shutdown().await?;
+        let mut buf = [0u8; 16];
+        while stream.read(&mut buf).await? != 0 {}
+        Ok::<_, io::Error>(())
+    })
+    .await;
+}
+
+async fn run_session(
+    engine: Engine,
     mut policy: watch::Receiver<Policy>,
     status: &watch::Sender<Status>,
     retry_full: &tokio::sync::Notify,
+    connection: &mut Option<UnixStream>,
 ) -> Result<(), &'static str> {
     let table = output("/usr/sbin/netstat", &["-rn", "-f", "inet"])
         .await
@@ -408,11 +441,11 @@ pub async fn run(
     }
     let mut current = policy.borrow_and_update().clone();
     let mut link = original(&current, true).await?;
-    let mut stream = crate::service::connect().await?;
+    let stream = connection.insert(crate::service::connect().await?);
     stream.write_u8(b'S').await.map_err(|_| SETUP)?;
     let device = timeout(
         LIMIT,
-        stream.async_io(Interest::READABLE, || receive(&stream)),
+        stream.async_io(Interest::READABLE, || receive(stream)),
     )
     .await
     .map_err(|_| SETUP)?
@@ -440,7 +473,7 @@ pub async fn run(
     let network = forward::run(device, engine, policy.clone(), rx, reports);
     let control = async {
         let link = tx.borrow().clone();
-        status.send_replace(installed.sync(&mut stream, &current, &link, true).await?);
+        status.send_replace(installed.sync(stream, &current, &link, true).await?);
         let mut health = forward::Health::default();
         let mut heartbeat = interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -455,7 +488,7 @@ pub async fn run(
                         renew(&tx,&next).await?;
                     }
                     let link = tx.borrow().clone();
-                    status.send_replace(installed.sync(&mut stream, &next, &link, false).await?);
+                    status.send_replace(installed.sync(stream, &next, &link, false).await?);
                     health=forward::Health::default();
                     current=next;
                 }
@@ -463,7 +496,7 @@ pub async fn run(
                     if installed.plan.full && health.failed(sample) {
                         installed.fallback=true;
                         let link=tx.borrow().clone();
-                        status.send_replace(installed.sync(&mut stream,&current,&link,true).await?);
+                        status.send_replace(installed.sync(stream,&current,&link,true).await?);
                     }
                 }
                 _=retry_full.notified()=>{
@@ -472,7 +505,7 @@ pub async fn run(
                         installed.fallback=false;
                         health=forward::Health::default();
                         let link=tx.borrow().clone();
-                        status.send_replace(installed.sync(&mut stream,&current,&link,true).await?);
+                        status.send_replace(installed.sync(stream,&current,&link,true).await?);
                     }
                 }
                 _=heartbeat.tick()=>{
@@ -482,7 +515,7 @@ pub async fn run(
                     if pagalink_platform::Network::changed(&mut previous,sample) || ticks==0 {
                         renew(&tx,&current).await?;
                         let link = tx.borrow().clone();
-                        status.send_replace(installed.sync(&mut stream,&current,&link,true).await?);
+                        status.send_replace(installed.sync(stream,&current,&link,true).await?);
                     }
                 }
                 _=stream.read_u8()=>return Err(IO),
@@ -500,6 +533,56 @@ mod tests {
     use super::*;
     use nix::sys::socket::{ControlMessage, sendmsg};
     use std::io::IoSlice;
+
+    #[tokio::test]
+    async fn stop_waits_for_helper_cleanup_even_with_a_pending_ack() {
+        let (client, mut helper) = UnixStream::pair().unwrap();
+        let (tx, state) = watch::channel(Status::Running);
+        let mut controller = crate::Controller {
+            state: Some(state),
+            task: Some(tokio::spawn(async move {
+                tx.closed().await;
+                release(client, Duration::from_secs(2)).await;
+            })),
+            policy: None,
+            retry_full: Default::default(),
+        };
+        let stop = tokio::spawn(async move {
+            controller.stop().await;
+            controller.stop().await;
+            controller.status()
+        });
+        let mut buf = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(1), helper.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        helper.write_all(b"K").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished(), "must wait for helper EOF");
+        drop(helper);
+        assert_eq!(
+            timeout(Duration::from_secs(1), stop)
+                .await
+                .unwrap()
+                .unwrap(),
+            Status::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_helper_cannot_hold_up_termination() {
+        let (client, _helper) = UnixStream::pair().unwrap();
+        timeout(
+            Duration::from_secs(1),
+            release(client, Duration::from_millis(15)),
+        )
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn real_helper_decodes_full_and_split_frames_without_modifying_routes() {

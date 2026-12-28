@@ -767,17 +767,15 @@ pub fn run() -> pagalink_contracts::Result<()> {
         cx.on_action(move |_: &Quit, _| q.quit());
         let q = client.clone();
         cx.on_app_quit(move |cx| {
-            let q = q.clone();
-            let executor = cx.background_executor().clone();
             q.quit();
-            async move {
-                for _ in 0..250 {
-                    if q.view().stopped {
-                        break;
-                    }
-                    executor.timer(Duration::from_millis(20)).await;
-                }
+            // Normal quit waits asynchronously in the main loop. Native
+            // termination can bypass it, and GPUI only gives returned futures
+            // 200 ms. Keep the process alive for bounded backend cleanup here.
+            if !q.view().stopped {
+                let done = q.wake_sender();
+                let _ = cx.foreground_executor().block_with_timeout(Duration::from_secs(6), done.closed());
             }
+            std::future::ready(())
         })
         .detach();
         let c = client.clone();
@@ -850,7 +848,8 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 let done = cx.update(|cx| {
                     if view.stopped {
                         if let Some(count) = smoke {
-                            if !checked || view.sessions.values().any(|s| s.pid.is_some()) {
+                            if !checked || view.sessions.values().any(|s| s.pid.is_some() || s.phase.active() || s.snapshot.is_some())
+                                || view.config.tunnel_enabled || view.tun != pagalink_tun::Status::Off || !view.socks.is_empty() {
                                 eprintln!("PagaLink smoke failed: tray={tray_ok} expected={count} port_errors={}", view.ports.len());
                                 std::process::exit(1);
                             }

@@ -302,6 +302,17 @@ impl Store {
             tunnel_all,
         })
     }
+    /// End a desktop tunnel lease without touching routing mode, saved
+    /// credentials or entries filtered out of the current view.
+    pub fn disable_tunnel(&self) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE preferences SET tunnel_enabled=0 WHERE id=1 AND tunnel_enabled<>0",
+                [],
+            )
+            .map_err(store_error)?;
+        Ok(())
+    }
     /// Launch-time collisions must not rewrite the rest of the database,
     /// including entries filtered out of the production view.
     pub fn save_unified_port(&self, entry: &Entry, old: u16) -> Result<()> {
@@ -1027,8 +1038,12 @@ mod tests {
         drop(db);
         let mut db = open();
         assert_eq!(db.load().unwrap(), cfg);
+        let original = db.load_shared().unwrap();
+        db.disable_tunnel().unwrap();
+        db.disable_tunnel().unwrap();
         cfg.tunnel_enabled = false;
-        db.save(&cfg).unwrap();
+        assert!(original.tunnel_enabled);
+        assert_eq!(*db.load_shared().unwrap(), cfg);
         drop(db);
         assert_eq!(open().load().unwrap(), cfg);
     }
