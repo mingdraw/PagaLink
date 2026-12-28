@@ -172,7 +172,9 @@ VPN 详情页的[保活倒计时](docs/保活倒计时.png)每秒更新，同时
 
 - 在「连接概览 → VPN 连接」或左侧「我的 VPN」中，拖动名称或六点手柄到目标行。两个列表和托盘使用同一顺序，重启后保留。排序不会改变首选 VPN 或切换已建立的连接。
 - 托盘菜单显示网络入口状态和在线数量。展开某个 VPN 可以查看详情、连接、去验证、取消连接或断开。也可以直接打开「统一路由」「路由诊断」和「设置与日志」。
+- 托盘图标右下角的**绿点**表示虚拟网卡正在接管流量，包括已回退到「仅 VPN 流量」的情况。**黄点**表示至少一个 VPN 已连接，虚拟网卡尚未运行。两者都未就绪时不显示圆点。各 VPN 的具体状态请展开托盘菜单查看。
 - 托盘可用时，关闭窗口会保留连接。macOS 上点击红色关闭按钮或按 ⌘W 会收进菜单栏并隐藏程序坞图标。点击黄色最小化按钮仍保留图标。从菜单栏选择「显示 PagaLink」可恢复窗口和图标。
+- 电脑唤醒后，即使 IP 没变，也会分别复核各 VPN 和原先启用的虚拟网卡。健康的连接会尽量保留。只有发生可重试网络故障的会话才尝试重连。手动断开、网关强制下线或会话过期不会自动重新登录。数据库连接若已中断，请先确认事务状态，PagaLink 不会自动重放 SQL。
 - Linux 使用 StatusNotifierItem 托盘。若桌面没有提供托盘，关闭最后一个窗口会断开连接并退出。需要保留连接时可最小化窗口。
 - 在托盘或「设置与日志」选择「退出 PagaLink」，或在 macOS 按 ⌘Q，会断开全部 VPN，关闭本地入口并停用虚拟网卡。更换应用时请等旧版完全退出，再打开新版并核对「设置与日志」中的构建号。
 
@@ -254,7 +256,7 @@ python3 scripts/update-plugin.py atrust --from-dir dist/build-38 --out-dir dist/
 
 修改[应用图标绘制脚本](scripts/brand.swift)后，在 Mac 上运行 `bash scripts/brand.sh`，重新生成 macOS 的 ICNS、Windows 的 ICO 和窗口内的 PNG。[托盘图标](packaging/PagaLink-tray.svg)单独使用 SVG，修改后重新编译桌面程序即可。macOS 由系统根据菜单栏背景调整图标颜色，Windows 沿用蓝色。
 
-在 Mac 上可用以下调试命令复核常规窗口和最小窗口的布局。自动检查使用独立临时配置，不启用系统虚拟网卡，将应用自身绘制的窗口画面和托盘图标 `tray.png` 保存到 `target/visual-check/` 下的 `normal` 和 `small` 目录。
+在 Mac 上可用以下调试命令复核常规窗口和最小窗口的布局。自动检查使用独立临时配置，不启用系统虚拟网卡，将应用自身绘制的窗口画面和托盘预览 `tray.png`、`tray-vpn.png`、`tray-tunnel.png` 保存到 `target/visual-check/` 下的 `normal` 和 `small` 目录。
 
 ```sh
 cargo build --locked -p pagalink-desktop -p pagalink-session --features pagalink-desktop/visual-check
