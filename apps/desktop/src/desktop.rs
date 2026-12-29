@@ -1485,6 +1485,102 @@ fn popover_bounds(
     Bounds::new(point(x.clamp(min_x, max_x), y.clamp(min_y, max_y)), panel)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn match_macos_display(
+    displays: &[(DisplayId, Size<Pixels>, Bounds<Pixels>)],
+    index: usize,
+    target_size: Size<Pixels>,
+    target_visible: Bounds<Pixels>,
+) -> Option<DisplayId> {
+    let size_eq = |a: Size<Pixels>, b: Size<Pixels>| {
+        (f32::from(a.width) - f32::from(b.width)).abs() <= 1.
+            && (f32::from(a.height) - f32::from(b.height)).abs() <= 1.
+    };
+    let vis_eq = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+        (f32::from(a.origin.x) - f32::from(b.origin.x)).abs() <= 2.
+            && (f32::from(a.origin.y) - f32::from(b.origin.y)).abs() <= 2.
+            && (f32::from(a.size.width) - f32::from(b.size.width)).abs() <= 2.
+            && (f32::from(a.size.height) - f32::from(b.size.height)).abs() <= 2.
+    };
+    if let Some(&(id, sz, vis)) = displays.get(index)
+        && size_eq(sz, target_size)
+        && vis_eq(vis, target_visible)
+    {
+        return Some(id);
+    }
+    if let Some(&(id, _, _)) = displays
+        .iter()
+        .find(|&&(_, sz, vis)| size_eq(sz, target_size) && vis_eq(vis, target_visible))
+    {
+        return Some(id);
+    }
+    if let Some(&(id, _, _)) = displays
+        .iter()
+        .find(|&&(_, sz, _)| size_eq(sz, target_size))
+    {
+        return Some(id);
+    }
+    displays.get(index).map(|&(id, _, _)| id)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_physical_anchor(
+    raw_px: Bounds<Pixels>,
+    displays: &[(DisplayId, Bounds<Pixels>, Bounds<Pixels>)],
+) -> Option<(DisplayId, Bounds<Pixels>)> {
+    const SCALES: [f32; 10] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
+    let scale_rect = |scale: f32| {
+        Bounds::new(
+            point(raw_px.origin.x / scale, raw_px.origin.y / scale),
+            size(raw_px.size.width / scale, raw_px.size.height / scale),
+        )
+    };
+    // Pass 1: strictly inside a monitor's taskbar strip (inside full bounds, outside visible bounds).
+    let mut best_strip: Option<(f32, DisplayId, Bounds<Pixels>)> = None;
+    for scale in SCALES {
+        let scaled = scale_rect(scale);
+        let center = scaled.center();
+        for &(id, full, visible) in displays {
+            if full.contains(&center) && !visible.contains(&center) {
+                let score = (f32::from(scaled.size.height) - 32.).abs();
+                if best_strip.is_none_or(|(best, _, _)| score < best) {
+                    best_strip = Some((score, id, scaled));
+                }
+            }
+        }
+    }
+    if let Some((_, id, rect)) = best_strip {
+        return Some((id, rect));
+    }
+    // Pass 2: auto-hide taskbar near any monitor edge with reasonable icon height.
+    for scale in SCALES {
+        let scaled = scale_rect(scale);
+        let center = scaled.center();
+        let h = f32::from(scaled.size.height);
+        if !(14.0..=56.0).contains(&h) {
+            continue;
+        }
+        for &(id, full, _) in displays {
+            if !full.contains(&center) {
+                continue;
+            }
+            let near_edge = (center.x - full.left()).abs() <= px(64.)
+                || (full.right() - center.x).abs() <= px(64.)
+                || (center.y - full.top()).abs() <= px(64.)
+                || (full.bottom() - center.y).abs() <= px(64.);
+            if near_edge {
+                return Some((id, scaled));
+            }
+        }
+    }
+    // Pass 3: try unscaled inside full bounds.
+    let center = raw_px.center();
+    displays
+        .iter()
+        .find(|&&(_, full, _)| full.contains(&center))
+        .map(|&(id, _, _)| (id, raw_px))
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn toggle_popover(
@@ -1495,9 +1591,9 @@ fn toggle_popover(
     main_window: Rc<Cell<Option<AnyWindowHandle>>>,
     popover_window: Rc<Cell<Option<AnyWindowHandle>>>,
     last_dismiss: Rc<Cell<Option<Instant>>>,
-    anchor: Option<Bounds<Pixels>>,
+    anchor: Option<crate::tray::PopoverAnchor>,
 ) {
-    use crate::tray::popover;
+    use crate::tray::{DisplayTarget, popover};
 
     if let Some(handle) = popover_window.get() {
         let _ = handle.update(cx, |_, w, _| w.remove_window());
@@ -1515,14 +1611,43 @@ fn toggle_popover(
         px(popover::POPOVER_WIDTH),
         px(popover::popover_height(&view)),
     );
-    let display = anchor
-        .and_then(|rect| {
-            let center = rect.center();
-            cx.displays()
-                .into_iter()
-                .find(|d| d.bounds().contains(&center))
-        })
-        .or_else(|| cx.primary_display());
+    let displays = cx.displays();
+    let (display, anchor_rect) = match anchor {
+        #[cfg(target_os = "macos")]
+        Some(a) => match a.target {
+            DisplayTarget::LocalScreen {
+                index,
+                size: screen_size,
+                visible,
+            } => {
+                let infos: Vec<_> = displays
+                    .iter()
+                    .map(|d| (d.id(), d.bounds().size, d.visible_bounds()))
+                    .collect();
+                let found = match_macos_display(&infos, index, screen_size, visible)
+                    .and_then(|id| displays.iter().find(|d| d.id() == id).cloned());
+                (found.or_else(|| cx.primary_display()), Some(a.rect))
+            }
+            DisplayTarget::PhysicalRect => (cx.primary_display(), Some(a.rect)),
+        },
+        #[cfg(target_os = "windows")]
+        Some(a) => match a.target {
+            DisplayTarget::PhysicalRect => {
+                let infos: Vec<_> = displays
+                    .iter()
+                    .map(|d| (d.id(), d.bounds(), d.visible_bounds()))
+                    .collect();
+                if let Some((id, logical_rect)) = resolve_physical_anchor(a.rect, &infos) {
+                    let found = displays.iter().find(|d| d.id() == id).cloned();
+                    (found.or_else(|| cx.primary_display()), Some(logical_rect))
+                } else {
+                    (cx.primary_display(), Some(a.rect))
+                }
+            }
+            DisplayTarget::LocalScreen { .. } => (cx.primary_display(), Some(a.rect)),
+        },
+        None => (cx.primary_display(), None),
+    };
     let (display_bounds, visible_bounds) = display
         .as_ref()
         .map(|d| (d.bounds(), d.visible_bounds()))
@@ -1531,7 +1656,7 @@ fn toggle_popover(
             (full, full)
         });
     let bounds = popover_bounds(
-        anchor,
+        anchor_rect,
         display_bounds,
         visible_bounds,
         panel,
@@ -1734,6 +1859,14 @@ mod tests {
         let mac_pos = popover_bounds(Some(mac_anchor), full, mac_vis, panel, true);
         assert_eq!(mac_pos.origin, point(px(1072.), px(36.)));
 
+        // macOS secondary display uses display-local coordinates (origin 0,0).
+        let mac_sec_full = Bounds::new(point(px(0.), px(0.)), size(px(2560.), px(1440.)));
+        let mac_sec_vis = Bounds::new(point(px(0.), px(25.)), size(px(2560.), px(1415.)));
+        let mac_sec_anchor = Bounds::new(point(px(2388.), px(0.)), size(px(28.), px(24.)));
+        let mac_sec_pos =
+            popover_bounds(Some(mac_sec_anchor), mac_sec_full, mac_sec_vis, panel, true);
+        assert_eq!(mac_sec_pos.origin, point(px(2192.), px(33.)));
+
         // Windows bottom taskbar.
         let bot_vis = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(852.)));
         let bot_anchor = Bounds::new(point(px(1200.), px(860.)), size(px(24.), px(24.)));
@@ -1774,5 +1907,94 @@ mod tests {
             popover_bounds(None, full, bot_vis, panel, false).origin,
             point(px(1072.), px(444.))
         );
+    }
+
+    #[test]
+    fn match_macos_display_prefers_index_and_handles_reordered_screens() {
+        use super::match_macos_display;
+        use gpui_kit::{Bounds, DisplayId, point, px, size};
+
+        let d1 = DisplayId::new(10);
+        let d2 = DisplayId::new(20);
+        let identical = [
+            (
+                d1,
+                size(px(2560.), px(1440.)),
+                Bounds::new(point(px(0.), px(25.)), size(px(2560.), px(1415.))),
+            ),
+            (
+                d2,
+                size(px(2560.), px(1440.)),
+                Bounds::new(point(px(0.), px(25.)), size(px(2560.), px(1415.))),
+            ),
+        ];
+        assert_eq!(
+            match_macos_display(
+                &identical,
+                1,
+                size(px(2560.), px(1440.)),
+                Bounds::new(point(px(0.), px(25.)), size(px(2560.), px(1415.))),
+            ),
+            Some(d2)
+        );
+
+        let mixed = [
+            (
+                d1,
+                size(px(2560.), px(1440.)),
+                Bounds::new(point(px(0.), px(25.)), size(px(2560.), px(1415.))),
+            ),
+            (
+                d2,
+                size(px(1512.), px(982.)),
+                Bounds::new(point(px(0.), px(37.)), size(px(1512.), px(945.))),
+            ),
+        ];
+        // Reordered relative to NSScreen index 0.
+        assert_eq!(
+            match_macos_display(
+                &mixed,
+                0,
+                size(px(1512.), px(982.)),
+                Bounds::new(point(px(0.), px(37.)), size(px(1512.), px(945.))),
+            ),
+            Some(d2)
+        );
+    }
+
+    #[test]
+    fn resolve_physical_anchor_handles_windows_dpi_scales_and_taskbar_edges() {
+        use super::resolve_physical_anchor;
+        use gpui_kit::{Bounds, DisplayId, point, px, size};
+
+        let d1 = DisplayId::new(1);
+        let d2 = DisplayId::new(2);
+        let primary = (
+            d1,
+            Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))),
+            Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(852.))),
+        );
+        let secondary_left = (
+            d2,
+            Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.))),
+            Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1032.))),
+        );
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let raw = Bounds::new(
+                point(px(1280. * scale), px(860. * scale)),
+                size(px(24. * scale), px(32. * scale)),
+            );
+            let (id, logical) = resolve_physical_anchor(raw, &[primary, secondary_left]).unwrap();
+            assert_eq!(id, d1, "scale={scale}");
+            assert_eq!(logical.origin, point(px(1280.), px(860.)), "scale={scale}");
+        }
+        // Secondary monitor with negative X origin at 150% DPI.
+        let sec_raw = Bounds::new(
+            point(px(-200. * 1.5), px(1040. * 1.5)),
+            size(px(24. * 1.5), px(32. * 1.5)),
+        );
+        let (id, logical) = resolve_physical_anchor(sec_raw, &[primary, secondary_left]).unwrap();
+        assert_eq!(id, d2);
+        assert_eq!(logical.origin, point(px(-200.), px(1040.)));
     }
 }

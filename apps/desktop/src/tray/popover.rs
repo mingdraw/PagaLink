@@ -29,16 +29,16 @@ const ALERT_ROW_H: f32 = 30.;
 const FOOTER_H: f32 = 42.;
 const ROW_COMPACT_H: f32 = 38.;
 const ROW_ACTIVE_H: f32 = 48.;
-const LIST_MAX_H: f32 = 288.;
+const MAX_VISIBLE_VPNS: usize = 4;
 
 const FILTER_THRESHOLD: usize = 5;
-const SEARCH_BUTTON_THRESHOLD: usize = 6;
+const SEARCH_BUTTON_THRESHOLD: usize = 5;
 const SEARCH_AUTO_THRESHOLD: usize = 8;
 
-/// Estimate popover height from profile count, state, and alert banners so the
-/// window opens cleanly aligned to whole rows without mid-row clipping.
-pub(crate) fn popover_height(view: &View) -> f32 {
-    let profiles = view.config.profiles.len();
+/// Estimate popover height from visible rows, state, search bar, and alert banners
+/// so the window aligns cleanly to whole rows without blank space or mid-row clipping.
+fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool) -> f32 {
+    let total = view.config.profiles.len();
     let online = view
         .config
         .profiles
@@ -68,19 +68,19 @@ pub(crate) fn popover_height(view: &View) -> f32 {
         1 => ALERT_ROW_H + 8.,
         _ => ALERT_ROW_H * 2. + 6. + 8.,
     };
-    let section_h = if profiles > 0 { SECTION_H } else { 0. };
-    let search_h = if profiles >= SEARCH_AUTO_THRESHOLD {
+    let section_h = if total > 0 { SECTION_H } else { 0. };
+    let search_h = if search_open && total >= SEARCH_BUTTON_THRESHOLD {
         SEARCH_H
     } else {
         0.
     };
-    let list_h = if profiles == 0 {
+    let list_h = if total == 0 || visible_profiles.is_empty() {
         56.
     } else {
-        let sum_row_h: f32 = view
-            .config
-            .profiles
+        let shown = visible_profiles.len().min(MAX_VISIBLE_VPNS);
+        let rows_h: f32 = visible_profiles
             .iter()
+            .take(shown)
             .map(|p| {
                 let expanded =
                     view.phase(p.id) != Phase::Offline || view.approval_notice(p.id).is_some();
@@ -91,11 +91,17 @@ pub(crate) fn popover_height(view: &View) -> f32 {
                 }
             })
             .sum();
-        (sum_row_h + profiles.saturating_sub(1) as f32 + 10.).min(LIST_MAX_H)
+        rows_h + shown.saturating_sub(1) as f32 + 10.
     };
-    // Outer border (2) + header + divider (1) + strip + alerts + section + search + list + bottom gap (10) + footer.
+    // Outer border (2) + header + divider (1) + strip + alerts + section + search + list + bottom margin (10) + footer.
     (2. + header_h + 1. + STRIP_H + alert_h + section_h + search_h + list_h + 10. + FOOTER_H)
         .min(540.)
+}
+
+pub(crate) fn popover_height(view: &View) -> f32 {
+    let all: Vec<&Profile> = view.config.profiles.iter().collect();
+    let search_open = view.config.profiles.len() >= SEARCH_AUTO_THRESHOLD;
+    desired_height(view, &all, search_open)
 }
 
 #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
@@ -371,6 +377,8 @@ pub(crate) struct TrayPopover {
     online_only: bool,
     search_open: bool,
     search: Option<Entity<InputState>>,
+    last_height: f32,
+    last_shown: usize,
     _search_sub: Option<Subscription>,
     _activation: Subscription,
     _appearance: Subscription,
@@ -402,7 +410,9 @@ impl TrayPopover {
                 cx.notify();
             }
         });
-        let search_open = client.view().config.profiles.len() >= SEARCH_AUTO_THRESHOLD;
+        let total = client.view().config.profiles.len();
+        let search_open = total >= SEARCH_AUTO_THRESHOLD;
+        let last_height = f32::from(window.viewport_size().height);
         let mut this = Self {
             client,
             telemetry,
@@ -413,6 +423,8 @@ impl TrayPopover {
             online_only: false,
             search_open,
             search: None,
+            last_height,
+            last_shown: total,
             _search_sub: None,
             _activation,
             _appearance,
@@ -551,13 +563,57 @@ impl TrayPopover {
             ))
     }
 
-    pub(crate) fn render_panel(&self, v: &View, c: theme::Colors, cx: &mut Context<Self>) -> Div {
-        let online = v
+    fn filtered_profiles<'a>(
+        &self,
+        v: &'a View,
+        online: usize,
+        cx: &Context<Self>,
+    ) -> (bool, bool, Vec<&'a Profile>) {
+        let total = v.config.profiles.len();
+        let online_only = self.online_only && online > 0;
+        let query = if self.search_open && total >= SEARCH_BUTTON_THRESHOLD {
+            self.search
+                .as_ref()
+                .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let filtered = v
             .config
             .profiles
             .iter()
-            .filter(|p| v.phase(p.id) == Phase::Ready)
-            .count();
+            .filter(|p| {
+                if online_only {
+                    let active = v.phase(p.id).active() || v.approval_notice(p.id).is_some();
+                    if !active {
+                        return false;
+                    }
+                }
+                if !query.is_empty() {
+                    let matches = p.alias.to_ascii_lowercase().contains(&query)
+                        || p.protocol.label().to_ascii_lowercase().contains(&query)
+                        || p.gateway.to_ascii_lowercase().contains(&query);
+                    if !matches {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        (online_only, online_only || !query.is_empty(), filtered)
+    }
+
+    pub(crate) fn render_panel(
+        &self,
+        v: &View,
+        online: usize,
+        online_only: bool,
+        is_filtered: bool,
+        filtered_profiles: Vec<&Profile>,
+        c: theme::Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let total = v.config.profiles.len();
         let unresolved = v
             .conflicts
@@ -619,39 +675,7 @@ impl TrayPopover {
             );
         }
 
-        let online_only = self.online_only && online > 0;
-        let query = if self.search_open && total >= SEARCH_BUTTON_THRESHOLD {
-            self.search
-                .as_ref()
-                .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let filtered_profiles: Vec<_> = v
-            .config
-            .profiles
-            .iter()
-            .filter(|p| {
-                if online_only {
-                    let active = v.phase(p.id).active() || v.approval_notice(p.id).is_some();
-                    if !active {
-                        return false;
-                    }
-                }
-                if !query.is_empty() {
-                    let matches = p.alias.to_ascii_lowercase().contains(&query)
-                        || p.protocol.label().to_ascii_lowercase().contains(&query)
-                        || p.gateway.to_ascii_lowercase().contains(&query);
-                    if !matches {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
         let shown = filtered_profiles.len();
-        let is_filtered = online_only || !query.is_empty();
 
         let section_bar = (total > 0).then(|| {
             let section_label = if is_filtered {
@@ -1077,6 +1101,35 @@ fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>
 impl Render for TrayPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.client.view();
+        let online = view
+            .config
+            .profiles
+            .iter()
+            .filter(|p| view.phase(p.id) == Phase::Ready)
+            .count();
+        let (online_only, is_filtered, filtered) = self.filtered_profiles(&view, online, cx);
+        let shown = filtered.len();
+        if shown != self.last_shown {
+            self.last_shown = shown;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        let raw_h = desired_height(&view, &filtered, self.search_open);
+        let max_h = window.display(cx).map_or(540., |d| {
+            (f32::from(d.visible_bounds().size.height) - 16.).clamp(200., 540.)
+        });
+        let target_h = raw_h.min(max_h);
+        if (target_h - self.last_height).abs() > 0.5 {
+            self.last_height = target_h;
+            window.defer(cx, move |window, _cx| {
+                #[cfg(target_os = "macos")]
+                let resized = super::macos::resize_popover_top_pinned(POPOVER_WIDTH, target_h);
+                #[cfg(not(target_os = "macos"))]
+                let resized = false;
+                if !resized {
+                    window.resize(size(px(POPOVER_WIDTH), px(target_h)));
+                }
+            });
+        }
         let dark = view
             .config
             .appearance
@@ -1101,7 +1154,7 @@ impl Render for TrayPopover {
                     }
                 }
             }))
-            .child(self.render_panel(&view, c, cx))
+            .child(self.render_panel(&view, online, online_only, is_filtered, filtered, c, cx))
     }
 }
 
@@ -1310,7 +1363,12 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
             )
     });
 
-    let mut list = col().flex_1().min_h_0().p(px(4.)).gap(px(0.));
+    let mut list = col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .p(px(4.))
+        .gap(px(0.));
     let mut prev_expanded = false;
     for (idx, p) in view.config.profiles.iter().enumerate() {
         let phase = view.phase(p.id);
@@ -1498,8 +1556,21 @@ mod tests {
 
     #[gpui_kit::test]
     fn popover_handles_many_vpns_filtering_and_exact_height(cx: &mut TestAppContext) {
+        use super::SEARCH_H;
+        use crate::backend::empty_status;
+
+        let mut four_cfg = Settings::default();
+        for i in 0..4 {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("节点 {i}");
+            four_cfg.profiles.push(p);
+        }
+        crate::backend::prepare_entries(&mut four_cfg);
+        let (four_client, _four_rx) = Client::for_test(four_cfg);
+        let four_offline_h = popover_height(&four_client.view());
+
         let mut cfg = Settings::default();
-        for i in 0..8 {
+        for i in 0..6 {
             let mut p = Profile::demo(i % 2 == 1);
             p.alias = format!("节点 {i}");
             cfg.profiles.push(p);
@@ -1509,9 +1580,14 @@ mod tests {
         let offline_id = cfg.profiles[2].id;
         let (client, _rx) = Client::for_test(cfg);
         let offline_h = popover_height(&client.view());
-        for id in online_ids {
-            client.test_status(ready_status(id, 1, vec![]));
-        }
+        assert_eq!(
+            offline_h, four_offline_h,
+            "6 offline VPNs must cap at 4 visible rows"
+        );
+        let s0 = ready_status(online_ids[0], 1, vec![]);
+        let s1 = ready_status(online_ids[1], 1, vec![]);
+        client.test_status(s0.clone());
+        client.test_status(s1.clone());
         let online_h = popover_height(&client.view());
         assert!(
             online_h > offline_h,
@@ -1538,8 +1614,56 @@ mod tests {
             Root::new(view, w, cx)
         });
 
+        // 1. Disconnecting all online VPNs shrinks the window dynamically (no blank space).
+        client.test_status(empty_status(s0.id));
+        client.test_status(empty_status(s1.id));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert_eq!(w.bounds().size.height, px(offline_h));
+        })
+        .unwrap();
+
+        // 2. Opening and closing search expands and shrinks the window.
         cx.update_window(handle.into(), |_, w, cx| {
             w.render_frame(cx);
+            w.click("tray-toggle-search", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert_eq!(w.bounds().size.height, px(offline_h + SEARCH_H));
+        })
+        .unwrap();
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("tray-toggle-search", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert_eq!(w.bounds().size.height, px(offline_h));
+        })
+        .unwrap();
+
+        // 3. Bring 2 VPNs online, filter to online only, verify dynamic shrink from 4 rows to 2.
+        client.test_status(ready_status(online_ids[0], 2, vec![]));
+        client.test_status(ready_status(online_ids[1], 2, vec![]));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert_eq!(w.bounds().size.height, px(online_h));
             assert!(
                 w.try_find(SharedString::from(format!("tray-toggle-{}", online_ids[0])))
                     .is_some()
@@ -1551,6 +1675,15 @@ mod tests {
 
             w.click("tray-filter-online", cx);
             w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(
+                w.bounds().size.height < px(online_h),
+                "filtered={:?} online={online_h}",
+                w.bounds().size.height
+            );
             assert!(
                 w.try_find(SharedString::from(format!("tray-toggle-{}", online_ids[0])))
                     .is_some()
@@ -1562,6 +1695,11 @@ mod tests {
 
             w.click("tray-filter-all", cx);
             w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert_eq!(w.bounds().size.height, px(online_h));
             assert!(
                 w.try_find(SharedString::from(format!("tray-toggle-{offline_id}")))
                     .is_some()

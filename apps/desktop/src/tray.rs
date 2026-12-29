@@ -3,7 +3,7 @@ use crate::{
     ui::Page,
 };
 #[cfg(not(target_os = "linux"))]
-use gpui_kit::{Bounds, Pixels};
+use gpui_kit::{Bounds, Pixels, Size};
 use gpui_kit::{SvgRenderer, SvgSize, size};
 use image_codec::RgbaImage;
 use pagalink_contracts::{Phase, Uuid, wire::SessionId};
@@ -32,6 +32,13 @@ pub(crate) mod popover;
 mod windows;
 
 #[cfg(not(target_os = "linux"))]
+struct TrayClick {
+    event: TrayIconEvent,
+    #[cfg(target_os = "macos")]
+    mouse: Option<(f64, f64)>,
+}
+
+#[cfg(not(target_os = "linux"))]
 pub struct Tray {
     icon: TrayIcon,
     #[cfg(target_os = "macos")]
@@ -39,7 +46,7 @@ pub struct Tray {
     #[cfg(target_os = "windows")]
     symbol: RgbaImage,
     events: async_channel::Receiver<MenuEvent>,
-    clicks: async_channel::Receiver<TrayIconEvent>,
+    clicks: async_channel::Receiver<TrayClick>,
     state: MenuState,
     commands: HashMap<MenuId, Command>,
 }
@@ -111,11 +118,33 @@ pub(crate) enum Destination {
     Connect(Uuid, u64),
 }
 
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DisplayTarget {
+    /// macOS: match `cx.displays()` by NSScreen index plus display-local size & visible bounds.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    LocalScreen {
+        index: usize,
+        size: Size<Pixels>,
+        visible: Bounds<Pixels>,
+    },
+    /// Windows: physical tray icon rect resolved against `cx.displays()` via safe taskbar-strip DPI matching.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    PhysicalRect,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PopoverAnchor {
+    pub target: DisplayTarget,
+    pub rect: Bounds<Pixels>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TraySignal {
     Open(Destination),
     #[cfg(not(target_os = "linux"))]
-    TogglePopover(Option<Bounds<Pixels>>),
+    TogglePopover(Option<PopoverAnchor>),
 }
 
 #[derive(Clone, Copy)]
@@ -376,7 +405,12 @@ impl Tray {
                     ..
                 }
             ) {
-                let _ = click_tx.try_send(event);
+                let click = TrayClick {
+                    event,
+                    #[cfg(target_os = "macos")]
+                    mouse: macos::mouse_location(),
+                };
+                let _ = click_tx.try_send(click);
                 let _ = click_wake.try_send(());
             }
         }));
@@ -406,9 +440,9 @@ impl Tray {
         if let Some(dest) = show {
             signal = Some(TraySignal::Open(dest));
         }
-        while let Ok(event) = self.clicks.try_recv() {
+        while let Ok(click) = self.clicks.try_recv() {
             if signal.is_none() {
-                let anchor = self.anchor_from_event(&event);
+                let anchor = self.anchor_from_click(&click);
                 signal = Some(TraySignal::TogglePopover(anchor));
             }
         }
@@ -437,16 +471,15 @@ impl Tray {
         signal
     }
 
-    fn anchor_from_event(&self, event: &TrayIconEvent) -> Option<Bounds<Pixels>> {
+    fn anchor_from_click(&self, click: &TrayClick) -> Option<PopoverAnchor> {
         #[cfg(target_os = "macos")]
         {
-            let _ = event;
-            macos::anchor_rect(&self.icon)
+            macos::anchor_rect(&self.icon, &click.event, click.mouse)
         }
         #[cfg(target_os = "windows")]
         {
-            if let TrayIconEvent::Click { rect, .. } = event {
-                return Some(windows::anchor_rect(*rect));
+            if let TrayIconEvent::Click { rect, .. } = click.event {
+                return Some(windows::anchor_rect(rect));
             }
             None
         }
