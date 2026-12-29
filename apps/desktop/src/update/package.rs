@@ -601,6 +601,8 @@ mod tests {
     }
     fn archive_with(bad: Option<&str>, extra: &[(&str, u32)]) -> File {
         let mut zip = ZipWriter::new(tempfile::tempfile().unwrap());
+        // Match scripts/archives.py on every host. DOS entries lose Unix execute bits on read.
+        let options = SimpleFileOptions::default().system(zip::System::Unix);
         let prefix = Layout::Windows.root(ARM);
         let pe = binary(Layout::Windows, ARM);
         for (i, (path, exe)) in files(Layout::Windows).into_iter().enumerate() {
@@ -608,16 +610,13 @@ mod tests {
                 "{prefix}/{}",
                 if i == 0 { bad.unwrap_or(&path) } else { &path }
             );
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.start_file(name, options).unwrap();
             let data: &[u8] = if exe { &pe } else { b"text" };
             zip.write_all(data).unwrap();
         }
         for (name, mode) in extra {
-            zip.start_file(
-                format!("{prefix}/{name}"),
-                SimpleFileOptions::default().unix_permissions(*mode),
-            )
-            .unwrap();
+            zip.start_file(format!("{prefix}/{name}"), options.unix_permissions(*mode))
+                .unwrap();
             zip.write_all(b"additional data").unwrap();
         }
         zip.finish().unwrap()
@@ -812,14 +811,19 @@ mod tests {
         );
         assert!(out.finish().is_err());
         let file = "Resources/docs/guide.md";
-        for windows in [true, false] {
-            let tmp = tempfile::tempdir().unwrap();
-            let result = if windows {
-                extract_zip(archive_with(None, &[(file, 0o755)]), tmp.path())
-            } else {
-                extract_tar(tarball_with(None, ARM, Some((file, 0o755))), tmp.path())
-            };
-            assert_eq!(result, Err(INVALID));
+        for (mode, expected) in [(0o644, Ok(())), (0o755, Err(INVALID))] {
+            let zip_dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                extract_zip(archive_with(None, &[(file, mode)]), zip_dir.path()),
+                expected,
+                "ZIP resource mode {mode:o}"
+            );
+            let tar_dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                extract_tar(tarball_with(None, ARM, Some((file, mode))), tar_dir.path()),
+                expected,
+                "tar resource mode {mode:o}"
+            );
         }
     }
     #[test]
