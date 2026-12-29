@@ -222,7 +222,7 @@ impl Dashboard {
                                 cx,
                                 c,
                                 p.label(),
-                                protocol_icon(p),
+                                Glyph::Vpn(p),
                                 p.label(),
                                 Style::Protocol(p == self.protocol),
                                 move |s, w, cx| s.select_protocol(p, w, cx),

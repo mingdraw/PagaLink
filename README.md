@@ -89,7 +89,9 @@ cargo fmt --all -- --check
 | macOS 网卡安装脚本检查（不装组件） | `python3 scripts/check-macos-service.py` |
 | 跨版本 IPC 混装检查 | `python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current dist/build-39 --smoke` |
 
-图标绘制脚本为 [scripts/brand.swift](scripts/brand.swift)（在 Mac 运行 `bash scripts/brand.sh` 重新生成资源），托盘图标为 [packaging/PagaLink-tray.svg](packaging/PagaLink-tray.svg)。更多单插件兼容细节与独立发布说明见[插件架构与接入](docs/plugins.md)和[自动更新与发布](docs/releases.md)。
+应用图标由 [scripts/brand.swift](scripts/brand.swift) 绘制（在 Mac 运行 `bash scripts/brand.sh` 重新生成资源），托盘图标为 [packaging/PagaLink-tray.svg](packaging/PagaLink-tray.svg)。各 VPN 使用独立的 [SVG 图标](apps/desktop/assets/vpn)，`currentColor` 为主色，继承的 `fill` 为辅助色。调整浅色、深色主题的配色只需修改 [vpn_icons.rs](apps/desktop/src/ui/vpn_icons.rs) 中对应的两组颜色。
+
+更多单插件兼容细节与独立发布说明见[插件架构与接入](docs/plugins.md)和[自动更新与发布](docs/releases.md)。
 
 ## 本机数据与回滚
 

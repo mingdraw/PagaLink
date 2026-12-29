@@ -40,9 +40,11 @@ mod tests;
 pub(crate) mod theme;
 mod updates;
 mod validation;
+mod vpn_icons;
 
 pub(crate) use telemetry::Telemetry;
 pub(crate) use theme::{BLUE, Colors, WHITE, mono_font, style_controls};
+pub(crate) use vpn_icons::protocol_icon;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -82,6 +84,28 @@ pub(crate) fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .flex_none()
         .text_color(rgb(color))
 }
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Symbol(&'static str),
+    Vpn(Protocol),
+}
+
+impl From<&'static str> for Glyph {
+    fn from(name: &'static str) -> Self {
+        Self::Symbol(name)
+    }
+}
+
+impl Glyph {
+    fn render(self, color: u32, c: Colors) -> AnyElement {
+        match self {
+            Self::Symbol(name) => icon(name, 14., color).into_any_element(),
+            Self::Vpn(protocol) => protocol_icon(protocol, 17., c),
+        }
+    }
+}
+
 const BRAND_PNG: &[u8] = include_bytes!("../../../../packaging/PagaLink.png");
 pub(crate) fn brand(size: f32) -> Img {
     static LOGO: LazyLock<Arc<Image>> =
@@ -132,14 +156,16 @@ fn banner(c: Colors, bg: u32, padding: f32) -> Div {
         .px(px(22.))
         .py(px(padding))
 }
-pub(crate) fn mark(name: &'static str, color: u32, bg: u32) -> Div {
+fn mark_frame(bg: u32) -> Div {
     row()
         .flex_none()
         .size(px(36.))
         .justify_center()
         .rounded(px(10.))
         .bg(rgb(bg))
-        .child(icon(name, 19., color))
+}
+pub(crate) fn mark(name: &'static str, color: u32, bg: u32) -> Div {
+    mark_frame(bg).child(icon(name, 19., color))
 }
 pub(crate) fn subtitle(s: impl Into<SharedString>, c: Colors) -> Div {
     text(s, 12.5, c.sub)
@@ -182,27 +208,16 @@ pub(crate) fn bytes(n: u64) -> String {
         format!("{n} B")
     }
 }
-pub(crate) fn protocol_icon(protocol: Protocol) -> &'static str {
-    match protocol {
-        Protocol::ATrust => "shield-check",
-        Protocol::EasyConnect => "globe",
-        Protocol::FortiClient => "server",
-        Protocol::AnyConnect => "cable",
-        Protocol::Tailscale => "network",
-        Protocol::PagaGateway => "route",
-        Protocol::DemoB => "server",
-        Protocol::DemoA => "database",
-    }
+fn protocol_mark(protocol: Protocol, c: Colors) -> Div {
+    let color = match protocol.plugin().capabilities.data_plane {
+        DataPlane::Userspace => c.good,
+        DataPlane::Fixture if protocol == Protocol::DemoB => c.violet,
+        _ => c.cyan,
+    };
+    mark_frame(c.soft(color)).child(protocol_icon(protocol, 21., c))
 }
 fn profile_icon(p: &Profile, c: Colors) -> Div {
-    let icon = protocol_icon(p.protocol);
-    match p.protocol.plugin().capabilities.data_plane {
-        DataPlane::Userspace => mark(icon, c.good, c.soft(c.good)),
-        DataPlane::Fixture if p.protocol == Protocol::DemoB => {
-            mark(icon, c.violet, c.soft(c.violet))
-        }
-        _ => mark(icon, c.cyan, c.soft(c.cyan)),
-    }
+    protocol_mark(p.protocol, c)
 }
 fn field(
     window: &mut Window,
@@ -236,11 +251,16 @@ fn btn(
     cx: &mut Ui,
     c: Colors,
     id: impl Into<SharedString>,
-    name: &'static str,
+    glyph: impl Into<Glyph>,
     label: impl Into<SharedString>,
     style: Style,
     f: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
 ) -> AnyElement {
+    let glyph = glyph.into();
+    let name = match glyph {
+        Glyph::Symbol(name) => name,
+        Glyph::Vpn(protocol) => protocol.label(),
+    };
     let link = matches!(style, Style::Link);
     let (fg, bg, hover, border) = match style {
         Style::Primary => (WHITE, BLUE, theme::BLUE_HOVER, BLUE),
@@ -330,12 +350,13 @@ fn btn(
         .when(matches!(style, Style::Protocol(_)), |d| {
             d.flex_1().min_w_0().px(px(7.))
         })
+        .when(matches!(glyph, Glyph::Vpn(_)), |d| d.px(px(4.)).gap(px(5.)))
         .when(matches!(style, Style::SegmentFill(_)), |d| {
             d.flex_1().min_w_0()
         })
         .justify_center()
         .when(!name.is_empty(), |d| {
-            d.child(icon(name, 14., if nav_active { c.cyan } else { fg }))
+            d.child(glyph.render(if nav_active { c.cyan } else { fg }, c))
         })
         .when(!label.is_empty(), |d| {
             d.child(

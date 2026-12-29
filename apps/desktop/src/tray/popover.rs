@@ -233,26 +233,16 @@ fn render_row_info(
     let id = profile.id;
     let alias = profile.alias.clone();
     let protocol_label = profile.protocol.label();
-    let icon_name = protocol_icon(profile.protocol);
-    let icon_well = if expanded {
-        row()
-            .flex_none()
-            .size(px(24.))
-            .justify_center()
-            .rounded(px(6.))
-            .bg(rgb(c.soft(color)))
-            .border_1()
-            .border_color(rgb(c.edge(color)))
-            .child(icon(icon_name, 13., color))
-    } else {
-        row()
-            .flex_none()
-            .size(px(24.))
-            .justify_center()
-            .rounded(px(6.))
-            .bg(rgb(c.soft(c.muted)))
-            .child(icon(icon_name, 13., c.sub))
-    };
+    let icon_well = row()
+        .flex_none()
+        .size(px(24.))
+        .justify_center()
+        .rounded(px(6.))
+        .bg(rgb(c.soft(if expanded { color } else { c.muted })))
+        .when(expanded, |well| {
+            well.border_1().border_color(rgb(c.edge(color)))
+        })
+        .child(protocol_icon(profile.protocol, 16., c));
 
     let body = if expanded {
         let detail = match sub_line {

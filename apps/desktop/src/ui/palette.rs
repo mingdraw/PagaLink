@@ -23,7 +23,7 @@ enum PaletteCommand {
 
 struct PaletteItem {
     id: SharedString,
-    icon: &'static str,
+    icon: Glyph,
     accent: u32,
     title: SharedString,
     detail: SharedString,
@@ -171,7 +171,7 @@ impl Dashboard {
                 };
             items.push(PaletteItem {
                 id: SharedString::from("palette-diagnose-target"),
-                icon: "activity",
+                icon: Glyph::Symbol("activity"),
                 accent,
                 title: SharedString::from(format!("诊断路由  {target}")),
                 detail: SharedString::from(detail),
@@ -191,7 +191,7 @@ impl Dashboard {
                 if phase == Phase::Waiting {
                     items.push(PaletteItem {
                         id: SharedString::from(format!("palette-verify-{}", p.id)),
-                        icon: "shield-check",
+                        icon: Glyph::Symbol("shield-check"),
                         accent: c.warn,
                         title: SharedString::from(format!("去验证  ·  {}", p.alias)),
                         detail: SharedString::from(format!("{proto}  ·  {status}")),
@@ -201,7 +201,7 @@ impl Dashboard {
                 } else if phase.active() {
                     items.push(PaletteItem {
                         id: SharedString::from(format!("palette-stop-{}", p.id)),
-                        icon: "unplug",
+                        icon: Glyph::Symbol("unplug"),
                         accent: c.bad,
                         title: SharedString::from(format!("断开  ·  {}", p.alias)),
                         detail: SharedString::from(format!("{proto}  ·  {status}")),
@@ -211,7 +211,7 @@ impl Dashboard {
                 } else {
                     items.push(PaletteItem {
                         id: SharedString::from(format!("palette-start-{}", p.id)),
-                        icon: "play",
+                        icon: Glyph::Symbol("play"),
                         accent: c.good,
                         title: SharedString::from(format!("连接  ·  {}", p.alias)),
                         detail: SharedString::from(format!("{proto}  ·  {status}")),
@@ -222,7 +222,7 @@ impl Dashboard {
                 if matches(&searchable, "详情") {
                     items.push(PaletteItem {
                         id: SharedString::from(format!("palette-detail-{}", p.id)),
-                        icon: protocol_icon(p.protocol),
+                        icon: Glyph::Vpn(p.protocol),
                         accent: c.blue,
                         title: SharedString::from(format!("查看详情  ·  {}", p.alias)),
                         detail: SharedString::from(format!("{proto}  ·  {}", p.gateway)),
@@ -236,7 +236,7 @@ impl Dashboard {
         if unresolved > 0 && matches("路由冲突 conflict", "待选择") {
             items.push(PaletteItem {
                 id: SharedString::from("palette-conflicts"),
-                icon: "circle-alert",
+                icon: Glyph::Symbol("circle-alert"),
                 accent: c.warn,
                 title: SharedString::from(format!("处理路由冲突（{unresolved} 项待选择）")),
                 detail: SharedString::from("跳转至统一路由的冲突选择视图"),
@@ -252,7 +252,7 @@ impl Dashboard {
             let on = v.config.tunnel_enabled;
             items.push(PaletteItem {
                 id: SharedString::from("palette-tunnel"),
-                icon: "network",
+                icon: Glyph::Symbol("network"),
                 accent: if on { c.warn } else { c.cyan },
                 title: SharedString::from(if on {
                     "停用虚拟网卡"
@@ -312,7 +312,7 @@ impl Dashboard {
             if matches(label, detail) {
                 items.push(PaletteItem {
                     id: SharedString::from(id),
-                    icon: icon_name,
+                    icon: Glyph::Symbol(icon_name),
                     accent: c.blue,
                     title: SharedString::from(label),
                     detail: SharedString::from(detail),
@@ -330,7 +330,7 @@ impl Dashboard {
             if v.config.appearance != mode && matches(label, "theme appearance 外观 主题") {
                 items.push(PaletteItem {
                     id: SharedString::from(id),
-                    icon: "settings",
+                    icon: Glyph::Symbol("settings"),
                     accent: c.violet,
                     title: SharedString::from(label),
                     detail: SharedString::from("立即应用界面配色"),
@@ -477,7 +477,7 @@ impl Dashboard {
                             .justify_center()
                             .rounded(px(7.))
                             .bg(rgb(c.soft(item.accent)))
-                            .child(icon(item.icon, 14., item.accent)),
+                            .child(item.icon.render(item.accent, c)),
                     )
                     .child(
                         col()

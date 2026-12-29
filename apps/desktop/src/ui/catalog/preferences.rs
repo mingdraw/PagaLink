@@ -118,22 +118,22 @@ pub(super) fn conflict_row(index: usize, v: &View, c: Colors, cx: &mut Ui) -> Di
             .border_color(rgb(border))
             .bg(rgb(bg))
             .hover(move |s| s.bg(rgb(c.elevated)))
-            .child(icon(
-                if selected {
-                    "check"
-                } else {
-                    protocol_icon(p.protocol)
-                },
-                13.,
-                if selected { c.cyan } else { c.sub },
-            ))
+            .child(protocol_icon(p.protocol, 15., c))
             .child(title(
                 p.alias.clone(),
                 12.5,
                 if selected { c.ink } else { c.sub },
             ))
             .when(selected, |r| {
-                r.child(badge("生效", c.good, c.soft(c.good)).py(px(0.5)))
+                r.child(
+                    badge("生效", c.good, c.soft(c.good))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .px(px(5.))
+                        .py(px(0.5))
+                        .child(icon("check", 11., c.good)),
+                )
             })
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.error = None;

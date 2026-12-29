@@ -76,7 +76,7 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
                     row()
                         .flex_1()
                         .min_w_0()
-                        .child(mark(protocol_icon(protocol), c.cyan, c.soft(c.cyan)).size(px(32.)))
+                        .child(protocol_mark(protocol, c).size(px(32.)))
                         .child(title(protocol.label(), 14., c.ink).truncate()),
                 )
                 .child(

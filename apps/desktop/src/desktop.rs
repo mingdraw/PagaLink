@@ -796,6 +796,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     capture("command-palette", Page::Home, None);
     capture("disconnect-all-dark", Page::Home, None);
     capture("plugins-dark", Page::Plugins, None);
+    capture("add-dark", Page::Edit(None), None);
     capture("routes-dark", Page::Rules, None);
     capture("settings-dark", Page::Preferences, None);
     config.appearance = Appearance::Dark;

@@ -631,7 +631,7 @@ impl Dashboard {
                                     .bg(rgb(c.surface_alt))
                                     .border_1()
                                     .border_color(rgb(c.line))
-                                    .child(icon(protocol_icon(protocol), 16., c.cyan))
+                                    .child(protocol_icon(protocol, 18., c))
                                     .child(text(
                                         if protocol == Protocol::Tailscale {
                                             "Tailscale / Headscale"
