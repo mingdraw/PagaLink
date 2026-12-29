@@ -215,7 +215,8 @@ def main():
     parser.add_argument("--scope", default="", help="filter --log by exact scope, e.g. atrust")
     parser.add_argument("--search", default="", help="search --log subjects and release notes, ignoring case")
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--github-output", type=Path,
+                        help="validate the checked-out tag and write CI metadata only unless --out is given")
     args = parser.parse_args()
     if args.log is not None:
         if args.out or args.github_output:
@@ -235,6 +236,9 @@ def main():
             raise ValueError("release tag does not point to this checkout")
         with args.github_output.open("a", encoding="utf-8") as output:
             print(f"plugin={spec.plugin or ''}\ntitle={spec.title}\nbase={spec.base}", file=output)
+        # Matrix jobs have a shallow checkout. Only publish needs the full tag history.
+        if not args.out:
+            return
     body = notes(spec)
     if args.out:
         args.out.write_text(body, encoding="utf-8", newline="\n")

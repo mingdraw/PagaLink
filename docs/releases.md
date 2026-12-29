@@ -99,17 +99,15 @@ python3 scripts/release_notes.py v0.1.3
 
 1. 在 [Cargo.toml](../Cargo.toml) 与 [Info.plist](../packaging/macos/Info.plist) 同步正式版号，分配未占用的构建号，更新锁文件，核对本机验证和[第三方声明](../THIRD_PARTY_NOTICES.md)。
 2. 在有完整提交历史和标签的检出目录，传入目标版本预览更新说明。确认源码、依赖及发布授权后，向 `mingdraw/PagaLink` 推送对应的 `vX.Y.Z` 标签。普通分支推送不触发发布。
-3. 直接由标签触发[发布工作流](../.github/workflows/release.yml)，无需提前单独运行 `Desktop verification`。发布工作流校验标签与源码版本，并调用[六平台验证与打包流程](../.github/workflows/verify.yml)。如果 main 上同一提交已有成功的手动验证，且六个安装包齐全有效，发布工作流会复用这些产物。
-4. [发布脚本](../scripts/release_assets.py)使用已推送的标签创建草稿，核对 GitHub 上的附件数量、文件名、大小和摘要后才发布。创建或接续草稿前、正式发布前，脚本都会确认远端标签仍指向构建提交。标签缺失或指向其他提交时停止发布。创建草稿时省略 `target_commitish`，避免打包期间默认分支的工作流变更触发 [GitHub 的额外权限检查](https://docs.github.com/en/rest/releases/releases#create-a-release)。
+3. 推送标签直接触发[发布工作流](../.github/workflows/release.yml)。[六个平台](../.github/workflows/verify.yml)并行校验标签、构建并检查安装包。每个平台在上传前使用本机生成的实际安装包执行更新预检。无需提前运行 `Desktop verification`。
+4. 六个平台全部成功后，`publish` 根据完整提交历史生成更新说明，只下载本轮的六个 `bundle-*` 产物。[发布脚本](../scripts/release_assets.py)使用已推送的标签创建草稿，核对 GitHub 上的附件数量、文件名、大小和摘要后才发布。创建或接续草稿前、正式发布前，脚本都会确认远端标签仍指向构建提交。标签缺失或指向其他提交时停止发布。创建草稿时省略 `target_commitish`，避免打包期间默认分支的工作流变更触发 [GitHub 的额外权限检查](https://docs.github.com/en/rest/releases/releases#create-a-release)。
 5. 较旧的补发版本不设为 Latest。未通过检查的草稿不会推送给客户端。可以重跑同一提交的工作流，脚本只接续符合本次标记、标题、说明和附件范围的 Actions 草稿。已经发布的版本和其他草稿不会被接管。
 
 主程序和独立插件发布都只上传六个安装包和一份 `checksums.txt`，其中列出六个安装包的 SHA-256。GitHub 根据标签自动提供 `Source code (zip)` 和 `Source code (tar.gz)`。获取锁定版本的依赖源码和制作离线归档见[从源码构建](../README.md#从源码构建)。从旧标签创建维护分支时，打标签前请同步当前发布工作流和脚本。
 
 ### macOS Intel 构建
 
-主程序的 `macos_amd64` 任务在原生 Intel 运行器上生成并校验 DMG。另一台 Intel 运行器同时执行格式检查、Clippy 和工作区测试。`intel-checks` 从 Cargo 输出中定位已编译的桌面测试程序，将它作为 `ci-macos-amd64-preflight` 保存到本次工作流。这个文件仅供 CI 使用，不进入 Release。
-
-六个平台打包和 Intel 检查都成功后，`intel-preflight` 校验测试程序的 SHA-256 和架构，从同一轮的 DMG 还原应用副本，执行实际更新预检并取消安装。预检失败会阻止发布。单插件发布仍按原流程检查对应插件和底包。
+主程序发版时，`macos_amd64` 在同一台 Intel 运行器上生成并校验 DMG，运行桌面更新预检，确认可以暂存更新并取消安装。其余五个平台执行格式检查、Clippy 和完整工作区测试。需要在 Intel 上运行完整工作区检查时，可手动运行 `Desktop verification`。手动验证的产物不会用于后续发布。
 
 ## 单独发布一个插件
 

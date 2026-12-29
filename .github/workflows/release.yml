@@ -4,59 +4,22 @@ on:
     tags: ['v*', 'plugin-*-v*']
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  plan:
-    if: github.repository == 'mingdraw/PagaLink'
-    runs-on: ubuntu-latest
-    outputs:
-      plugin: ${{ steps.plan.outputs.plugin }}
-      verified: ${{ steps.bundles.outputs.verified }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - run: python scripts/test-release.py
-      - run: python scripts/test-plugin-update.py
-      - id: plan
-        run: python scripts/release_notes.py "$GITHUB_REF_NAME" --out notes.md --github-output "$GITHUB_OUTPUT"
-      - id: bundles
-        name: Look for verified native builds of this exact main commit
-        if: steps.plan.outputs.plugin == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/release_assets.py verified-run "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: notes.md
-          if-no-files-found: error
-
   build:
-    needs: plan
-    if: needs.plan.outputs.verified == ''
+    if: github.repository == 'mingdraw/PagaLink'
     uses: ./.github/workflows/verify.yml
     with:
-      plugin: ${{ needs.plan.outputs.plugin }}
+      release: true
 
   publish:
-    needs: [plan, build]
-    if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (needs.build.result == 'success' ||
-        (needs.build.result == 'skipped' && needs.plan.outputs.verified != ''))
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,16 +28,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-notes
+      - name: Generate release notes from the tag history
+        run: python scripts/release_notes.py "$GITHUB_REF_NAME" --out notes.md
       - uses: actions/download-artifact@v4
         with:
           pattern: bundle-*
           merge-multiple: true
           path: assets
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.plan.outputs.verified || github.run_id }}
       - name: Verify GitHub digests before publishing
         env:
           GH_TOKEN: ${{ github.token }}

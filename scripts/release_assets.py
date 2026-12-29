@@ -106,31 +106,6 @@ def inventory(spec, folder):
     return files + [checksums]
 
 
-def verified_run(head):
-    """Only promote a complete manual verification of the tag's exact main commit."""
-    actions = f"repos/{SLUG}/actions"
-    runs = api(f"{actions}/workflows/verify.yml/runs?event=workflow_dispatch&branch=main"
-               f"&head_sha={head}&status=success&per_page=10")["workflow_runs"]
-    names = {f"bundle-{t.os}_{t.arch}" for t in TARGETS}
-    for run in runs:
-        if (run["head_sha"] != head or run["head_branch"] != "main"
-                or run["path"] != ".github/workflows/verify.yml" or run["event"] != "workflow_dispatch"
-                or run["conclusion"] != "success" or run["status"] != "completed"
-                or run["repository"]["full_name"] != SLUG or (run["head_repository"] or {}).get("full_name") != SLUG):
-            continue
-        run_id = int(run["id"])
-        result = api(f"{actions}/runs/{run_id}/artifacts?per_page=100")
-        artifacts = result["artifacts"]
-        # The Intel test executable is CI-only. Release downloads still select bundle-*.
-        files = [a for a in artifacts if a["name"] != "ci-macos-amd64-preflight"]
-        if (result["total_count"] == len(artifacts) <= len(names) + 1
-                and len(files) == len(names) and {a["name"] for a in files} == names
-                and all(not a["expired"] and a["size_in_bytes"] > 0
-                        and re.fullmatch("sha256:[a-f0-9]{64}", a.get("digest") or "") for a in files)):
-            return str(run_id)
-    return ""
-
-
 def drafts_and_latest(spec, head):
     """Resume only this workflow's own draft at the exact same commit."""
     matching = []
@@ -202,16 +177,14 @@ def publish(spec, folder, notes):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["fetch-base", "build-plugin", "verified-run", "publish"])
+    parser.add_argument("action", choices=["fetch-base", "build-plugin", "publish"])
     parser.add_argument("tag")
     parser.add_argument("--base", type=Path, default=ROOT / "dist/baseline")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/plugin")
     parser.add_argument("--notes", type=Path)
     args = parser.parse_args()
     release = validate(args.tag)
-    if args.action == "verified-run":
-        print("verified=" + ("" if release.plugin else verified_run(git("rev-parse", "HEAD"))))
-    elif args.action == "fetch-base":
+    if args.action == "fetch-base":
         fetch_base(release, args.base.absolute())
     elif args.action == "build-plugin":
         build_plugin(release, args.base.absolute(), args.out.absolute())

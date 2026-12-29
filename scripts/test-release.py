@@ -1,7 +1,6 @@
 """Offline tests. All commits are confined to a disposable repository."""
 import hashlib
 import io
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,7 +12,7 @@ from unittest.mock import patch
 import zipfile
 
 import archives
-import macos_preflight
+import release_notes
 from archives import expected_files, record, resource_list
 from bundles import pack
 import release_assets as assets
@@ -292,56 +291,24 @@ class Releases(unittest.TestCase):
         body = summarize([(f"fix: 修复第{i}处", "") for i in range(30)])
         self.assertIn("另有 6 项问题修复", body)
 
-    def test_reuse_requires_trusted_run_and_exactly_six_bundles(self):
-        repo = {"full_name": assets.SLUG}
-        run = {"id": 31, "head_sha": "head", "head_branch": "main", "status": "completed",
-               "conclusion": "success", "event": "workflow_dispatch", "path": ".github/workflows/verify.yml",
-               "repository": repo, "head_repository": repo}
-        names = [f"bundle-{t.os}_{t.arch}" for t in TARGETS]
-        files = [{"name": name, "digest": "sha256:" + "0" * 64, "size_in_bytes": 1, "expired": False}
-                 for name in names]
-
-        def choose(candidate, entries):
-            with patch.object(assets, "api", side_effect=[{"workflow_runs": [candidate]},
-                              {"total_count": len(entries), "artifacts": entries}]):
-                return assets.verified_run("head")
-
-        self.assertEqual(choose(run, files), "31")
-        helper = dict(files[0], name="ci-macos-amd64-preflight")
-        self.assertEqual(choose(run, [*files, helper]), "31")
-        self.assertEqual(choose(run, [*files, helper, helper]), "")
-        self.assertEqual(choose(run, [*files[1:], helper]), "")
-        for key, value in [("head_sha", "stale"), ("head_branch", "other"), ("event", "pull_request"),
-                           ("head_repository", {"full_name": "fork/PagaLink"}), ("conclusion", "failure"),
-                           ("path", ".github/workflows/other.yml")]:
-            self.assertEqual(choose({**run, key: value}, files), "")
-        for entries in [files[1:], files + [files[-1]], files + [dict(files[0], name="bundle-source")],
-                        [dict(files[0], expired=True), *files[1:]],
-                        [dict(files[0], digest=None), *files[1:]]]:
-            self.assertEqual(choose(run, entries), "")
-
-    def test_macos_preflight_uses_only_the_workspace_desktop_test(self):
-        message = {"reason": "compiler-artifact", "target": {"name": "pagalink-desktop"},
-                   "profile": {"test": True}, "executable": "desktop-test"}
-        other = [json.dumps(dict(message, target={"name": "other"})),
-                 json.dumps(dict(message, profile={"test": False})),
-                 json.dumps({"reason": "build-finished", "success": True})]
-        test = json.dumps(message)
-        self.assertEqual(macos_preflight.desktop_test([*other, test]), Path("desktop-test"))
-        for messages in (other, [test, test]):
-            with self.assertRaises(ValueError):
-                macos_preflight.desktop_test(messages)
-
-    def test_macos_preflight_rejects_tampering_and_empty_test_filter(self):
-        binary = self.work / "update-test"
-        binary.write_bytes(self.binary(Target("macos", "amd64")))
-        target = Target("macos", "amd64")
-        with patch.object(macos_preflight.subprocess, "check_output", return_value="0 tests") as listing:
-            with self.assertRaisesRegex(ValueError, "unexpected desktop test binary"):
-                macos_preflight.check(binary, "0" * 64, self.work, target)
-            listing.assert_not_called()
-            with patch.object(Target, "verify_binary"), self.assertRaisesRegex(ValueError, "test is missing"):
-                macos_preflight.check(binary, macos_preflight.digest(binary), self.work, target)
+    def test_matrix_selects_desktop_or_plugin_without_release_history(self):
+        self.git("init", "-q")
+        self.commit("release")
+        for spec in (self.app, self.plugin):
+            self.git("tag", "-a", spec.tag, "-m", spec.title)
+            output = self.work / spec.tag
+            with patch.object(sys, "argv", ["release_notes.py", spec.tag, "--github-output", str(output)]), \
+                    patch.object(release_notes, "validate", return_value=spec), \
+                    patch.object(release_notes, "git", self.git), patch.object(release_notes, "notes") as generate:
+                release_notes.main()
+                generate.assert_not_called()
+                self.assertEqual(output.read_text(encoding="utf-8").splitlines(), [
+                    f"plugin={spec.plugin or ''}", f"title={spec.title}", f"base={spec.base}"])
+                output.unlink()
+                self.commit(f"move past {spec.tag}")
+                with self.assertRaisesRegex(ValueError, "release tag does not point"):
+                    release_notes.main()
+                self.assertFalse(output.exists())
 
     def test_only_matching_automation_draft_may_be_resumed(self):
         draft = {"draft": True, "tag_name": self.app.tag, "body": "<!-- pagalink-ci: abc -->",
