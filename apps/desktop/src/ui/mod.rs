@@ -618,7 +618,7 @@ pub(super) fn filter_linux_buttons(
         .collect()
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn maximize_glyph(maximized: bool, bg: u32, c: Colors) -> Div {
     if maximized {
         div()
@@ -654,35 +654,56 @@ fn maximize_glyph(maximized: bool, bg: u32, c: Colors) -> Div {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn win_controls(maximized: bool, c: Colors) -> Div {
+    let min_btn = div().id("win-min");
+    let max_btn = div().id("win-max");
+    let close_btn = div().id("win-close");
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    let (min_btn, max_btn, close_btn) = (
+        gpui_kit::test::TestSupportExt::test_support(min_btn),
+        gpui_kit::test::TestSupportExt::test_support(max_btn),
+        gpui_kit::test::TestSupportExt::test_support(close_btn),
+    );
     row()
         .flex_none()
-        .h_full()
-        .gap_0()
-        .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgb(c.line)))
+        .items_center()
+        .gap(px(2.))
         .child(
             div()
-                .id("win-min")
-                .w(px(44.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .role(Role::Button)
-                .aria_label("最小化")
-                .window_control_area(WindowControlArea::Min)
-                .hover(move |s| s.bg(rgb(c.elevated)))
-                .child(div().w(px(10.)).h(px(1.25)).bg(rgb(c.sub))),
+                .w(px(1.))
+                .h(px(18.))
+                .ml(px(8.))
+                .mr(px(6.))
+                .bg(rgb(c.line)),
         )
         .child(
-            div()
-                .id("win-max")
-                .w(px(44.))
-                .h_full()
+            min_btn
+                .w(px(32.))
+                .h(px(30.))
+                .rounded(px(7.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label("最小化")
+                .hover(move |s| s.bg(rgb(c.elevated)))
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                })
+                .child(div().w(px(10.)).h(px(1.25)).rounded_full().bg(rgb(c.sub))),
+        )
+        .child(
+            max_btn
+                .w(px(32.))
+                .h(px(30.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
                 .role(Role::Button)
                 .aria_label(if maximized { "还原" } else { "最大化" })
                 .window_control_area(WindowControlArea::Max)
@@ -690,23 +711,34 @@ fn win_controls(maximized: bool, c: Colors) -> Div {
                 .child(maximize_glyph(maximized, c.rail, c)),
         )
         .child(
-            div()
-                .id("win-close")
-                .w(px(44.))
-                .h_full()
+            close_btn
+                .group("win-close")
+                .w(px(32.))
+                .h(px(30.))
+                .rounded(px(7.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .cursor_pointer()
                 .role(Role::Button)
                 .aria_label("关闭")
-                .window_control_area(WindowControlArea::Close)
-                .text_color(rgb(c.sub))
-                .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(WHITE)))
-                .child(svg().path("icons/x.svg").size(px(13.))),
+                .hover(|s| s.bg(rgb(0xe81123)))
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.remove_window();
+                })
+                .child(
+                    svg()
+                        .path("icons/x.svg")
+                        .size(px(11.5))
+                        .flex_none()
+                        .text_color(rgb(c.sub))
+                        .group_hover("win-close", |s| s.text_color(rgb(WHITE))),
+                ),
         )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn linux_controls(
     id_prefix: &'static str,
     buttons: &[WindowButton],
@@ -720,8 +752,9 @@ fn linux_controls(
             WindowButton::Maximize => ("max", if maximized { "还原" } else { "最大化" }, false),
             WindowButton::Close => ("close", "关闭", true),
         };
+        let btn_id = SharedString::from(format!("{id_prefix}-{id_suffix}"));
         let node = div()
-            .id(SharedString::from(format!("{id_prefix}-{id_suffix}")))
+            .id(btn_id.clone())
             .w(px(36.))
             .h_full()
             .flex()
@@ -730,7 +763,6 @@ fn linux_controls(
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(label)
-            .text_color(rgb(c.sub))
             .on_mouse_down(MouseButton::Left, stop_titlebar_press)
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -741,8 +773,16 @@ fn linux_controls(
                 }
             })
             .when(is_close, |d| {
-                d.hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(WHITE)))
-                    .child(svg().path("icons/x.svg").size(px(13.)))
+                d.group(btn_id.clone())
+                    .hover(|s| s.bg(rgb(0xe81123)))
+                    .child(
+                        svg()
+                            .path("icons/x.svg")
+                            .size(px(11.5))
+                            .flex_none()
+                            .text_color(rgb(c.sub))
+                            .group_hover(btn_id, |s| s.text_color(rgb(WHITE))),
+                    )
             })
             .when(!is_close, |d| {
                 d.hover(move |s| s.bg(rgb(c.elevated))).child(match button {
@@ -1405,8 +1445,10 @@ impl Dashboard {
         } else {
             16.
         };
-        let right_pad = if cfg!(target_os = "windows") || has_linux_right {
+        let right_pad = if has_linux_right {
             0.
+        } else if cfg!(target_os = "windows") {
+            12.
         } else {
             16.
         };

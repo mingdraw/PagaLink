@@ -3761,3 +3761,64 @@ fn overview_matrix_scrolls_last_vpn_card_fully_into_view(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn win_controls_use_compact_rounded_buttons_and_close_window(cx: &mut TestAppContext) {
+    use super::{Colors, row};
+    use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _, WindowButton};
+    use std::{cell::Cell, rc::Rc};
+
+    struct ControlsHost;
+
+    impl Render for ControlsHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let c = Colors::new(false);
+            row()
+                .h(px(54.))
+                .items_center()
+                .child(super::win_controls(false, c))
+                .child(super::linux_controls(
+                    "linux-right",
+                    &[
+                        WindowButton::Minimize,
+                        WindowButton::Maximize,
+                        WindowButton::Close,
+                    ],
+                    true,
+                    c,
+                ))
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let closed = Rc::new(Cell::new(false));
+    let closed_flag = closed.clone();
+    let win = cx.open_window(size(px(400.), px(80.)), |w, cx| {
+        let host = cx.new(|_| ControlsHost);
+        gpui_kit::base::Root::new(host, w, cx)
+    });
+    cx.update(|cx| {
+        cx.on_window_closed(move |_, id| {
+            if id == win.window_id() {
+                closed_flag.set(true);
+            }
+        })
+        .detach();
+    });
+    cx.update_window(win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        for id in ["win-min", "win-max", "win-close"] {
+            let bounds = w.find(id).bounds();
+            assert_eq!(
+                bounds.size,
+                size(px(32.), px(30.)),
+                "unexpected size for {id}: {:?}",
+                bounds.size
+            );
+        }
+        w.click("win-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(closed.get(), "clicking win-close should close the window");
+}
