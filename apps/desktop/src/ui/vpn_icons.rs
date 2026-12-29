@@ -86,8 +86,8 @@ static LOGOS: [Logo; 7] = [
     Logo::new(
         "mihomo",
         include_str!("../../assets/vpn/mihomo.svg"),
-        [0x1388cd, 0xd3780c],
-        [0x62cfff, 0xffb557],
+        [0x1067cc, 0x109bda],
+        [0x59b3ff, 0x72dbf8],
     ),
 ];
 
