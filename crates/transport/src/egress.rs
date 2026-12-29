@@ -128,6 +128,14 @@ fn bound(socket: &Socket, v6: bool, device: NonZeroU32) -> io::Result<()> {
 /// Persistent outer UDP and relay sockets can outlive activation of the
 /// desktop utun. Bind from the start, including in userspace device mode.
 pub fn bind_underlay(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
+    bind_underlay_with(socket, addr, control::physical_default)
+}
+
+fn bind_underlay_with(
+    socket: &Socket,
+    addr: SocketAddr,
+    default_device: impl Fn(bool) -> io::Result<NonZeroU32>,
+) -> io::Result<()> {
     if addr.ip().is_loopback() {
         return Ok(());
     }
@@ -136,7 +144,21 @@ pub fn bind_underlay(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
     }
     let device = match pagalink_underlay::on_link(addr.ip())? {
         Some(index) => index,
-        None => control::physical_default(addr.is_ipv6())?,
+        // Go opens a dual-stack UDP listener on [::]:0 even for IPv4 relays.
+        // Without an IPv6 default, pin that socket to the physical IPv4 link.
+        // Keep IPV6_BOUND_IF for the actual socket and never retry a failed bind.
+        None => match default_device(addr.is_ipv6()) {
+            Err(e)
+                if e.kind() == ErrorKind::NetworkUnreachable
+                    && addr.is_ipv6()
+                    && addr.ip().is_unspecified()
+                    && socket.r#type()? == Type::DGRAM
+                    && !socket.only_v6()? =>
+            {
+                default_device(false)?
+            }
+            other => other?,
+        },
     };
     bound(socket, addr.is_ipv6(), device)
 }
@@ -323,6 +345,50 @@ fn resolve_node(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn dual_stack_udp_can_bind_an_ipv4_only_underlay() {
+        let device = index("lo0").unwrap();
+        let v4_only = |v6| {
+            if v6 {
+                Err(ErrorKind::NetworkUnreachable.into())
+            } else {
+                Ok(device)
+            }
+        };
+        let wildcard = "[::]:0".parse().unwrap();
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+        socket.set_only_v6(false).unwrap();
+        bind_underlay_with(&socket, wildcard, v4_only).unwrap();
+        assert_eq!(socket.device_index_v6().unwrap(), Some(device));
+
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+        socket.set_only_v6(false).unwrap();
+        assert!(
+            bind_underlay_with(&socket, wildcard, |_| Err(
+                ErrorKind::NetworkUnreachable.into()
+            ))
+            .is_err()
+        );
+        assert!(
+            bind_underlay_with(&socket, wildcard, |v6| {
+                assert!(v6);
+                Err(ErrorKind::PermissionDenied.into())
+            })
+            .is_err()
+        );
+        assert!(
+            bind_underlay_with(&socket, "[2001:db8::1]:443".parse().unwrap(), v4_only).is_err()
+        );
+        socket.set_only_v6(true).unwrap();
+        assert!(bind_underlay_with(&socket, wildcard, v4_only).is_err());
+        assert!(socket.device_index_v6().unwrap().is_none());
+
+        let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+        tcp.set_only_v6(false).unwrap();
+        assert!(bind_underlay_with(&tcp, wildcard, v4_only).is_err());
+    }
+
     #[test]
     fn userspace_underlay_refuses_virtual_destinations_even_before_utun_start() {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();

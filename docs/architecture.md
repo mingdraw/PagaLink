@@ -179,6 +179,8 @@ DNS over TCP 按问题分流。受管域名与网关自身的解析仍优先处�
 
 [外层连接](../crates/transport/src/egress.rs)在发现 PagaLink 的 utun 后，读取对应地址族的非作用域默认路由。网关 HTTP 入口、HTTPS 登录及刷新、aTrust 节点和 EasyConnect 数据通道绑定原出口，无法绑定时停止该次连接。EasyConnect 的 HTTPS 连接池随出口变化而替换，保留认证和证书设置。网关主机名即使落在 VPN 域名通配范围内，也使用原系统解析器。仅当 aTrust 外层节点解析到虚拟地址时，才为该节点单独向原解析器查询 IPv4。业务域名仍由所选 VPN 处理。
 
+macOS 上，Mihomo 即使连接 IPv4 中继，也可能先创建监听 `[::]:0` 的双栈 UDP 套接字。没有 IPv6 物理默认路由时，这类套接字可通过 `IPV6_BOUND_IF` 绑定 IPv4 默认路由对应的物理网卡。该规则不适用于指定 IPv6 地址、仅 IPv6 的套接字或 TCP。没有可用物理出口或绑定失败时停止连接。
+
 ## 5. 适配器决策
 
 [网关地址](../crates/contracts/src/model.rs)保留协议、主机和端口。HTTPS 默认为 443，HTTP 默认为 80，原有裸主机仍按 HTTPS 处理。主机大小写、根路径斜杠或显式默认端口不会触发密码撤销。桌面启动时忽略旧版为单个 VPN 设置的 SOCKS5 入口和模拟 VPN，保留真实 VPN 与手动路由。
