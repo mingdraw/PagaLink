@@ -1186,9 +1186,9 @@ impl Dashboard {
             );
 
         let cols = vpn_grid_columns(content_w, count);
-        let mut grid = col().w_full().gap(px(CARD_GAP));
+        let mut grid = col().flex_none().w_full().gap(px(CARD_GAP));
         for chunk in parts.rows.chunks(cols) {
-            let mut r = row().w_full().gap(px(CARD_GAP));
+            let mut r = row().flex_none().w_full().gap(px(CARD_GAP));
             for part in chunk {
                 r = r.child(
                     part.clone()
@@ -1201,8 +1201,10 @@ impl Dashboard {
             grid = grid.child(r);
         }
         if pinned {
-            let matrix_scroll = div()
-                .id("vpn-matrix-scroll")
+            let matrix_scroll = div().id("vpn-matrix-scroll");
+            #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+            let matrix_scroll = gpui_kit::test::TestSupportExt::test_support(matrix_scroll);
+            let matrix_scroll = matrix_scroll
                 .flex_1()
                 .min_h_0()
                 .w_full()

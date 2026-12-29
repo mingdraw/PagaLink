@@ -3710,3 +3710,54 @@ fn linux_csd_button_filtering_respects_layout_and_supported_controls() {
     let gnome_left = [Some(B::Close), None, None];
     assert_eq!(filter_linux_buttons(gnome_left, no_min_max), vec![B::Close]);
 }
+
+#[gpui_kit::test]
+fn overview_matrix_scrolls_last_vpn_card_fully_into_view(cx: &mut TestAppContext) {
+    use gpui_kit::point;
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut cfg = Settings::default();
+    for i in 0..7 {
+        let mut p = Profile::demo(i % 2 == 1);
+        p.alias = format!("节点 {i}");
+        cfg.profiles.push(p);
+    }
+    crate::backend::prepare_entries(&mut cfg);
+    let last_id = cfg.profiles[6].id;
+    let (client, rx) = Client::for_test(cfg);
+    client.test_status(ready_status(last_id, 1, vec![]));
+
+    cx.update(gpui_kit::init);
+    let dash_slot = Rc::new(RefCell::new(None));
+    let slot = dash_slot.clone();
+    let win = cx.open_window(size(px(1080.), px(725.)), |w, cx| {
+        let dash = cx.new(|cx| Dashboard::new(client.clone(), w, cx));
+        *slot.borrow_mut() = Some(dash.clone());
+        gpui_kit::base::Root::new(dash, w, cx)
+    });
+    let dash = dash_slot.borrow().clone().unwrap();
+    let stop_id = SharedString::from(format!("start{last_id}"));
+    cx.update_window(win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let scroll_bounds = w.find("vpn-matrix-scroll").bounds();
+        assert!(
+            scroll_bounds.bottom() <= px(725.),
+            "vpn-matrix-scroll bottom {:?} exceeds viewport 725px",
+            scroll_bounds.bottom()
+        );
+        let max_y = dash.read(cx).scroll.max_offset().y;
+        assert!(max_y > px(0.), "expected scrollable matrix, got {max_y:?}");
+        dash.update(cx, |d, _| d.scroll.set_offset(point(px(0.), -max_y)));
+        w.render_frame(cx);
+
+        let btn_bounds = w.find(stop_id.clone()).bounds();
+        assert!(
+            btn_bounds.bottom() <= px(725.),
+            "last card button bottom {:?} clipped below 725px",
+            btn_bounds.bottom()
+        );
+        w.click(stop_id, cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Stop(id)) if id == last_id));
+    })
+    .unwrap();
+}

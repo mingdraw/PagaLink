@@ -1585,7 +1585,7 @@ impl Render for Dashboard {
         {
             self.toast = None;
         }
-        let mut main = col().min_w_0().flex_1().h_full().gap_0();
+        let mut main = col().min_w_0().min_h_0().flex_1().gap_0();
         if let Some(banner) = self.update_banner(&view, c, cx) {
             main = main.child(banner);
         }
