@@ -28,7 +28,8 @@
 - 客户端使用 HTTPS，无需登录 GitHub，不带 VPN 材料，不使用网关证书例外。发布正文以纯文本显示，最多展示 20 行，可打开固定的 GitHub 发布页看全文。安装包必须是指定仓库、标签和平台下唯一的已上传附件。下载只跟随 GitHub 发布资源域名的 HTTPS 跳转。
 - 安装包上限 512 MiB，下载时核对字节数与 GitHub 返回的 SHA-256。[解压](../apps/desktop/src/update/package.rs)只写入同卷临时目录，展开总量上限 1 GiB。检查文件清单、程序架构、内置版本和插件实际握手，macOS 还检查应用标识、签名及已有开发团队身份。新版中任何生产插件较旧时，停止自动安装。
 - 当前信任发布仓库及其 GitHub 元数据。摘要和安装包来自同一发布渠道，摘要只用于完整性核对。macOS 包使用临时签名，未经 Developer ID 签名或公证。Windows 便携包未添加发布者签名。维护者应保护发布标签和工作流写入权限。
-- [macOS 和 Linux](../apps/desktop/src/update/install.sh) 以及 [Windows](../apps/desktop/src/update/install.ps1) 的替换脚本编译进当前应用。原进程正常交接并退出后，脚本将旧目录移入临时目录的 `previous`，再移入新版。新程序在主窗口打开前退出时尝试恢复原版本。收到启动回执才清理备份。若进程存活但 60 秒内没有回执，脚本保留同级 `.pagalink-update-*.noindex/previous`，不强行终止应用。
+- [macOS 和 Linux](../apps/desktop/src/update/install.sh) 以及 [Windows](../apps/desktop/src/update/install.ps1) 的替换脚本编译进当前应用。安装包验证通过后，Windows 最多等待 30 秒让 PowerShell 更新程序就绪，macOS 和 Linux 最多等待 5 秒。更新程序未能启动、提前退出或就绪超时，都会停止安装并保留原应用。
+- 原进程正常交接并退出后，脚本将旧目录移入临时目录的 `previous`，再移入新版。新程序在主窗口打开前退出时尝试恢复原版本。收到启动回执才清理备份。若进程存活但 60 秒内没有回执，脚本保留同级 `.pagalink-update-*.noindex/previous`，不强行终止应用。
 - 替换只处理程序目录。回退不恢复配置、凭据或系统组件。重要升级前应备份[本机数据](../README.md#本机数据与回滚)。如果替换期间系统断电或文件被占用，请先退出全部实例，核对原目录和备份，再手动还原完整程序。
 
 ### 新增随包资源

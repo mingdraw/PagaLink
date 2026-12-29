@@ -76,9 +76,11 @@ def create_app(path, binary, label):
     return marker
 
 
-def wait_for(path):
-    end = time.monotonic() + 10
+def wait_for(path, watcher=None):
+    end = time.monotonic() + (30 if watcher is not None and os.name == "nt" else 10)
     while not path.is_file():
+        if watcher is not None and watcher.poll() is not None:
+            raise RuntimeError(f"watcher exited before ready with code {watcher.returncode}")
         if time.monotonic() >= end:
             raise RuntimeError(f"marker not received: {path.name}")
         time.sleep(0.05)
@@ -126,10 +128,13 @@ class Watcher(unittest.TestCase):
                 else:
                     env.update(PAGALINK_UPDATE_WORK=str(work), PAGALINK_UPDATE_PARENT=str(parent.pid),
                                PAGALINK_UPDATE_ROOT=APP)
-                    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                    args = [shell, "-NoProfile", "-NonInteractive", "-Command",
                             (SCRIPT / "install.ps1").read_text(encoding="utf-8")]
-                with subprocess.Popen(args, stdin=subprocess.PIPE, env=env, cwd=root) as watcher:
-                    wait_for(work / "ready")
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                with subprocess.Popen(args, stdin=subprocess.PIPE, env=env, cwd=root,
+                                      creationflags=flags) as watcher:
+                    wait_for(work / "ready", watcher)
                     if scenario != "cancel":
                         watcher.stdin.write(b"install\n")
                     watcher.stdin.close()

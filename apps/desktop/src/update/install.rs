@@ -12,10 +12,18 @@ use std::{
     process::{Child, Command, Stdio},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const INVALID: &str = "应用身份、版本或插件兼容性检查失败，已停止更新。";
 const WATCHER: &str = "无法启动更新程序，请前往发布页手动更新。";
+const WATCHER_EXITED: &str = "更新程序在就绪前退出，原应用保持不变。";
+const WATCHER_TIMEOUT: &str = "等待更新程序就绪超时，原应用保持不变，请稍后重试。";
+// Windows PowerShell can take longer than five seconds to cold-start.
+const WATCHER_STARTUP: Duration = if cfg!(windows) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_secs(5)
+};
 
 // Called only after the new GPUI window opens. The environment supplies one
 // opaque basename, never an arbitrary write path or a replacement target.
@@ -192,10 +200,10 @@ fn command(work: &Path) -> Result<Command> {
 #[cfg(windows)]
 fn command(work: &Path) -> Result<Command> {
     use std::{os::windows::process::CommandExt, path::PathBuf};
-    let windows = PathBuf::from(std::env::var_os("SystemRoot").ok_or(WATCHER)?);
-    if !windows.is_absolute() {
-        return Err(WATCHER);
-    }
+    let windows = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("无法确定 Windows 系统目录，已停止更新。")?;
     let mut command = Command::new(windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
     command
         .args([
@@ -242,31 +250,109 @@ async fn prepare_at(file: File, tag: String, target: std::path::PathBuf) -> Resu
     timeout(Duration::from_secs(60), preflight(&stage, &tag))
         .await
         .map_err(|_| INVALID)??;
-    let mut child = command(stage.work.path())?
+    let work = stage.work.path();
+    let child = start_watcher(command(work)?, work, WATCHER_STARTUP).await?;
+    Ok(Handoff { child, stage })
+}
+
+async fn start_watcher(mut cmd: Command, work: &Path, limit: Duration) -> Result<Child> {
+    let mut child = cmd
         .env_remove("PAGALINK_ROLLED_BACK")
-        .current_dir(stage.work.path().parent().ok_or(WATCHER)?)
+        .current_dir(work.parent().ok_or(WATCHER)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| WATCHER)?;
-    let ready = stage.work.path().join("ready");
-    for _ in 0..100 {
-        if child.try_wait().map_err(|_| WATCHER)?.is_some() {
-            return Err(WATCHER);
+        .map_err(|err| {
+            eprintln!(
+                "update watcher spawn: {:?} (os={:?})",
+                err.kind(),
+                err.raw_os_error()
+            );
+            WATCHER
+        })?;
+    let ready = work.join("ready");
+    let started = Instant::now();
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                eprintln!(
+                    "update watcher exited before ready: {status} after {:?}",
+                    started.elapsed()
+                );
+                return Err(WATCHER_EXITED);
+            }
+            Err(err) => {
+                eprintln!(
+                    "update watcher status: {:?} (os={:?})",
+                    err.kind(),
+                    err.raw_os_error()
+                );
+                break WATCHER;
+            }
+            Ok(None) => {}
         }
         if ready.is_file() {
-            return Ok(Handoff { child, stage });
+            return Ok(child);
         }
-        sleep(Duration::from_millis(50)).await;
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            eprintln!("update watcher ready timeout after {:?}", started.elapsed());
+            break WATCHER_TIMEOUT;
+        }
+        sleep(remaining.min(Duration::from_millis(50))).await;
+    };
+    // No install command has been sent. Reap only our uncommitted watcher.
+    drop(child.stdin.take());
+    if child.kill().is_ok() {
+        let _ = child.wait();
     }
-    Err(WATCHER)
+    Err(failure)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn watcher_startup_distinguishes_exit_timeout_and_cancel() {
+        let parent = tempfile::tempdir().unwrap();
+        let work = parent.path().join(".pagalink-update-abc123.noindex");
+        let target = parent.path().join(ROOT);
+        let new = work.join(ROOT);
+        fs::create_dir_all(&new).unwrap();
+        // No installed app: the actual script must reject the layout before ready.
+        let start = || command(&work).unwrap();
+        assert_eq!(
+            start_watcher(start(), &work, WATCHER_STARTUP)
+                .await
+                .unwrap_err(),
+            WATCHER_EXITED
+        );
+        fs::create_dir_all(target.join(EXE).parent().unwrap()).unwrap();
+        fs::write(target.join(EXE), b"original").unwrap();
+        // Watch the wrong marker to force a timeout without authorizing installation.
+        let absent = parent.path().join("absent");
+        assert_eq!(
+            start_watcher(start(), &absent, Duration::from_millis(100))
+                .await
+                .unwrap_err(),
+            WATCHER_TIMEOUT
+        );
+        if work.join("ready").exists() {
+            fs::remove_file(work.join("ready")).unwrap();
+        }
+        let mut child = start_watcher(start(), &work, WATCHER_STARTUP)
+            .await
+            .unwrap();
+        assert!(work.join("ready").is_file());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read(target.join(EXE)).unwrap(), b"original");
+        assert!(new.is_dir());
+        assert!(!work.join("previous").exists());
+    }
 
     #[test]
     fn launch_receipt_is_local_and_never_overwrites_files() {

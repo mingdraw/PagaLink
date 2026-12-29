@@ -3,19 +3,19 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $work = $env:PAGALINK_UPDATE_WORK
 $parentId = [int]$env:PAGALINK_UPDATE_PARENT
-if ([IO.Path]::GetFileName($work) -notmatch '^\.pagalink-update-[a-zA-Z0-9_-]+\.noindex$') { exit 1 }
+if ([IO.Path]::GetFileName($work) -notmatch '^\.pagalink-update-[a-zA-Z0-9_-]+\.noindex$') { exit 10 }
 $root = $env:PAGALINK_UPDATE_ROOT
-if ($root -cnotin @('PagaLink-Windows-x64', 'PagaLink-Windows-arm64')) { exit 1 }
-$target = Join-Path ([IO.Path]::GetDirectoryName($work)) $root
-$new = Join-Path $work $root
-$old = Join-Path $work 'previous'
-$exe = Join-Path $target 'PagaLink.exe'
-$ready = Join-Path $work 'ready'
-$launched = Join-Path $work 'launched'
+if ($root -cnotin @('PagaLink-Windows-x64', 'PagaLink-Windows-arm64')) { exit 11 }
+$target = [IO.Path]::Combine([IO.Path]::GetDirectoryName($work), $root)
+$new = [IO.Path]::Combine($work, $root)
+$old = [IO.Path]::Combine($work, 'previous')
+$exe = [IO.Path]::Combine($target, 'PagaLink.exe')
+$ready = [IO.Path]::Combine($work, 'ready')
+$launched = [IO.Path]::Combine($work, 'launched')
 if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $new -PathType Container) -or
-    (Test-Path -LiteralPath $old)) { exit 1 }
-$parent = Get-Process -Id $parentId -ErrorAction Stop
-[IO.File]::WriteAllText($ready, '')
+    (Test-Path -LiteralPath $old)) { exit 12 }
+try { $parent = [Diagnostics.Process]::GetProcessById($parentId) } catch { exit 13 }
+try { [IO.File]::WriteAllText($ready, '') } catch { exit 14 }
 if ([Console]::ReadLine() -ne 'install') { exit 0 }
 if (!$parent.WaitForExit(60000)) { exit 1 }
 Remove-Item Env:PAGALINK_UPDATE_WORK,Env:PAGALINK_UPDATE_PARENT,Env:PAGALINK_UPDATE_ROOT
