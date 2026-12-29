@@ -388,7 +388,7 @@ impl Tray {
         #[cfg(target_os = "macos")]
         {
             let _ = event;
-            return macos::anchor_rect(&self.icon);
+            macos::anchor_rect(&self.icon)
         }
         #[cfg(target_os = "windows")]
         {

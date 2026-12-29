@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use pagalink_contracts::{Phase, Uuid};
+use pagalink_contracts::{Phase, Profile, Uuid};
 use std::{
     rc::Rc,
     sync::{Arc, Mutex},
@@ -218,15 +218,16 @@ fn render_row_separator(c: theme::Colors, transparent: bool) -> Div {
 }
 
 fn render_row_info(
-    id: Uuid,
-    alias: String,
-    protocol_label: &'static str,
-    icon_name: &'static str,
+    profile: &Profile,
     color: u32,
     expanded: bool,
     sub_line: SubLine,
     c: theme::Colors,
 ) -> Stateful<Div> {
+    let id = profile.id;
+    let alias = profile.alias.clone();
+    let protocol_label = profile.protocol.label();
+    let icon_name = protocol_icon(profile.protocol);
     let icon_well = if expanded {
         row()
             .flex_none()
@@ -357,11 +358,14 @@ fn render_footer_item(
         .child(text(label, 11.5, c.ink))
 }
 
+pub(crate) type OpenCallback = Rc<dyn Fn(Destination, &mut App)>;
+pub(crate) type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 pub(crate) struct TrayPopover {
     client: Client,
     telemetry: Arc<Mutex<Telemetry>>,
-    on_open: Rc<dyn Fn(Destination, &mut App)>,
-    on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_open: OpenCallback,
+    on_close: CloseCallback,
     focus: FocusHandle,
     scroll: ScrollHandle,
     online_only: bool,
@@ -376,8 +380,8 @@ impl TrayPopover {
     pub(crate) fn new(
         client: Client,
         telemetry: Arc<Mutex<Telemetry>>,
-        on_open: Rc<dyn Fn(Destination, &mut App)>,
-        on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+        on_open: OpenCallback,
+        on_close: CloseCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -463,13 +467,11 @@ impl TrayPopover {
     fn render_vpn_row(
         &self,
         v: &View,
-        id: Uuid,
-        alias: String,
-        protocol_label: &'static str,
-        icon_name: &'static str,
+        profile: &Profile,
         c: theme::Colors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let id = profile.id;
         let phase = v.phase(id);
         let has_approval = v.approval_notice(id).is_some();
         let expanded = phase != Phase::Offline || has_approval;
@@ -495,19 +497,11 @@ impl TrayPopover {
             "连接"
         };
 
-        let info = with_test_id!(render_row_info(
-            id,
-            alias,
-            protocol_label,
-            icon_name,
-            color,
-            expanded,
-            sub_line,
-            c,
-        ))
-        .on_click(cx.listener(move |this, _, w, cx| {
-            this.trigger_open(Destination::Page(Page::Details(id)), w, cx);
-        }));
+        let info = with_test_id!(render_row_info(profile, color, expanded, sub_line, c)).on_click(
+            cx.listener(move |this, _, w, cx| {
+                this.trigger_open(Destination::Page(Page::Details(id)), w, cx);
+            }),
+        );
 
         row()
             .flex_none()
@@ -839,15 +833,7 @@ impl TrayPopover {
                 if idx > 0 {
                     list = list.child(render_row_separator(c, prev_expanded || expanded));
                 }
-                list = list.child(self.render_vpn_row(
-                    v,
-                    p.id,
-                    p.alias.clone(),
-                    p.protocol.label(),
-                    protocol_icon(p.protocol),
-                    c,
-                    cx,
-                ));
+                list = list.child(self.render_vpn_row(v, p, c, cx));
                 prev_expanded = expanded;
             }
         }
@@ -1371,16 +1357,7 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
                 } else {
                     rgba(0x00000000)
                 })
-                .child(render_row_info(
-                    p.id,
-                    p.alias.clone(),
-                    p.protocol.label(),
-                    protocol_icon(p.protocol),
-                    color,
-                    expanded,
-                    sub_line,
-                    c,
-                ))
+                .child(render_row_info(p, color, expanded, sub_line, c))
                 .child(components::compact_switch_visual(
                     c,
                     switch_active,

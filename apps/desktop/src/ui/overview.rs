@@ -82,7 +82,6 @@ impl Render for Part {
                         .vpn_row(v, i, parts.can_connect, parts.colors, cx)
                         .into_any_element(),
                     None => dashboard.topbar(
-                        v,
                         parts.unresolved,
                         parts.viewport_w,
                         parts.topbar_h,
@@ -540,8 +539,7 @@ impl Dashboard {
     pub(super) fn home(
         &self,
         v: &View,
-        viewport_w: f32,
-        pad_x: f32,
+        content_w: f32,
         pad_y: f32,
         pinned: bool,
         c: Colors,
@@ -652,7 +650,6 @@ impl Dashboard {
                         .child(subtitle("协议接入处于实验阶段，具体网关兼容性需验证。", c)),
                 );
         }
-        let content_w = (viewport_w - pad_x * 2.).max(320.);
         let received = v.sessions.values().map(|s| s.received).sum::<u64>();
         let sent = v.sessions.values().map(|s| s.sent).sum::<u64>();
         let flows = v.sessions.values().map(|s| s.flows).sum::<usize>();
@@ -875,7 +872,7 @@ impl Dashboard {
                         groups.push((lbl, 1));
                     }
                 }
-                groups.sort_by(|a, b| b.1.cmp(&a.1));
+                groups.sort_by_key(|group| std::cmp::Reverse(group.1));
                 let proto_count = groups.len();
                 let mut folded: Vec<(String, usize)> = groups
                     .iter()

@@ -1205,7 +1205,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
         let closed_main = main_window.clone();
         let closed_popover = popover_window.clone();
         let closed_at = last_popover_dismiss.clone();
-        cx.on_window_closed(move |cx, id| {
+        cx.on_window_closed(move |_cx, id| {
             if closed_popover.get().is_some_and(|h| h.window_id() == id) {
                 closed_popover.set(None);
                 closed_at.set(Some(Instant::now()));
@@ -1223,7 +1223,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 // Only closing the last main window enters tray mode. Minimizing
                 // or opening the popover keeps the Dock policy independent.
                 #[cfg(target_os = "macos")]
-                cx.set_activation_policy(ActivationPolicy::Accessory);
+                _cx.set_activation_policy(ActivationPolicy::Accessory);
             }
         })
         .detach();
@@ -1456,6 +1456,8 @@ fn toggle_popover(
     last_dismiss: Rc<Cell<Option<Instant>>>,
     anchor: Option<Bounds<Pixels>>,
 ) {
+    use crate::tray::popover;
+
     if let Some(handle) = popover_window.get() {
         let _ = handle.update(cx, |_, w, _| w.remove_window());
         popover_window.set(None);
@@ -1468,8 +1470,8 @@ fn toggle_popover(
         return;
     }
     let view = client.view();
-    let width = px(crate::tray::popover::POPOVER_WIDTH);
-    let height = px(crate::tray::popover::popover_height(&view));
+    let width = px(popover::POPOVER_WIDTH);
+    let height = px(popover::popover_height(&view));
     let display_bounds = cx
         .primary_display()
         .map(|d| d.visible_bounds())
@@ -1520,7 +1522,7 @@ fn toggle_popover(
     let open_tel = telemetry.clone();
     let open_pending = opening.clone();
     let open_main = main_window.clone();
-    let on_open: Rc<dyn Fn(Destination, &mut App)> = Rc::new(move |dest, cx| {
+    let on_open: popover::OpenCallback = Rc::new(move |dest, cx| {
         show(
             cx,
             open_client.clone(),
@@ -1532,20 +1534,17 @@ fn toggle_popover(
     });
     let close_cell = popover_window.clone();
     let close_at = last_dismiss.clone();
-    let on_close: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, _| {
+    let on_close: popover::CloseCallback = Rc::new(move |window, _| {
         close_cell.set(None);
         close_at.set(Some(Instant::now()));
         window.remove_window();
     });
     let result = gpui_kit::open_window(options, cx, move |w, cx| {
-        cx.new(|cx| {
-            crate::tray::popover::TrayPopover::new(client, telemetry, on_open, on_close, w, cx)
-        })
+        cx.new(|cx| popover::TrayPopover::new(client, telemetry, on_open, on_close, w, cx))
     });
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_| {
         if let Ok((handle, _)) = result.await {
-            let _ = cx;
-            popover_window.set(Some(handle.into()));
+            popover_window.set(Some(handle));
         }
     })
     .detach();
@@ -1623,7 +1622,7 @@ fn show(
     cx.spawn(async move |cx| {
         let opened = result.await;
         if let Ok((handle, _)) = &opened {
-            main_window.set(Some((*handle).into()));
+            main_window.set(Some(*handle));
         }
         #[cfg(all(feature = "visual-check", debug_assertions))]
         if preview()

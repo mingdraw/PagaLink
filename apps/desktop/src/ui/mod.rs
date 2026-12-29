@@ -1007,7 +1007,6 @@ impl Dashboard {
     }
     pub(super) fn topbar(
         &self,
-        _view: &View,
         unresolved: usize,
         viewport_w: f32,
         topbar_h: f32,
@@ -1379,7 +1378,10 @@ impl Render for Dashboard {
             self.page == Page::Home && !view.config.profiles.is_empty() && viewport_h >= 540.;
         let unresolved = self.prepare_overview(&view, c, viewport_w, topbar_h, maximized, cx);
         let body = match self.page {
-            Page::Home => self.home(&view, viewport_w, pad_x, pad_y, pinned_home, c, cx),
+            Page::Home => {
+                let content_w = (viewport_w - pad_x * 2.).max(320.);
+                self.home(&view, content_w, pad_y, pinned_home, c, cx)
+            }
             Page::Details(id) => self.details(id, &view, c, window, cx),
             Page::Edit(id) => self.edit(id, &view, c, window, cx),
             Page::Login(id) => {
@@ -1546,7 +1548,7 @@ impl Render for Dashboard {
             }))
             .child(match &self.overview {
                 Some(parts) => parts.topbar(),
-                None => self.topbar(&view, unresolved, viewport_w, topbar_h, maximized, c, cx),
+                None => self.topbar(unresolved, viewport_w, topbar_h, maximized, c, cx),
             })
             .child(main.child(content))
             .children(palette)
