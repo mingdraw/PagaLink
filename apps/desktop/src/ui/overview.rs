@@ -52,7 +52,7 @@ pub(super) struct Overview {
     unresolved: usize,
     viewport_w: f32,
     topbar_h: f32,
-    maximized: bool,
+    chrome: TopbarChrome,
     topbar: Entity<Part>,
     rows: Vec<Entity<Part>>,
     can_connect: bool,
@@ -85,7 +85,7 @@ impl Render for Part {
                         parts.unresolved,
                         parts.viewport_w,
                         parts.topbar_h,
-                        parts.maximized,
+                        parts.chrome,
                         parts.colors,
                         cx,
                     ),
@@ -123,7 +123,7 @@ impl Dashboard {
         c: Colors,
         viewport_w: f32,
         topbar_h: f32,
-        maximized: bool,
+        chrome: TopbarChrome,
         cx: &mut Ui,
     ) -> usize {
         let unresolved = self
@@ -151,13 +151,13 @@ impl Dashboard {
         {
             let size_changed = (parts.viewport_w - viewport_w).abs() > 0.5
                 || (parts.topbar_h - topbar_h).abs() > 0.5
-                || parts.maximized != maximized;
+                || parts.chrome != chrome;
             parts.frame = v.clone();
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
             parts.viewport_w = viewport_w;
             parts.topbar_h = topbar_h;
-            parts.maximized = maximized;
+            parts.chrome = chrome;
             if size_changed {
                 App::notify(cx, parts.topbar.entity_id());
             }
@@ -177,7 +177,7 @@ impl Dashboard {
                 unresolved,
                 viewport_w,
                 topbar_h,
-                maximized,
+                chrome,
                 can_connect,
                 topbar: part(None),
                 rows: (0..v.config.profiles.len())

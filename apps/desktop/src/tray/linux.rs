@@ -93,35 +93,65 @@ impl ksni::Tray for Indicator {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let page = |p| Some(Command::Show(Destination::Page(p)));
-        let mut items = vec![
-            Self::item("显示 PagaLink", Some(Command::Show(Destination::Main))),
-            Self::item(&self.state.entrance, None),
-            MenuItem::Separator,
-            Self::item(&self.state.summary(), None),
-        ];
-        for vpn in &self.state.vpns {
+        let vpn_item = |vpn: &Vpn| {
             let marker = match vpn.phase {
                 Phase::Ready => "●",
                 Phase::Waiting => "◐",
                 _ => "○",
             };
-            let escaped = vpn.name.replace('_', "__");
             if vpn.phase == Phase::Waiting {
-                items.push(Self::item(
-                    &format!("{marker} {escaped}  ·  {}（去验证）", vpn.label),
+                Self::item(
+                    &format!("{marker} {}  ·  {}（去验证）", vpn.name, vpn.label),
                     page(Page::Details(vpn.id)),
-                ));
+                )
             } else if let Some((action_label, command)) = vpn.action(self.state.version) {
-                items.push(Self::item(
-                    &format!("{marker} {escaped}  ·  {}（{action_label}）", vpn.label),
+                Self::item(
+                    &format!("{marker} {}  ·  {}（{action_label}）", vpn.name, vpn.label),
                     Some(command),
-                ));
+                )
             } else {
-                items.push(Self::item(
-                    &format!("{marker} {escaped}  ·  {}", vpn.label),
+                Self::item(
+                    &format!("{marker} {}  ·  {}", vpn.name, vpn.label),
                     page(Page::Details(vpn.id)),
-                ));
+                )
             }
+        };
+        let mut items = vec![
+            Self::item("显示 PagaLink", Some(Command::Show(Destination::Main))),
+            Self::item(&self.state.entrance, None),
+            Self::item(&self.state.summary(), None),
+        ];
+        if let Some((id, port, enabled)) = self.state.socks {
+            let label = if enabled {
+                format!("停用本机代理 (127.0.0.1:{port})")
+            } else {
+                format!("启用本机代理 (127.0.0.1:{port})")
+            };
+            items.push(Self::item(
+                &label,
+                Some(Command::ToggleSocks(id, self.state.version)),
+            ));
+        }
+        if self.state.conflicts > 0 {
+            items.push(Self::item(
+                &format!("处理 {} 项路由冲突", self.state.conflicts),
+                Some(Command::Show(Destination::Conflicts)),
+            ));
+        }
+        items.push(MenuItem::Separator);
+        let (top_vpns, offline_vpns) = partition_linux_vpns(&self.state.vpns);
+        for vpn in top_vpns {
+            items.push(vpn_item(vpn));
+        }
+        if !offline_vpns.is_empty() {
+            items.push(
+                SubMenu {
+                    label: format!("未连接 VPN ({})", offline_vpns.len()),
+                    submenu: offline_vpns.into_iter().map(vpn_item).collect(),
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         if !self.state.vpns.is_empty() {
             let details: Vec<_> = self
@@ -130,7 +160,7 @@ impl ksni::Tray for Indicator {
                 .iter()
                 .map(|vpn| {
                     Self::item(
-                        &format!("{}  ·  {}", vpn.name.replace('_', "__"), vpn.protocol),
+                        &format!("{}  ·  {}", vpn.name, vpn.protocol),
                         page(Page::Details(vpn.id)),
                     )
                 })

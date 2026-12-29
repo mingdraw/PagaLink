@@ -28,6 +28,8 @@ mod macos;
     all(feature = "visual-check", debug_assertions)
 ))]
 pub(crate) mod popover;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(not(target_os = "linux"))]
 pub struct Tray {
@@ -105,11 +107,6 @@ impl Badge {
 pub(crate) enum Destination {
     Main,
     Page(Page),
-    #[cfg(any(
-        not(target_os = "linux"),
-        test,
-        all(feature = "visual-check", debug_assertions)
-    ))]
     Conflicts,
     Connect(Uuid, u64),
 }
@@ -126,6 +123,8 @@ enum Command {
     Show(Destination),
     #[cfg(any(target_os = "linux", test))]
     Stop(SessionId),
+    #[cfg(any(target_os = "linux", test))]
+    ToggleSocks(Uuid, u64),
     StopAll,
     Exit,
 }
@@ -161,6 +160,10 @@ struct MenuState {
     version: u64,
     entrance: String,
     badge: Badge,
+    #[cfg(any(target_os = "linux", test))]
+    conflicts: usize,
+    #[cfg(any(target_os = "linux", test))]
+    socks: Option<(Uuid, u16, bool)>,
     vpns: Vec<Vpn>,
 }
 
@@ -170,6 +173,23 @@ impl MenuState {
             version: view.version,
             entrance: view.unified_status(),
             badge: Badge::read(view),
+            #[cfg(any(target_os = "linux", test))]
+            conflicts: view
+                .conflicts
+                .items
+                .iter()
+                .filter(|item| item.selected.is_none())
+                .count(),
+            #[cfg(any(target_os = "linux", test))]
+            socks: if cfg!(target_os = "macos") {
+                None
+            } else {
+                view.config
+                    .entries
+                    .iter()
+                    .find(|e| e.kind.profile().is_none())
+                    .map(|e| (e.id, e.port, e.enabled))
+            },
             vpns: view
                 .config
                 .profiles
@@ -246,6 +266,23 @@ pub(crate) fn render_symbol(renderer: &SvgRenderer) -> Option<RgbaImage> {
     Some(pixels)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn partition_linux_vpns(vpns: &[Vpn]) -> (Vec<&Vpn>, Vec<&Vpn>) {
+    if vpns.len() <= 6 {
+        return (vpns.iter().collect(), Vec::new());
+    }
+    let mut top = Vec::new();
+    let mut offline = Vec::new();
+    for vpn in vpns {
+        if vpn.phase.active() || vpn.phase == Phase::Waiting {
+            top.push(vpn);
+        } else {
+            offline.push(vpn);
+        }
+    }
+    (top, offline)
+}
+
 fn dispatch(
     command: Command,
     client: &Client,
@@ -263,6 +300,22 @@ fn dispatch(
                 && client.send(Action::Stop(session.profile)).is_err()
             {
                 *show = Some(Destination::Main);
+            }
+        }
+        #[cfg(any(target_os = "linux", test))]
+        Command::ToggleSocks(id, version) => {
+            if view.version == version {
+                let mut cfg = view.copy_config();
+                if let Some(entry) = cfg
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.id == id && e.kind.profile().is_none())
+                {
+                    entry.enabled = !entry.enabled;
+                    if client.send(Action::Save(version, cfg)).is_err() {
+                        *show = Some(Destination::Main);
+                    }
+                }
             }
         }
         Command::StopAll => {
@@ -393,16 +446,7 @@ impl Tray {
         #[cfg(target_os = "windows")]
         {
             if let TrayIconEvent::Click { rect, .. } = event {
-                return Some(Bounds::new(
-                    gpui_kit::point(
-                        gpui_kit::px(rect.position.x as f32),
-                        gpui_kit::px(rect.position.y as f32),
-                    ),
-                    gpui_kit::size(
-                        gpui_kit::px(rect.size.width as f32),
-                        gpui_kit::px(rect.size.height as f32),
-                    ),
-                ));
+                return Some(windows::anchor_rect(*rect));
             }
             None
         }
@@ -499,5 +543,73 @@ mod tests {
         status.phase = Phase::Stopping;
         client.test_status(status);
         assert!(MenuState::read(&client.view()).vpns[1].action(1).is_none());
+    }
+
+    #[test]
+    fn linux_menu_folds_many_offline_vpns_tracks_conflicts_and_toggles_socks() {
+        use pagalink_contracts::{Channel, Entry, Pattern, Profile, Resource};
+        let mut config = Settings::default();
+        let [a, b] = crate::desktop::demo(&mut config);
+        for i in 2..6 {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("node_{i}");
+            config.profiles.push(p);
+        }
+        let mut socks_entry = Entry::socks(None, 28080);
+        socks_entry.enabled = false;
+        let socks_id = socks_entry.id;
+        config.entries.push(socks_entry);
+        let (client, rx) = Client::for_test(config);
+        let res = Resource {
+            pattern: Pattern::parse("code.example.com").unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::NativeTcp,
+        };
+        client.test_status(ready_status(a, 1, vec![res.clone()]));
+        client.test_status(ready_status(b, 1, vec![res]));
+
+        let six = MenuState::read(&client.view());
+        assert_eq!(six.conflicts, 1);
+        let (top, offline) = partition_linux_vpns(&six.vpns);
+        assert_eq!(top.len(), 6);
+        assert!(offline.is_empty());
+
+        let mut cfg = client.view().copy_config();
+        for i in 6..8 {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("extra_{i}");
+            cfg.profiles.push(p);
+        }
+        client.apply_test_save(0, cfg);
+        let eight = MenuState::read(&client.view());
+        let (top, offline) = partition_linux_vpns(&eight.vpns);
+        assert_eq!(top.len(), 2);
+        assert_eq!(offline.len(), 6);
+
+        let mut show = None;
+        let view = client.view();
+        // Stale version is ignored.
+        assert!(dispatch(
+            Command::ToggleSocks(socks_id, view.version + 1),
+            &client,
+            &view,
+            &mut show
+        ));
+        assert!(rx.try_recv().is_err());
+        // Current version saves flipped SOCKS5 enabled state.
+        assert!(dispatch(
+            Command::ToggleSocks(socks_id, view.version),
+            &client,
+            &view,
+            &mut show
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Save(v, saved))
+                if v == view.version
+                    && saved.entries.iter().any(|e| e.id == socks_id && e.enabled)
+        ));
+        assert!(show.is_none());
     }
 }

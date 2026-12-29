@@ -682,6 +682,12 @@ impl Client {
     pub fn test_update(&self, update: update::Status) {
         Arc::make_mut(&mut self.data.write().unwrap()).update = update;
     }
+    #[cfg(test)]
+    pub fn test_port_error(&self, id: Uuid, fault: Fault) {
+        Arc::make_mut(&mut self.data.write().unwrap())
+            .ports
+            .insert(id, fault);
+    }
     pub fn view(&self) -> Arc<View> {
         self.data.read().unwrap().clone()
     }

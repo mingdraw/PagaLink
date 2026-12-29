@@ -3553,14 +3553,18 @@ fn topbar_double_click_covers_empty_titlebar_without_blocking_controls(cx: &mut 
         let home_tab = w.find("layout-dashboard").bounds();
         let prefs_tab = w.find("prefs").bounds();
         let palette_btn = w.find("open-palette").bounds();
+        let drag_left = w.find("topbar-drag-left").bounds();
+        let drag_right = w.find("topbar-drag-right").bounds();
         let left_gap = point((brand.right() + home_tab.left()) / 2., topbar.center().y);
         let right_gap = point(
             (prefs_tab.right() + palette_btn.left()) / 2.,
             topbar.center().y,
         );
+        assert!(drag_left.size.width > px(0.) && drag_right.size.width > px(0.));
+        assert!(drag_left.contains(&left_gap) && drag_right.contains(&right_gap));
+        assert!(brand.right() <= drag_left.left() && drag_left.right() <= home_tab.left());
+        assert!(prefs_tab.right() <= drag_right.left() && drag_right.right() <= palette_btn.left());
         assert!(topbar.contains(&left_gap) && topbar.contains(&right_gap));
-        assert!(brand.right() < left_gap.x && left_gap.x < home_tab.left());
-        assert!(prefs_tab.right() < right_gap.x && right_gap.x < palette_btn.left());
         let modifiers = w.modifiers();
         let clicks: &[usize] = if cfg!(target_os = "linux") {
             &[1]
@@ -3600,4 +3604,109 @@ fn topbar_double_click_covers_empty_titlebar_without_blocking_controls(cx: &mut 
         w.click("brand-home", cx);
         assert!(w.try_find("open-unified").is_some());
     });
+}
+
+#[gpui_kit::test]
+fn socks_card_renders_compact_controls_and_handles_toggling_and_errors(cx: &mut TestAppContext) {
+    use super::Colors;
+    use gpui_kit::{Context, Entity, IntoElement, ParentElement, Render, Styled, div};
+    use pagalink_contracts::Fault;
+
+    struct SocksHost(Entity<Dashboard>);
+    impl Render for SocksHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let card = self.0.update(cx, |d, cx| {
+                let view = d.client.view();
+                d.socks_card(&view, Colors::new(true), cx)
+            });
+            div().w(px(308.)).h(px(148.)).child(card)
+        }
+    }
+
+    // 1. Unconfigured global SOCKS5 entry.
+    let (empty_client, _empty_rx) = Client::for_test(Settings::default());
+    cx.update(gpui_kit::init);
+    let empty_win = cx.open_window(size(px(360.), px(200.)), |w, cx| {
+        let dash = cx.new(|cx| Dashboard::new(empty_client.clone(), w, cx));
+        gpui_kit::base::Root::new(cx.new(|_| SocksHost(dash)), w, cx)
+    });
+    cx.update_window(empty_win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("global").visible());
+        assert_eq!(w.find("global").label(), Some("配置本机代理"));
+    })
+    .unwrap();
+
+    // 2. Configured SOCKS5 entry: toggle, copy, edit, no delete, and retry on port error.
+    let mut socks = Entry::socks(None, 28080);
+    socks.enabled = false;
+    let id = socks.id;
+    let cfg = Settings {
+        entries: vec![socks],
+        ..Default::default()
+    };
+    let (client, rx) = Client::for_test(cfg);
+    let win = cx.open_window(size(px(360.), px(200.)), |w, cx| {
+        let dash = cx.new(|cx| Dashboard::new(client.clone(), w, cx));
+        gpui_kit::base::Root::new(cx.new(|_| SocksHost(dash)), w, cx)
+    });
+    let switch = SharedString::from(format!("switch-{id}"));
+    let copy = SharedString::from(format!("copy-{id}"));
+    let edit = SharedString::from(format!("edit-{id}"));
+    let del = SharedString::from(format!("del-{id}"));
+    let retry = SharedString::from(format!("retry-{id}"));
+    cx.update_window(win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(switch.clone()).label(), Some("启用"));
+        assert!(w.find(copy.clone()).visible());
+        assert!(w.find(edit.clone()).visible());
+        assert!(w.try_find(del.clone()).is_none());
+        assert!(w.try_find(retry.clone()).is_none());
+
+        w.click(switch.clone(), cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Save(_, saved))
+                if saved.entries.iter().any(|e| e.id == id && e.enabled)
+        ));
+
+        let mut running = client.view().copy_config();
+        running.entries[0].enabled = true;
+        client.apply_test_save(0, running);
+        w.render_frame(cx);
+        assert_eq!(w.find(switch.clone()).label(), Some("停用"));
+
+        client.test_port_error(id, Fault::PortInUse);
+        w.render_frame(cx);
+        assert!(w.find(retry.clone()).visible());
+        w.click(retry, cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::RetryPorts)));
+    })
+    .unwrap();
+}
+
+#[test]
+fn linux_csd_button_filtering_respects_layout_and_supported_controls() {
+    use super::filter_linux_buttons;
+    use gpui_kit::{WindowButton as B, WindowControls};
+    let all = WindowControls {
+        fullscreen: true,
+        maximize: true,
+        minimize: true,
+        window_menu: true,
+    };
+    let no_min_max = WindowControls {
+        fullscreen: false,
+        maximize: false,
+        minimize: false,
+        window_menu: false,
+    };
+    let right = [Some(B::Minimize), Some(B::Maximize), Some(B::Close)];
+    assert_eq!(
+        filter_linux_buttons(right, all),
+        vec![B::Minimize, B::Maximize, B::Close]
+    );
+    assert_eq!(filter_linux_buttons(right, no_min_max), vec![B::Close]);
+    let gnome_left = [Some(B::Close), None, None];
+    assert_eq!(filter_linux_buttons(gnome_left, no_min_max), vec![B::Close]);
 }

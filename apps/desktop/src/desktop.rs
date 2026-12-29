@@ -1179,18 +1179,15 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 let _ = w.update(cx, |_, window, _| window.remove_window());
             }
         });
+        let (quit_key, close_key, palette_key) = if cfg!(target_os = "macos") {
+            ("cmd-q", "cmd-w", "cmd-k")
+        } else {
+            ("ctrl-q", "ctrl-w", "ctrl-k")
+        };
         cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", CloseMain, None),
-            KeyBinding::new(
-                if cfg!(target_os = "macos") {
-                    "cmd-k"
-                } else {
-                    "ctrl-k"
-                },
-                OpenPalette,
-                None,
-            ),
+            KeyBinding::new(quit_key, Quit, None),
+            KeyBinding::new(close_key, CloseMain, None),
+            KeyBinding::new(palette_key, OpenPalette, None),
         ]);
         cx.set_menus([Menu {
             name: "PagaLink".into(),
@@ -1444,6 +1441,50 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
     set_theme(dark, cx);
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn popover_bounds(
+    anchor: Option<Bounds<Pixels>>,
+    display_bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
+    panel: Size<Pixels>,
+    is_macos: bool,
+) -> Bounds<Pixels> {
+    let margin = px(8.);
+    let gap = px(6.);
+    let min_x = visible_bounds.left() + margin;
+    let max_x = (visible_bounds.right() - panel.width - margin).max(min_x);
+    let min_y = visible_bounds.top() + margin;
+    let max_y = (visible_bounds.bottom() - panel.height - margin).max(min_y);
+    let (x, y) = if let Some(rect) = anchor {
+        if is_macos {
+            (rect.center().x - panel.width / 2., rect.bottom() + gap)
+        } else if visible_bounds.top() > display_bounds.top() + px(1.) {
+            // Top taskbar.
+            (rect.center().x - panel.width / 2., rect.bottom() + gap)
+        } else if visible_bounds.left() > display_bounds.left() + px(1.) {
+            // Left taskbar.
+            (rect.right() + gap, rect.center().y - panel.height / 2.)
+        } else if visible_bounds.right() < display_bounds.right() - px(1.) {
+            // Right taskbar.
+            (
+                rect.left() - panel.width - gap,
+                rect.center().y - panel.height / 2.,
+            )
+        } else {
+            // Bottom taskbar (default).
+            (
+                rect.center().x - panel.width / 2.,
+                rect.top() - panel.height - gap,
+            )
+        }
+    } else if is_macos {
+        (max_x, min_y)
+    } else {
+        (max_x, max_y)
+    };
+    Bounds::new(point(x.clamp(min_x, max_x), y.clamp(min_y, max_y)), panel)
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn toggle_popover(
@@ -1470,36 +1511,32 @@ fn toggle_popover(
         return;
     }
     let view = client.view();
-    let width = px(popover::POPOVER_WIDTH);
-    let height = px(popover::popover_height(&view));
-    let display_bounds = cx
-        .primary_display()
-        .map(|d| d.visible_bounds())
-        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))));
-    let margin = px(8.);
-    let (x, y) = if let Some(rect) = anchor {
-        let desired_x = rect.center().x - width / 2.;
-        let desired_y = if cfg!(target_os = "macos") {
-            rect.bottom() + px(6.)
-        } else {
-            rect.top() - height - px(6.)
-        };
-        let min_x = display_bounds.left() + margin;
-        let max_x = (display_bounds.right() - width - margin).max(min_x);
-        let min_y = display_bounds.top() + margin;
-        let max_y = (display_bounds.bottom() - height - margin).max(min_y);
-        (desired_x.clamp(min_x, max_x), desired_y.clamp(min_y, max_y))
-    } else {
-        let min_x = display_bounds.left() + margin;
-        let max_x = (display_bounds.right() - width - margin).max(min_x);
-        let y = if cfg!(target_os = "macos") {
-            display_bounds.top() + px(6.)
-        } else {
-            (display_bounds.bottom() - height - margin).max(display_bounds.top() + margin)
-        };
-        (max_x, y)
-    };
-    let bounds = Bounds::new(point(x, y), size(width, height));
+    let panel = size(
+        px(popover::POPOVER_WIDTH),
+        px(popover::popover_height(&view)),
+    );
+    let display = anchor
+        .and_then(|rect| {
+            let center = rect.center();
+            cx.displays()
+                .into_iter()
+                .find(|d| d.bounds().contains(&center))
+        })
+        .or_else(|| cx.primary_display());
+    let (display_bounds, visible_bounds) = display
+        .as_ref()
+        .map(|d| (d.bounds(), d.visible_bounds()))
+        .unwrap_or_else(|| {
+            let full = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+            (full, full)
+        });
+    let bounds = popover_bounds(
+        anchor,
+        display_bounds,
+        visible_bounds,
+        panel,
+        cfg!(target_os = "macos"),
+    );
     apply_appearance(view.config.appearance, cx);
     let options = WindowOptions {
         kind: WindowKind::PopUp,
@@ -1515,6 +1552,7 @@ fn toggle_popover(
         is_movable: false,
         focus: true,
         show: true,
+        display_id: display.as_ref().map(|d| d.id()),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
@@ -1679,6 +1717,62 @@ mod tests {
         assert_eq!(
             launch_mode(&["--smoke", "--smoke=1"], true, false),
             Err(Fault::Unsupported)
+        );
+    }
+
+    #[test]
+    fn popover_bounds_adapts_to_macos_and_windows_taskbar_edges_and_secondary_monitor() {
+        use super::popover_bounds;
+        use gpui_kit::{Bounds, point, px, size};
+
+        let panel = size(px(360.), px(400.));
+        let full = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+
+        // macOS menu bar at top, clamped to right margin.
+        let mac_vis = Bounds::new(point(px(0.), px(28.)), size(px(1440.), px(872.)));
+        let mac_anchor = Bounds::new(point(px(1380.), px(2.)), size(px(28.), px(24.)));
+        let mac_pos = popover_bounds(Some(mac_anchor), full, mac_vis, panel, true);
+        assert_eq!(mac_pos.origin, point(px(1072.), px(36.)));
+
+        // Windows bottom taskbar.
+        let bot_vis = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(852.)));
+        let bot_anchor = Bounds::new(point(px(1200.), px(860.)), size(px(24.), px(24.)));
+        let bot_pos = popover_bounds(Some(bot_anchor), full, bot_vis, panel, false);
+        assert_eq!(bot_pos.origin, point(px(1032.), px(444.)));
+
+        // Windows top taskbar.
+        let top_vis = Bounds::new(point(px(0.), px(48.)), size(px(1440.), px(852.)));
+        let top_anchor = Bounds::new(point(px(1200.), px(10.)), size(px(24.), px(24.)));
+        let top_pos = popover_bounds(Some(top_anchor), full, top_vis, panel, false);
+        assert_eq!(top_pos.origin, point(px(1032.), px(56.)));
+
+        // Windows left taskbar.
+        let left_vis = Bounds::new(point(px(64.), px(0.)), size(px(1376.), px(900.)));
+        let left_anchor = Bounds::new(point(px(16.), px(700.)), size(px(24.), px(24.)));
+        let left_pos = popover_bounds(Some(left_anchor), full, left_vis, panel, false);
+        assert_eq!(left_pos.origin, point(px(72.), px(492.)));
+
+        // Windows right taskbar.
+        let right_vis = Bounds::new(point(px(0.), px(0.)), size(px(1376.), px(900.)));
+        let right_anchor = Bounds::new(point(px(1400.), px(700.)), size(px(24.), px(24.)));
+        let right_pos = popover_bounds(Some(right_anchor), full, right_vis, panel, false);
+        assert_eq!(right_pos.origin, point(px(1008.), px(492.)));
+
+        // Secondary monitor with negative x origin.
+        let sec_full = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let sec_vis = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1032.)));
+        let sec_anchor = Bounds::new(point(px(-200.), px(1040.)), size(px(24.), px(24.)));
+        let sec_pos = popover_bounds(Some(sec_anchor), sec_full, sec_vis, panel, false);
+        assert_eq!(sec_pos.origin, point(px(-368.), px(624.)));
+
+        // Fallback when no anchor rect is available.
+        assert_eq!(
+            popover_bounds(None, full, mac_vis, panel, true).origin,
+            point(px(1072.), px(36.))
+        );
+        assert_eq!(
+            popover_bounds(None, full, bot_vis, panel, false).origin,
+            point(px(1072.), px(444.))
         );
     }
 }

@@ -584,33 +584,214 @@ impl Dashboard {
         )
     }
 
-    pub(super) fn global_entry(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        if cfg!(target_os = "macos") {
-            return self.tunnel_card(v, c, cx);
-        }
-        let mut socket = card(c)
-            .h_full()
-            .p(px(14.))
-            .child(title("本机代理", 16., c.ink));
-        if let Some(e) = v.config.entries.iter().find(|e| e.kind.profile().is_none()) {
-            socket = socket.child(self.entry_row(e, v, c, cx));
+    pub(super) fn socks_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+        let Some(e) = v.config.entries.iter().find(|e| e.kind.profile().is_none()) else {
+            let head = row()
+                .w_full()
+                .gap(px(8.))
+                .justify_between()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(icon("globe", 14., c.warn))
+                        .child(title("本机代理", 13.5, c.ink).flex_none())
+                        .child(state_chip("未配置", c.warn, c)),
+                )
+                .child(btn(
+                    cx,
+                    c,
+                    "global",
+                    "plus",
+                    "配置本机代理",
+                    Style::Primary,
+                    |s, w, cx| s.go(Page::Mapping(None, None), w, cx),
+                ));
+            return col()
+                .w_full()
+                .h_full()
+                .gap_0()
+                .rounded(px(12.))
+                .bg(rgb(c.card))
+                .border_1()
+                .border_color(rgb(c.edge(c.warn)))
+                .shadow(c.card_shadow())
+                .child(
+                    col()
+                        .flex_1()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .gap(px(8.))
+                        .justify_between()
+                        .child(head)
+                        .child(text(
+                            "默认端口范围不可用，请手动指定回环监听端口。",
+                            11.5,
+                            c.sub,
+                        )),
+                );
+        };
+        let id = e.id;
+        let enabled = e.enabled;
+        let address = format!("127.0.0.1:{}", e.port);
+        let port_err = v.ports.get(&id);
+        let (status_label, color, border_color) = if port_err.is_some() {
+            ("绑定失败", c.bad, c.edge(c.bad))
+        } else if enabled {
+            ("已启用", c.good, c.edge(c.good))
         } else {
-            socket = socket.child(
+            ("未启用", c.muted, c.line)
+        };
+        let head = row()
+            .w_full()
+            .gap(px(8.))
+            .justify_between()
+            .child(
                 row()
-                    .justify_between()
-                    .child(subtitle("默认端口范围不可用，请手动指定端口。", c))
-                    .child(btn(
-                        cx,
-                        c,
-                        "global",
-                        "plus",
-                        "配置本机代理",
-                        Style::Primary,
-                        |s, w, cx| s.go(Page::Mapping(None, None), w, cx),
-                    )),
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(icon("globe", 14., color))
+                    .child(title("本机代理", 13.5, c.ink).flex_none())
+                    .child(state_chip(status_label, color, c)),
+            )
+            .child(btn(
+                cx,
+                c,
+                format!("switch-{id}"),
+                "power",
+                if enabled { "停用" } else { "启用" },
+                if enabled {
+                    Style::Normal
+                } else {
+                    Style::Primary
+                },
+                move |s, _, _| {
+                    let mut cfg = s.client.view().copy_config();
+                    if let Some(entry) = cfg.entries.iter_mut().find(|x| x.id == id) {
+                        entry.enabled = !enabled;
+                        s.save(cfg, Page::Home);
+                    }
+                },
+            ));
+        let copy_addr = address.clone();
+        let mut endpoint = row()
+            .w_full()
+            .max_w(px(360.))
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(9.))
+            .bg(rgb(c.base))
+            .border_1()
+            .border_color(rgb(c.line))
+            .child(
+                text(address, 12.5, c.ink)
+                    .font_family(mono_font())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(btn(
+                cx,
+                c,
+                format!("copy-{id}"),
+                "copy",
+                "",
+                Style::Link,
+                move |s, _, cx| s.copy(copy_addr.clone(), cx),
+            ));
+        if let Some(auth) = v.socks.get(&id) {
+            let auth = auth.clone();
+            endpoint = endpoint.child(btn(
+                cx,
+                c,
+                format!("pass-{id}"),
+                "key-round",
+                "密码",
+                Style::Link,
+                move |s, _, cx| s.copy(auth.password().into(), cx),
+            ));
+        }
+        endpoint = endpoint.child(btn(
+            cx,
+            c,
+            format!("edit-{id}"),
+            "pencil",
+            "",
+            Style::Link,
+            move |s, w, cx| s.go(Page::Mapping(None, Some(id)), w, cx),
+        ));
+        let mut footer = row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.));
+        if let Some(err) = port_err {
+            footer = footer
+                .child(text(err.to_string(), 11.5, c.bad).flex_1().min_w_0())
+                .child(btn(
+                    cx,
+                    c,
+                    format!("retry-{id}"),
+                    "refresh-cw",
+                    "重试绑定",
+                    Style::Link,
+                    |s, _, _| s.send(Action::RetryPorts),
+                ));
+        } else if !enabled {
+            footer = footer.child(
+                text("按需启用回环 SOCKS5h 入口，仅监听 127.0.0.1。", 11.5, c.sub)
+                    .flex_1()
+                    .min_w_0(),
+            );
+        } else if let Some(auth) = v.socks.get(&id) {
+            footer = footer.child(
+                text(
+                    format!("用户 {} · 域名分流请选 SOCKS5h。", auth.username()),
+                    11.5,
+                    c.sub,
+                )
+                .flex_1()
+                .min_w_0(),
+            );
+        } else {
+            footer = footer.child(
+                text("正在启动本机 SOCKS5 入口…", 11.5, c.sub)
+                    .flex_1()
+                    .min_w_0(),
             );
         }
-        socket
+        col()
+            .w_full()
+            .h_full()
+            .gap_0()
+            .rounded(px(12.))
+            .bg(rgb(c.card))
+            .border_1()
+            .border_color(rgb(border_color))
+            .shadow(c.card_shadow())
+            .child(
+                col()
+                    .flex_1()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(head)
+                    .child(endpoint)
+                    .child(footer),
+            )
+    }
+
+    pub(super) fn global_entry(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+        if cfg!(target_os = "macos") {
+            self.tunnel_card(v, c, cx)
+        } else {
+            self.socks_card(v, c, cx)
+        }
     }
 
     pub(super) fn pinned_rule(&self, rule: &Rule, c: Colors, cx: &mut Ui) -> Div {

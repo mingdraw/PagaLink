@@ -267,6 +267,7 @@ fn btn(
         SharedString::from(match name {
             "trash" => "移除入口",
             "pencil" => "编辑入口",
+            "copy" => "复制地址",
             "chevron-first" => "首页",
             "chevron-last" => "末页",
             "chevron-left" => "上一页",
@@ -542,11 +543,63 @@ pub struct Dashboard {
     node_details: Option<(Uuid, u64)>,
     certificate_dialog: Option<certificate::ConnectionDialog>,
     _appearance: Subscription,
+    #[cfg(target_os = "linux")]
+    _button_layout: Subscription,
 }
 
-#[cfg(target_os = "windows")]
-fn win_controls(maximized: bool, c: Colors) -> Div {
-    let icon_max = if maximized {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TopbarChrome {
+    pub(super) maximized: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) client_decorated: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) controls: WindowControls,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) layout: WindowButtonLayout,
+}
+
+fn default_window_button_layout() -> WindowButtonLayout {
+    WindowButtonLayout {
+        left: [None; MAX_BUTTONS_PER_SIDE],
+        right: [
+            Some(WindowButton::Minimize),
+            Some(WindowButton::Maximize),
+            Some(WindowButton::Close),
+        ],
+    }
+}
+
+impl TopbarChrome {
+    fn read(window: &Window, cx: &App) -> Self {
+        Self {
+            maximized: window.is_maximized(),
+            client_decorated: matches!(window.window_decorations(), Decorations::Client { .. }),
+            controls: window.window_controls(),
+            layout: cx
+                .button_layout()
+                .unwrap_or_else(default_window_button_layout),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn filter_linux_buttons(
+    side: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
+    controls: WindowControls,
+) -> Vec<WindowButton> {
+    side.into_iter()
+        .flatten()
+        .filter(|button| match button {
+            WindowButton::Minimize => controls.minimize,
+            WindowButton::Maximize => controls.maximize,
+            WindowButton::Close => true,
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn maximize_glyph(maximized: bool, bg: u32, c: Colors) -> Div {
+    if maximized {
         div()
             .relative()
             .size(px(10.))
@@ -567,7 +620,7 @@ fn win_controls(maximized: bool, c: Colors) -> Div {
                     .bottom_0()
                     .size(px(7.5))
                     .rounded(px(1.))
-                    .bg(rgb(c.rail))
+                    .bg(rgb(bg))
                     .border_1()
                     .border_color(rgb(c.sub)),
             )
@@ -577,7 +630,11 @@ fn win_controls(maximized: bool, c: Colors) -> Div {
             .rounded(px(1.))
             .border_1()
             .border_color(rgb(c.sub))
-    };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_controls(maximized: bool, c: Colors) -> Div {
     row()
         .flex_none()
         .h_full()
@@ -609,7 +666,7 @@ fn win_controls(maximized: bool, c: Colors) -> Div {
                 .aria_label(if maximized { "还原" } else { "最大化" })
                 .window_control_area(WindowControlArea::Max)
                 .hover(move |s| s.bg(rgb(c.elevated)))
-                .child(icon_max),
+                .child(maximize_glyph(maximized, c.rail, c)),
         )
         .child(
             div()
@@ -626,6 +683,55 @@ fn win_controls(maximized: bool, c: Colors) -> Div {
                 .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(WHITE)))
                 .child(svg().path("icons/x.svg").size(px(13.))),
         )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_controls(
+    id_prefix: &'static str,
+    buttons: &[WindowButton],
+    maximized: bool,
+    c: Colors,
+) -> Div {
+    let mut group = row().flex_none().h_full().gap_0();
+    for &button in buttons {
+        let (id_suffix, label, is_close) = match button {
+            WindowButton::Minimize => ("min", "最小化", false),
+            WindowButton::Maximize => ("max", if maximized { "还原" } else { "最大化" }, false),
+            WindowButton::Close => ("close", "关闭", true),
+        };
+        let node = div()
+            .id(SharedString::from(format!("{id_prefix}-{id_suffix}")))
+            .w(px(36.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(label)
+            .text_color(rgb(c.sub))
+            .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match button {
+                    WindowButton::Minimize => window.minimize_window(),
+                    WindowButton::Maximize => window.zoom_window(),
+                    WindowButton::Close => window.remove_window(),
+                }
+            })
+            .when(is_close, |d| {
+                d.hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(WHITE)))
+                    .child(svg().path("icons/x.svg").size(px(13.)))
+            })
+            .when(!is_close, |d| {
+                d.hover(move |s| s.bg(rgb(c.elevated))).child(match button {
+                    WindowButton::Minimize => div().w(px(10.)).h(px(1.25)).bg(rgb(c.sub)),
+                    _ => maximize_glyph(maximized, c.rail, c),
+                })
+            });
+        group = group.child(node);
+    }
+    group
 }
 
 impl Dashboard {
@@ -649,6 +755,8 @@ impl Dashboard {
                 cx.notify();
             }
         });
+        #[cfg(target_os = "linux")]
+        let _button_layout = cx.observe_button_layout_changed(window, |_, _, cx| cx.notify());
         Self {
             client,
             telemetry,
@@ -695,6 +803,8 @@ impl Dashboard {
             node_details: None,
             certificate_dialog: None,
             _appearance,
+            #[cfg(target_os = "linux")]
+            _button_layout,
         }
     }
     #[cfg(all(feature = "visual-check", debug_assertions))]
@@ -809,11 +919,6 @@ impl Dashboard {
                     self.go(page, w, cx);
                 }
             }
-            #[cfg(any(
-                not(target_os = "linux"),
-                test,
-                all(feature = "visual-check", debug_assertions)
-            ))]
             Destination::Conflicts => {
                 self.go(Page::Rules, w, cx);
                 self.catalog.show_conflicts();
@@ -1010,15 +1115,39 @@ impl Dashboard {
         unresolved: usize,
         viewport_w: f32,
         topbar_h: f32,
-        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] maximized: bool,
+        chrome: TopbarChrome,
         c: Colors,
         cx: &mut Ui,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        let linux_csd = chrome.client_decorated;
+        #[cfg(not(target_os = "linux"))]
+        let linux_csd = false;
+        #[cfg(target_os = "linux")]
+        let (linux_left, linux_right) = if linux_csd {
+            (
+                filter_linux_buttons(chrome.layout.left, chrome.controls),
+                filter_linux_buttons(chrome.layout.right, chrome.controls),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        #[cfg(target_os = "linux")]
+        let (has_linux_left, has_linux_right) = (!linux_left.is_empty(), !linux_right.is_empty());
+        #[cfg(not(target_os = "linux"))]
+        let (has_linux_left, has_linux_right) = (false, false);
+
         let compact = viewport_w
-            < if cfg!(target_os = "windows") {
-                1080.
+            < if cfg!(target_os = "windows") || linux_csd {
+                1120.
             } else {
                 980.
+            };
+        let show_version = viewport_w
+            >= if cfg!(target_os = "windows") || linux_csd {
+                1080.
+            } else {
+                1040.
             };
         let kbd = if cfg!(target_os = "macos") {
             "⌘K"
@@ -1036,7 +1165,7 @@ impl Dashboard {
             .aria_label("回到连接概览")
             .child(brand(22.))
             .child(title("PagaLink", 15., c.ink).font_weight(FontWeight::BOLD))
-            .when(viewport_w >= 1040., |r| {
+            .when(show_version, |r| {
                 r.child(
                     text(env!("CARGO_PKG_VERSION"), 10., c.cyan)
                         .font_family(mono_font())
@@ -1227,21 +1356,53 @@ impl Dashboard {
 
         let right = row().flex_none().h_full().gap_0().child(utilities);
         #[cfg(target_os = "windows")]
-        let right = right.child(win_controls(maximized, c));
+        let right = right.child(win_controls(chrome.maximized, c));
+        #[cfg(target_os = "linux")]
+        let right = right.when(has_linux_right, |r| {
+            r.child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgb(c.line)))
+                .child(linux_controls(
+                    "linux-right",
+                    &linux_right,
+                    chrome.maximized,
+                    c,
+                ))
+        });
+
+        let drag_spacer = |id: &'static str| {
+            let spacer = div().id(id).flex_1().min_w(px(8.)).h_full();
+            #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+            let spacer = gpui_kit::test::TestSupportExt::test_support(spacer);
+            spacer.when(cfg!(target_os = "windows"), |d| {
+                d.window_control_area(WindowControlArea::Drag)
+            })
+        };
+
+        let left_pad = if cfg!(target_os = "macos") {
+            96.
+        } else if has_linux_left {
+            0.
+        } else {
+            16.
+        };
+        let right_pad = if cfg!(target_os = "windows") || has_linux_right {
+            0.
+        } else {
+            16.
+        };
+        let custom_move = cfg!(target_os = "macos") || linux_csd;
+        let show_linux_menu = linux_csd && chrome.controls.window_menu;
 
         let bar = row()
             .id("topbar")
             .w_full()
             .h(px(topbar_h))
             .flex_none()
-            .pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))
-            .pr(px(if cfg!(target_os = "windows") { 0. } else { 16. }))
-            .gap(px(12.))
-            .justify_between()
+            .pl(px(left_pad))
+            .pr(px(right_pad))
+            .gap(px(8.))
             .bg(c.rail_bg())
             .border_b_1()
             .border_color(rgb(c.line))
-            .window_control_area(WindowControlArea::Drag)
             .when(cfg!(target_os = "macos"), |bar| {
                 bar.on_click(|event, window, _| {
                     if event.click_count() == 2 && !window.default_prevented() {
@@ -1249,7 +1410,7 @@ impl Dashboard {
                     }
                 })
             })
-            .when(cfg!(target_os = "linux"), |bar| {
+            .when(linux_csd, |bar| {
                 bar.on_click(|event, window, _| {
                     if event.click_count() == 2 && !window.default_prevented() {
                         window.zoom_window();
@@ -1258,38 +1419,58 @@ impl Dashboard {
             });
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let bar = gpui_kit::test::TestSupportExt::test_support(bar);
-        bar.when(cfg!(any(target_os = "macos", target_os = "linux")), |bar| {
-            bar.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, event: &MouseDownEvent, window, _| {
-                    s.topbar_dragging = event.click_count == 1 && !window.default_prevented();
-                }),
-            )
-            .on_mouse_down_out(cx.listener(|s, _, _, _| {
-                s.topbar_dragging = false;
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| {
+        let bar = bar
+            .when(custom_move, |bar| {
+                bar.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, event: &MouseDownEvent, window, _| {
+                        s.topbar_dragging = event.click_count == 1 && !window.default_prevented();
+                    }),
+                )
+                .on_mouse_down_out(cx.listener(|s, _, _, _| {
                     s.topbar_dragging = false;
-                }),
-            )
-            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, window, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    s.topbar_dragging = false;
-                    return;
-                }
-                if s.topbar_dragging {
-                    s.topbar_dragging = false;
-                    cx.stop_active_drag(window);
-                    window.start_window_move();
-                }
-            }))
-        })
-        .child(brand_group)
-        .child(capsule)
-        .child(right)
-        .into_any_element()
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, _| {
+                        s.topbar_dragging = false;
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    |s, event: &MouseMoveEvent, window, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            s.topbar_dragging = false;
+                            return;
+                        }
+                        if s.topbar_dragging {
+                            s.topbar_dragging = false;
+                            cx.stop_active_drag(window);
+                            window.start_window_move();
+                        }
+                    },
+                ))
+            })
+            .when(show_linux_menu, |bar| {
+                bar.on_mouse_down(MouseButton::Right, |ev, window, _| {
+                    window.show_window_menu(ev.position);
+                })
+            });
+        #[cfg(target_os = "linux")]
+        let bar = bar.when(has_linux_left, |b| {
+            b.child(linux_controls(
+                "linux-left",
+                &linux_left,
+                chrome.maximized,
+                c,
+            ))
+            .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgb(c.line)))
+        });
+        bar.child(brand_group)
+            .child(drag_spacer("topbar-drag-left"))
+            .child(capsule)
+            .child(drag_spacer("topbar-drag-right"))
+            .child(right)
+            .into_any_element()
     }
 }
 
@@ -1357,11 +1538,13 @@ impl Render for Dashboard {
         let viewport_w = f32::from(viewport.width);
         let viewport_h = f32::from(viewport.height);
         let compact_edit = matches!(self.page, Page::Edit(_)) && viewport_h < 640.;
+        let chrome = TopbarChrome::read(window, cx);
+        let linux_ssd = cfg!(target_os = "linux") && !chrome.client_decorated;
         let topbar_h = if viewport_h < 520. {
             40.
         } else if compact_edit {
             42.
-        } else if viewport_h <= 620. {
+        } else if linux_ssd || viewport_h <= 620. {
             46.
         } else {
             54.
@@ -1373,10 +1556,9 @@ impl Render for Dashboard {
         } else {
             (24., 14., 12.)
         };
-        let maximized = window.is_maximized();
         let pinned_home =
             self.page == Page::Home && !view.config.profiles.is_empty() && viewport_h >= 540.;
-        let unresolved = self.prepare_overview(&view, c, viewport_w, topbar_h, maximized, cx);
+        let unresolved = self.prepare_overview(&view, c, viewport_w, topbar_h, chrome, cx);
         let body = match self.page {
             Page::Home => {
                 let content_w = (viewport_w - pad_x * 2.).max(320.);
@@ -1548,7 +1730,7 @@ impl Render for Dashboard {
             }))
             .child(match &self.overview {
                 Some(parts) => parts.topbar(),
-                None => self.topbar(unresolved, viewport_w, topbar_h, maximized, c, cx),
+                None => self.topbar(unresolved, viewport_w, topbar_h, chrome, c, cx),
             })
             .child(main.child(content))
             .children(palette)
