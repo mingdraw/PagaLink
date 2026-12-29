@@ -12,9 +12,10 @@
 - **先选 VPN，再解析与连接**：按域名、IP 和端口从在线候选中选路；遇到重叠路由可在「统一路由 → 路由冲突」指定首选 VPN，或使用独立回环端口的固定 TCP 映射分别访问。
 - **现代仪表盘与托盘控制**：顶部统一胶囊导航、三卡仪表盘（实时吞吐、通道分布、虚拟网卡 / 本机代理）、自适应多列 VPN 卡片矩阵、`⌘K / Ctrl+K` 命令面板，以及 macOS/Windows GPU 绘制托盘控制面板（Linux 提供精简 D-Bus 菜单）。
 - **平台原生入口与防回环**：macOS 通过手动安装的按需 `utun` 接管流量（默认「仅 VPN 流量」，可选「全部流量」），外层网关与节点连接始终走原网络出口；Windows / Linux 提供默认关闭的回环统一 SOCKS5h 入口。
-- **安全与独立插件更新**：登录仅走 HTTPS，网关证书与节点证书独立核对；凭据经 macOS 钥匙串 / Windows 凭据库 / Linux Secret Service 加密分项存储。6 种 VPN 插件支持按类型独立更新（当前 IPC 20–24）。
+- **[Clash 分流](docs/mihomo.md)** 首次拉取 HTTPS 订阅，选好各策略组的节点并保存。连接、重连直接使用加密缓存，无需访问订阅站点。详情页离线显示已保存的规则和选择，在线显示实际分流。可在「编辑分流」改选节点或重新拉取。顶部「日志」显示每条接管连接的实际选路，也能筛选未命中和异常。
+- **安全与独立插件更新** 提供分项凭据保护，使用 macOS 钥匙串、Windows 凭据库或 Linux Secret Service。当前主程序支持 IPC 20–31。Clash 的缓存连接和订阅拉取至少需要 Mihomo 插件 0.1.6 和 IPC 30。业务 UDP 需要主程序与对应插件协商 IPC 31 的 `DATAGRAMS` 能力。首次使用新类型需完整更新应用。
 
-> VPN 业务通道当前支持 **IPv4 和域名 TCP**（隧道内 DNS 可用 UDP）。虚拟网卡可接收其他流量，但不表示业务 VPN 支持通用 UDP、IPv6 或 ICMP。
+> macOS 虚拟网卡可通过七种插件转发 TCP 和 UDP。网关必须授权对应的协议、目标与端口，Clash 策略组和所选节点也需支持 UDP。各插件支持 IPv4 和域名，仅 Mihomo 另支持 IPv6 单播地址和网段绑定。固定映射和 Windows、Linux 的 SOCKS5 入口仍只转发 TCP。暂不支持 ICMP。
 
 ## 界面预览
 
@@ -36,27 +37,32 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 ## 支持的协议
 
+以下为当前源码支持的类型。上方 v0.1.3 安装包尚未包含 Mihomo 和 VPN 业务 UDP 转发。
+
 各协议详细字段、认证域、终端授信、证书例外与空闲保活说明见[协议配置与连接指南](docs/protocols.md)。
 
 | 协议 | 已接入路径 | 主要限制 |
 | --- | --- | --- |
-| [aTrust](docs/protocols.md#atrust) | 密码、短信确认、图形点选/文字码、会话恢复、直接上线、自动申请终端授信、原生授权 TCP 与网关 DNS | 无浏览器 SSO、设备合规或 L3-only 资源；退出即结束进程 |
-| [EasyConnect](docs/protocols.md#easyconnect) | 密码与交互挑战、HTTPS 状态检查、用户态 L3、隧道 IPv4 DNS/TCP、注销、有界断线重连 | 未启用旧式 TIMQ 续期；数据通道含旧协议兼容风险 |
+| [aTrust](docs/protocols.md#atrust) | 密码、短信确认、图形点选/文字码、会话恢复、直接上线、自动申请终端授信、授权 TCP、UDP 与网关 DNS | UDP 需要可用的托管节点和目标 IPv4 授权。无浏览器 SSO、设备合规或 L3-only 资源 |
+| [EasyConnect](docs/protocols.md#easyconnect) | 密码与交互挑战、HTTPS 状态检查、用户态 L3、隧道 IPv4 DNS、TCP 和 UDP、注销、有界断线重连 | 未启用旧式 TIMQ 续期，数据通道含旧协议兼容风险 |
 | [FortiClient](docs/protocols.md#forticlient) | SSL VPN、Realm、密码、动态码、PPP 与隧道 DNS（直接填主机或 `主机:端口`） | 不支持 IPsec、浏览器 SSO、客户端证书 |
 | [AnyConnect](docs/protocols.md#anyconnect) | 用户组、XML 表单、密码、动态码、TLS CSTP 与分域 DNS | 不支持浏览器 SSO、客户端证书、DTLS 或强制终端检查 |
 | [Tailscale / Headscale](docs/protocols.md#tailscale-和-headscale) | 官方与自建、自动加密保存设备身份、节点 IPv4、MagicDNS、可选子网与局域网重叠直连保护 | 实验性；使用预授权密钥注册，无浏览器登录、出口节点和入站服务 |
-| [PagaGateway](docs/protocols.md#pagagateway) | TLS 1.3 中转、指定 Client ID、访问令牌、远端域名解析与 TCP | 无自动资源发现，需指定验证目标及手动维护规则 |
+| [PagaGateway](docs/protocols.md#pagagateway) | TLS 1.3 中转、指定 Client ID、访问令牌、远端域名解析、TCP 和 UDP | 需指定 TCP 验证目标，UDP 需远端单独允许 |
+| [Clash(Mihomo)](docs/mihomo.md) | HTTPS 订阅预览、Clash YAML、按策略组绑定路由、IPv6 地址及网段、TCP 和 UDP 分流 | 只处理交给此配置的流量。macOS 默认分流模式无法捕获所有关键字、规则集或兜底目标 |
 
 ## 快速开始
 
-1. **添加连接**：点击顶栏右侧 `+` 或概览页「添加 VPN」，填写名称、选择协议并保存。支持混合使用六种类型，同一类型也可并行添加多个配置。
-2. **登录与证书核对**：点击「连接」按提示完成认证（敏感信息仅在登录时输入）。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任。详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。
+1. 点击顶栏右侧 `+` 或概览页「添加 VPN」，填写名称并选择协议。同一类型可添加多个配置。选择 Clash(Mihomo) 时，粘贴 HTTPS 订阅链接并点击「拉取订阅」。拉取成功后，在规则旁点「切换节点」，选好节点或保留默认选择，再保存。
+2. 点击「连接」按提示完成认证。Clash 直接加载本地节点和规则。「编辑分流」在输入框内显示完整订阅链接，修改链接或首次补齐早期测试版缺少的缓存时，请重新拉取并保存。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任。详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。
 3. **启用网络入口**：
    - **macOS**：在「连接概览」的「虚拟网卡」卡片首次点击「安装组件」并完成授权，后续选择「仅 VPN 流量」（默认）或「全部流量」直接启停，无需再次授权。应用不监听 SOCKS5 端口，请取消指向旧端口的系统/浏览器代理。
    - **Windows / Linux**：在「连接概览」按需启用回环统一 SOCKS5 入口（默认从 `28080` 起避让占用，用户名 `pagalink`，随机密码每次重建轮换），按域名分流请使用远程解析（SOCKS5h）。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
 4. **日常操作与快捷键**：
-   - 在「统一路由」查看在线路由、解决冲突并管理已存首选；在「路由诊断」使用「检查路径」（仅读本机）或「验证目标 TCP」（建连即关闭）。
+   - 在 VPN 详情页通过「添加路由 → 域名或 IP 绑定」填写域名、IP 或 CIDR 网段和可选端口。Mihomo 还要[选择目标策略组](docs/mihomo.md#把手动路由添加到策略组)，也可直接在组内点「添加到本组」。支持补充路由的企业 VPN 在缺少可用网段时按授权范围使用绑定，旧版手动 IP 路由迁入后保留端口和冲突优先级。
+   - 在「统一路由」解决冲突并管理首选。「路由诊断」可选 TCP 或 UDP，接受域名、IP、`[IPv6]:端口` 和 HTTP(S) 链接。HTTP 默认 80，HTTPS 和无协议地址默认 443。「检查路径」只读本机归属和所选协议的最近记录。手动验证建立一次 TCP 连接或 UDP 转发关联后立即关闭，可核对[实际命中规则、策略组和节点](docs/mihomo.md#查看实际分流结果)。UDP 验证不发测试数据，不能确认目标是否回包。
+   - 顶部「日志」按协议、目标、VPN、规则、策略组或节点搜索。UDP 的「已关联」表示已建立转发通道，远端是否响应仍需在应用中确认。最多保留最近 1000 条连接，手动清空或重新启用虚拟网卡后从头记录。只显示经过 PagaLink 的连接，不读取网页路径或内容。
    - 按 `⌘K`（Windows/Linux 为 `Ctrl+K`）打开命令面板，支持快速启停 VPN、跳转页面与实时查询路由归属。
    - 在「VPN 连接矩阵」拖动卡片或六点手柄可调整顺序（与托盘同步）；macOS 双击标题栏空白处可按系统设置放大/还原并支持拖动。
    - 托盘图标绿点表示 macOS 虚拟网卡运行中，黄点表示有 VPN 在线而网卡未启用；托盘可用时关窗保留连接，按 `⌘Q` 或在托盘选择「退出 PagaLink」会清理全部连接和临时网络状态。
@@ -66,14 +72,19 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 工具链要求：**Rust 1.100.1**、**GPUI Kit 1.1.0**、**Python 3.11+**。macOS 建议 15+ 并安装 Xcode 命令行工具；Windows 需对应架构 MSVC、C++ 桌面工具、含 `fxc.exe` 的 Windows SDK 和 CMake；Linux 依赖清单见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
 
+完整构建和单独构建 Mihomo 还需要 **Go 1.25+** 及本机 C 编译器。CI 使用 Go 1.27.x。Windows 另将 `PAGALINK_MIHOMO_LLVM` 指向含 `bin` 的 [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) 解压目录，Rust 仍使用 MSVC。直接在 Windows 运行下方的 `go test` 时，按[验证工作流](.github/workflows/verify.yml)设置 `CGO_ENABLED=1`，并将 `CC` 指向对应架构的 MinGW Clang。运行应用或单独构建其他插件无需 Go。
+
 ```sh
 cargo build --locked --workspace
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+(cd adapters/mihomo/core && go test -mod=readonly ./... && go mod verify)
 ```
 
-离线构建可从发布标签源码解压后依次执行 `cargo fetch --locked`、`python3 scripts/package-source.py` 和 `python3 scripts/verify-package.py --source-only`。直接运行 `target/debug/pagalink-desktop`（Windows 为 `.exe`），主程序须与 `pagalink-session-<类型>` 插件位于同一目录；执行 `--check-plugins` 可离线核对插件版本与 IPC 兼容性。
+制作离线源码包前，在联网环境运行 `cargo fetch --locked` 及 `(cd adapters/mihomo/core && go mod download)`。再依次执行 `python3 scripts/package-source.py` 和 `python3 scripts/verify-package.py --source-only`。解压后 Go 构建自动使用包内的 vendor 目录。
+
+直接运行 `target/debug/pagalink-desktop`（Windows 为 `.exe`），主程序须与 `pagalink-session-<类型>` 插件位于同一目录。执行 `--check-plugins` 可离线核对插件版本与 IPC 兼容性。
 
 ### 常用开发、打包与验证命令
 
@@ -84,10 +95,10 @@ cargo fmt --all -- --check
 | macOS 校包并运行冒烟测试 | `PAGALINK_APP_BUILD="$build" python3 scripts/verify-package.py --app-only --smoke` |
 | Windows / Linux 打包 | `./scripts/package-windows.ps1` / `bash scripts/package-linux.sh` |
 | 校验当前包并制作发布压缩包 | `python3 scripts/verify-package.py --app-only --pack` |
-| 单独构建或热替换兼容插件（如 `easyconnect`） | `python3 scripts/build-release.py --plugin easyconnect` 或 `python3 scripts/update-plugin.py easyconnect --from-dir dist/build-38 --out-dir dist/trial-ec` |
+| 单独构建插件或在兼容底包副本中替换插件 | `python3 scripts/build-release.py --plugin mihomo` 或 `python3 scripts/update-plugin.py easyconnect --from-dir "dist/build-$build" --out-dir dist/trial-ec` |
 | 跨进程隔离 / 登录 / 插件 / 协议回归 | `cargo test --locked -p pagalink-session --test isolation --test gateway_login --test plugins --test protocols` |
 | macOS 网卡安装脚本检查（不装组件） | `python3 scripts/check-macos-service.py` |
-| 跨版本 IPC 混装检查 | `python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current dist/build-39 --smoke` |
+| 跨版本 IPC 混装检查 | `python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current "dist/build-$build" --smoke` |
 
 应用图标由 [scripts/brand.swift](scripts/brand.swift) 绘制（在 Mac 运行 `bash scripts/brand.sh` 重新生成资源），托盘图标为 [packaging/PagaLink-tray.svg](packaging/PagaLink-tray.svg)。各 VPN 使用独立的 [SVG 图标](apps/desktop/assets/vpn)，`currentColor` 为主色，继承的 `fill` 为辅助色。调整浅色、深色主题的配色只需修改 [vpn_icons.rs](apps/desktop/src/ui/vpn_icons.rs) 中对应的两组颜色。
 
@@ -101,8 +112,8 @@ cargo fmt --all -- --check
 | Windows | `%LOCALAPPDATA%\PagaLink\PagaLink\data\` |
 | Linux | `$XDG_DATA_HOME/pagalink/`（默认 `~/.local/share/pagalink/`） |
 
-- 配置保存在 `config.sqlite`（含新增协议后为版本 9，未做全库加密）；密码、访问令牌、设备身份和可恢复会话分项加密存放于系统凭据库。验证码、点选位置和预授权密钥不保存。
-- 日志按 VPN 分目录写入 `logs/vpn-<编号>/YYYY-MM-DD.log`（UTC 日滚动，保留 7 天），不含账号、密码、验证码、令牌或业务目标；「设置」中的「登录凭据」和「日志目录」在 VPN 较多时默认折叠。反馈问题时使用「复制脱敏报告」。
+- 配置保存在 `config.sqlite`，未做全库加密。旧版订阅需要数据库版本 10。迁移旧版手动路由、保存 IP 绑定、IPv6 路由或预选策略会使用版本 12。离线分流列表需要版本 13，策略组绑定和扩展列表需要版本 14。**保存可连接的 Clash 缓存后使用版本 15，构建 73 及更早版本无法读取。** 订阅站点域名和端口可见，分流列表和节点缓存分别加密。完整订阅链接、密码、访问令牌、设备身份和可恢复会话由系统凭据库分项保护。验证码、点选位置和预授权密钥不保存。
+- 运行日志按 VPN 分目录写入 `logs/vpn-<编号>/YYYY-MM-DD.log`（UTC 日滚动，保留 7 天），不含账号、密码、验证码、令牌或业务目标。顶部「日志」里的连接记录只保存在内存中。反馈问题时使用「复制脱敏报告」。
 - 升级前先明确退出应用并备份整个配置目录；旧版本拒绝打开更高版本的数据库。应用更新支持在「设置 → 应用更新」中检查、下载并校验重启安装，详见[自动更新与发布](docs/releases.md)。
 
 ## 文档索引
@@ -110,8 +121,9 @@ cargo fmt --all -- --check
 | 文档 | 内容 |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | 架构边界、进程生命周期、IPC、路由/DNS、macOS `utun` 与适配器决策 |
-| [docs/protocols.md](docs/protocols.md) | 六种 VPN 协议配置、认证域、终端授信、证书例外、空闲保活与排查 |
-| [docs/plugins.md](docs/plugins.md) | 插件注册表、IPC 20–24 兼容性、单插件构建与新增协议步骤 |
+| [docs/protocols.md](docs/protocols.md) | 七种 VPN 协议配置、认证域、终端授信、证书例外、空闲保活与排查 |
+| [docs/mihomo.md](docs/mihomo.md) | 订阅链接、规则顺序、策略组、平台接管范围和多 VPN 分流 |
+| [docs/plugins.md](docs/plugins.md) | 插件注册表、IPC 20–31 兼容性、单插件构建与新增协议步骤 |
 | [docs/releases.md](docs/releases.md) | 自动更新校验、资源清单、提交约定、升级日志检索与六平台发布 |
 | [docs/gateway-checklist.md](docs/gateway-checklist.md) | 真实网关验收步骤与可重复本机回环联调 |
 | [docs/verification-log.md](docs/verification-log.md) | 各构建实测记录、性能对照、模拟验证与未测范围 |

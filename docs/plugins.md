@@ -15,16 +15,17 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| [协议与插件注册表](../crates/contracts/src/plugin.rs) | `Protocol` 保留既有配置序列化值。`SUPPORTED` 提供可选 VPN 列表。`plugin()` 给出固定标识、数据通道、网关预检、会话恢复、节点核对和手动 IP 路由能力。 |
+| [协议与插件注册表](../crates/contracts/src/plugin.rs) | `Protocol` 保留既有配置序列化值。`SUPPORTED` 提供可选 VPN 列表。`plugin()` 给出固定标识、数据通道、网关预检、会话恢复、节点核对、补充路由和 IPv6 TCP 能力。 |
 | [插件启动](../crates/core/src/manager/plugin.rs)与[会话管理](../crates/core/src/manager.rs) | 只从主程序同目录按固定名称启动，拒绝符号链接。每次检查网关、开始连接或断线重连都重新握手。按配置 UUID 保存状态，按 `SessionId { profile, generation, boot }` 丢弃迟到事件。 |
 | [插件入口](../apps/session/src/bin)和[会话运行库](../apps/session/src/lib.rs) | 每个入口注入一个适配器。运行库处理管道、认证交互、资源版本、拨号和退出。只读网关检查完成即退出。 |
 | [Adapter 与 Tunnel](../crates/transport/src/lib.rs) | `Adapter` 报告插件信息、检查网关、处理登录。`Tunnel` 在本次会话内复核目标、刷新资源、解析、拨号和关闭。不可用的能力明确报错。 |
-| [aTrust](../adapters/atrust) / [EasyConnect](../adapters/easyconnect) | 各自封装第三方库。aTrust 使用授权的托管 TCP，EasyConnect 使用独立用户态网络栈。测试服务由 [Demo](../tests/fixtures) 单独提供。 |
+| [aTrust](../adapters/atrust) / [EasyConnect](../adapters/easyconnect) | 各自封装第三方库。aTrust 使用获授权的托管 TCP 和 UDP 隧道，EasyConnect 使用独立用户态网络栈。测试服务由 [Demo](../tests/fixtures) 单独提供。 |
 | [FortiClient](../adapters/forticlient) / [AnyConnect](../adapters/anyconnect) | 插件 ID 分别为 `forticlient`、`anyconnect`。认证、PPP 或 CSTP 各自维护。[公共网络库](../crates/vpn-net)提供 HTTPS、会话内 IPv4 栈、DNS 和分流策略。 |
 | [Tailscale](../adapters/tailscale) | 插件 ID 为 `tailscale`。官方和自建 Headscale 是同一类型的两种控制服务。每个 VPN 独占用户态节点。详见[外层连接和证书适配](../third_party/tailscale-rs/PAGALINK.md)。 |
-| [PagaGateway](../adapters/pagagateway) | 插件 ID 为 `pagagateway`。直接实现 Page v1 的 TLS 中转访问端，按目标建立 TCP 连接。 |
+| [PagaGateway](../adapters/pagagateway) | 插件 ID 为 `pagagateway`。直接实现 Page v1 的 TLS 中转访问端，按目标建立 TCP 连接或 UDP 关联。 |
+| [Clash(Mihomo)](../adapters/mihomo) | 插件 ID 为 `mihomo`。在会话进程内静态链接 Mihomo 内核，使用 HTTPS 订阅执行 [Clash 分流](mihomo.md)，返回实际拨号结果。 |
 
-手动 IP 路由和域名绑定分别由 `manual_ip` 与 `manual_domain` 控制。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。四种类型的字段和维护方式见[协议配置与连接指南](protocols.md)。
+「域名或 IP 绑定」中可交给插件补充的 IP 路由和域名分别由 `manual_ip` 与 `manual_domain` 控制。IPv6 目标还需 `ipv6_tcp` 和对应的 IPC 能力，目前仅 Mihomo 支持。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。各类型的字段和维护方式见[协议配置与连接指南](protocols.md)。
 
 ## 插件通信兼容性
 
@@ -45,6 +46,18 @@
 | 构建 54 | 构建 55 | IPC 24，保留旧主程序的图形验证选项，未勾选时不自动上报 |
 | 构建 55 | 构建 54 | IPC 24，旧插件发出专用图形挑战时，新主程序使用带上报请求的回复 |
 | 构建 55 | 构建 55 | IPC 24，aTrust 双方启用首次终端上报携带网卡地址的可选能力，无需图形挑战 |
+| 当前主程序 | 原有六种插件 | IPC 20–31，使用双方支持的最高共同版本 |
+| 支持 Mihomo 的主程序 | Mihomo | 从 IPC 25 开始，订阅必须协商 `CLASH` |
+| 构建 68 与构建 67 混用 | Mihomo | IPC 25，保留订阅，不传分流详情 |
+| 构建 68 | Mihomo 0.1.1 | IPC 26，协商 `CLASH_DETAILS` 后支持分流诊断 |
+| 构建 69 与构建 67 或 68 混用 | Mihomo | 分别使用 IPC 25 或 26，保留对应版本的分流能力 |
+| 构建 69 | Mihomo 0.1.2 | IPC 27，协商 `CLASH_CONFIG` 后支持预览、保存预选策略、分组规则和 IPv6 TCP |
+| 构建 70 | Mihomo 0.1.2 | 复用 IPC 27 的 `CLASH_CONFIG` 拉取订阅，主程序保存加密的分流列表，编辑时本地读取 |
+| 构建 71 | Mihomo 0.1.3 | 沿用 IPC 27，请求完整 Clash 配置。详情显示已保存或当前策略组、节点和规则 |
+| 构建 72 | Mihomo 0.1.4 | IPC 28，支持 gzip 订阅，显示主站 HTTP 状态码和下载失败原因 |
+| 构建 73 | Mihomo 0.1.5 | IPC 29，支持策略组绑定和扩展规则列表。内置 `GEOIP,CN` 双栈数据，只接受 HTTPS 订阅 |
+| 构建 74 | Mihomo 0.1.6 | IPC 30，拉取时返回可加密保存的节点和规则，连接和网络复核直接使用缓存 |
+| 构建 75 | aTrust 0.1.12、EasyConnect 0.1.3、FortiClient 0.1.5、AnyConnect 0.1.4、Tailscale 0.1.5、PagaGateway 0.1.6、Mihomo 0.1.7 | IPC 31，双方协商 `DATAGRAMS` 后支持网卡 UDP 转发 |
 | 没有共同版本，或任一端缺少对方的必要能力 | 对应插件 | 在发送凭据前停止，只影响该插件的本次请求 |
 
 1. [启动器](../crates/core/src/manager/plugin.rs)清空环境。新主程序显式设置 `PAGALINK_IPC_NEGOTIATE=1` 表示能识别扩展握手。首帧始终使用 IPC 20 的 `Identify` 和新的会话标识。旧插件照常回复 `Hello(PluginInfo)`。新插件遇到旧主程序时先确认能完整使用 IPC 20，才能回复旧式 `Hello`。
@@ -55,12 +68,19 @@
 6. IPC 23 的 `ATrustReplace` 仅在用户确认绑定且网关返回名额限制时显示。挑战包含上限、所需移除数量及最多 32 行经过校验的显示信息。用户回复仅携带本次选择的行号，插件独立核对数量、顺序和范围。旧主程序遇到此步骤会收到上限提示，不接收新挑战，也不会触发移除。
 7. IPC 24 支持专用图形挑战 `ATrustCaptcha` 和敏感回复 `ATrustCaptchaWithLink`，后者仅对本次挑战生效。协商到 IPC 20 至 23 时回退到普通 `Captcha`，新的上报、复核、绑定和替换拒绝原因转为旧端已有的 `AuthResponse`。
 8. 构建 55 在 IPC 24 的可选能力中增加 `ATRUST_INITIAL_MAC`，仅 aTrust 声明。双方启用后，插件在密码登录取得票据时尝试随首次终端报告提交出口网卡地址。此时图片使用普通 `Captcha` 和 `Answer`，是否上报不依赖验证码内容。其他协议和旧主程序均不会启用这项能力。MAC 地址和旧设备的绑定 ID 不经过 IPC。
+9. IPC 25 新增 [Clash 状态与操作](../crates/contracts/src/wire/clash.rs)。仅 Mihomo 使用 `ClashPublish` 一起发布接管目标、模式、节点数、规则数和可选组。桌面以会话标识、快照版本和选项下标发送 `ClashControl`，会话按刷新代次和版本复核。完整链接通过原有认证通道传入，IPC 25–29 下节点密钥和订阅正文留在插件内。其他插件不接受这些帧。
+10. IPC 26 为 Mihomo 增加可选能力 `CLASH_DETAILS`。实际拨号时，`Signal::ClashResult` 按流 ID 一次返回分流详情和建连结果。未协商能力时不发送新帧，原有订阅继续使用 `Opened` 和 `Reset`。已退役的两个 IPC 26 消息编号保留且一律拒绝，后续消息编号保持稳定。
+11. IPC 27 的 `CLASH_CONFIG` 依赖 `CLASH_DETAILS`。`PreviewClash` 在独立进程解析草稿，`InitClash` 可在连接时传递保存的预选策略。`ClashPolicy` 携带状态和规则目录，只有在线发布包含授权快照。预览不发布路由。未协商能力时不发送预选策略、IPv6 目标或新消息，需要这些能力的操作会提示升级。
+12. IPC 28 在双方启用 `CLASH_CONFIG` 时接收 `SubscriptionFailure`。只传固定错误类别和数字状态码。主站返回 401、403、410 时停止会话，不能用这些状态发布继续在线的警告。新插件与旧主程序协商到 IPC 25–27 时，保留原有的拒绝、下载失败和更新失败提示。
+13. IPC 29 在双方启用 `CLASH_CONFIG` 时支持 `OpenClashTcp`。命中绑定的连接附带组标识、范围和可选端口。规则模式下原组不存在时返回 `ClashGroupMissing`。不支持绑定的旧插件不会收到该请求，主程序拒绝将该连接降级为普通拨号。其他连接沿用 `OpenTcp`。规则目录扩大至 16,384 条、1 MiB，编码后仍须符合帧上限，协商到 IPC 27 或 28 时限制在原有 4,096 条、256 KiB 范围内。
+14. IPC 30 在双方启用 `CLASH_CONFIG` 时支持[分片传输缓存](../crates/contracts/src/wire/clash_cache.rs)。拉取或在线更新成功时插件在 `ClashPolicy` 前发送 `ClashCachePart`。主程序在插件确认初始化后、发送认证帧前回传缓存。每片最多 1 MiB，接收端核对顺序、总长、订阅标识和所属会话。`RecheckClash` 仅重新发布当前资源，`Refresh` 仍触发手动订阅更新。旧主程序继续按协商版本使用插件。当前桌面遇到不能传输缓存的旧 Mihomo 插件时会提示升级。
+15. IPC 31 的 `DATAGRAMS` 增加按传输协议区分的资源和 `OpenUdp`。每个关联固定一个目标，可附带 Mihomo 策略组绑定。每帧 `Data` 承载一份完整数据报，空包也占一个额度。会话按 UDP 授权复核，拒绝不会回退为 TCP 或公网直连。未协商时只发布旧格式的 TCP 资源，不发送 UDP 请求。新旧插件可同时在线。
 
 主程序不会扫描下载目录、用户配置目录或 PATH，也不接受网关或配置提供的可执行路径。握手用于兼容性检查，无法证明文件来自可信发布者。插件与桌面拥有相同的普通用户权限，并能处理本配置的认证材料。请只从可信源码构建并使用可信安装包。
 
 ## 查看本机版本
 
-「插件管理」按 `Protocol::SUPPORTED` 列出六种插件。Tailscale 官方和 Headscale 共用一行，测试用的 Demo 不展示。版本来自本机插件握手时返回的 `PluginInfo.version`。桌面构建号、厂商客户端版本、网关服务端版本和 IPC 版本与它各自独立。
+「插件管理」按 `Protocol::SUPPORTED` 列出七种插件。Tailscale 官方和 Headscale 共用一行，测试用的 Demo 不展示。版本来自本机插件握手时返回的 `PluginInfo.version`。桌面构建号、厂商客户端版本、网关服务端版本和 IPC 版本与它各自独立。
 
 首次打开页面和点击「重新读取」时，桌面后端为每种类型启动一个临时进程，只执行本机握手和退出。IPC 列给出本次探测实际选中的协议，页脚显示主程序支持的范围。某个插件无法启动、握手不兼容或超时，其他行仍会显示各自的结果。页面不连接更新源，不下载、安装或替换程序。在线会话继续使用原有进程。若其插件版本或 IPC 与本机读取结果不同，会在该行下方单独标注。
 
@@ -68,7 +88,7 @@
 
 [独立发布](releases.md#单独发布一个插件)使用形如 `plugin-atrust-v0.1.8` 的 Git 标签。工作流从对应的主程序正式版取得底包，调用下方同一套单插件构建与校验脚本，以独立预发布版提供应用副本。切换后可在「插件管理」确认版本。主程序自动更新会核对全部插件版本，遇到比当前插件更旧的候选时停止。
 
-**从构建 37 或更早版本升级时请完整更换应用。** IPC 19 不在支持范围内。配置数据库仍使用原有迁移规则，首次保存新增类型后升为版本 9，回退到构建 34 或更早版本需要对应的旧配置备份。
+**首次使用 Clash(Mihomo) 需要完整更换应用。** 旧主程序未注册该类型，不能直接放入新插件。旧订阅需要数据库版本 10。迁移旧手动路由、保存预选策略、IP 绑定或 IPv6 映射需要版本 12。保存可离线编辑的分流列表需要版本 13。策略组绑定和超出旧显示上限的列表需要版本 14。构建 74 需要支持 IPC 30 的 Mihomo 插件，保存可连接的节点缓存需要版本 15。插件可独立升级，旧主程序无法读取超出支持范围的数据库，回退前需备好对应版本的配置。构建 37 或更早版本的 IPC 19 不在支持范围内。
 
 构建 42 的 aTrust 和 PagaGateway 插件升级到 0.1.3。FortiClient 和 Tailscale 保持 0.1.3，EasyConnect 和 AnyConnect 保持 0.1.2。六个插件仍支持 IPC 20 和 21。Tailscale 的外层连接、TLS、中继和探测使用[仓库内的固定版本](../third_party/tailscale-rs/PAGALINK.md)。单独调整协议实现时应以插件管理页读取的本机版本及会话实际版本为准。
 
@@ -101,11 +121,12 @@ PagaGateway 在收到 `ready` 后用 `with_vectored_writes` 启用业务流的�
 | 增加可选诊断 | 为新格式分配未使用的主题，按协商结果发送。旧主程序可跳过或不接收该提示，现有协议号保持不变。 |
 | 新增 VPN 类型、变更主程序授权能力或引入必要的新交互 | 更新主程序及相关插件。涉及不兼容帧或语义时新增协议版本和对应编解码，保留旧版本路径。无法安全降级时仅提高受影响类型的最低版本或必要能力，并覆盖拒绝测试。 |
 
-以下命令在仓库根目录运行。选择一种类型即可。第一条用于独立构建，第二条用于从源码构建并生成可运行的应用副本，无需先运行第一条。
+以下命令在仓库根目录运行，以 EasyConnect 为例。`build-release.py` 用于独立构建，`update-plugin.py` 会直接从源码构建并生成可运行的应用副本。后者需要已经打包且包含目标插件的兼容应用目录。首次加入 Mihomo 需要更新完整应用。
 
 ```sh
 python3 scripts/build-release.py --plugin easyconnect
-python3 scripts/update-plugin.py easyconnect --from-dir dist/build-38 --out-dir dist/trial-ec
+build=$(plutil -extract CFBundleVersion raw -o - packaging/macos/Info.plist)
+python3 scripts/update-plugin.py easyconnect --from-dir "dist/build-$build" --out-dir dist/trial-ec
 ```
 
 Windows 或 Linux 上可使用 `python scripts/update-plugin.py easyconnect --from-dir dist --out-dir dist/trial-ec`。底包须与当前系统和架构匹配并使用插件架构，输出目录须未占用。[构建脚本](../scripts/build-release.py)禁用默认功能，只选择对应的 feature 与二进制。构建图可用下面的命令核对。
@@ -116,7 +137,9 @@ cargo tree --locked -p pagalink-session --no-default-features --features easycon
 
 [更新脚本](../scripts/update-plugin.py)在临时目录复制底包，只替换所选插件，按 `dependencies.tsv` 的 `components` 列合并该插件的依赖与许可文件。只要另一个组件仍使用旧版依赖，旧版的声明和许可文件就会保留。使用与底包匹配的源码分支，仅迭代目标组件，保留对应的派生库修改记录。若其他厂商的声明已变更，脚本会停止。缺少组件归属列的旧包需要先完整升级一次。
 
-完整构建时核对各组件的锁定依赖图。单独更新时以底包中未更新的组件与本次新编译插件的依赖图为准，缺项、多项或归属错误都会停止。macOS 脚本仅支持本地临时签名包，会重新签名并验证整个副本。原桌面程序通过 `--check-plugins` 验证六个生产插件后才输出。底包的主程序构建号不变，可在「插件管理」核对插件版本。
+完整构建时核对各组件的锁定依赖图。单独更新时以底包中未更新的组件与本次新编译插件的依赖图为准，缺项、多项或归属错误都会停止。macOS 脚本仅支持本地临时签名包，会重新签名并验证整个副本。原桌面程序通过 `--check-plugins` 验证七个生产插件后才输出。底包的主程序构建号不变，可在「插件管理」核对插件版本。
+
+独立构建 Mihomo 用 `python3 scripts/build-release.py --plugin mihomo`。依赖由 [go.mod](../adapters/mihomo/core/go.mod) 和 go.sum 锁定，[构建脚本](../adapters/mihomo/build.rs)生成静态归档，工具链见[源码构建](../README.md#从源码构建)。桌面主程序和其他插件均不链接此内核。
 
 生成副本时旧应用仍可运行。切换运行包前先退出旧应用，重新打开新副本后再连接。macOS 提示网卡组件身份变化时，由用户在「连接概览」更新授权。需要回退时退出新副本并打开保留的底包。当前没有在线下载或替换运行中插件的界面。
 
@@ -125,12 +148,13 @@ cargo tree --locked -p pagalink-session --no-default-features --features easycon
 保留两个可信的本地构建。在 macOS 上可用下面的命令复查[新旧主程序交叉组合](../scripts/test-ipc-compat.py)和[单插件替换](../apps/session/tests/protocols/ssl.rs)。
 
 ```sh
-python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current dist/build-39 --smoke
-PAGALINK_APP_BUILD=39 PAGALINK_TEST_APP=1 cargo test --locked -p pagalink-session --test protocols \
+build=$(plutil -extract CFBundleVersion raw -o - packaging/macos/Info.plist)
+python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current "dist/build-$build" --smoke
+PAGALINK_APP_BUILD="$build" PAGALINK_TEST_APP=1 cargo test --locked -p pagalink-session --test protocols \
   ssl::upgrading_only_forticlient_from_build_38_keeps_live_ipc20_streams -- --ignored --exact
 ```
 
-第一项在临时副本中交叉检查六种生产插件的 `--check-plugins` 结果，双向整组混装另用 Demo 验证窗口和会话。第二项在临时插件目录连接回环 AnyConnect、FortiClient，两条 IPC 20 长连接在线时先放入错误类型，再只换入 IPC 21 的 FortiClient。核对两个原进程、会话标识和三条流的独立回显。测试不会修改原应用，也不会在用户正在运行的应用里替换文件。
+第一项在临时副本中交叉检查新旧主程序共有的六种生产插件，Mihomo 只随当前主程序保留。双向混装另用 Demo 验证窗口和会话。第二项在临时插件目录连接回环 AnyConnect、FortiClient，两条 IPC 20 长连接在线时先放入错误类型，再只换入新版 FortiClient。核对两个原进程、会话标识和三条流的独立回显。测试不会修改原应用，也不会在用户正在运行的应用里替换文件。
 
 若还保留 IPC 19 的构建 37，可为第一条命令追加 `--incompatible dist/build-37`。脚本在两个方向各混入一个不兼容的插件，要求其他五种类型都完成握手，并确认主程序在检查该插件时明确退出并报错。
 
