@@ -1,4 +1,4 @@
-"""Bundle reviewed project inputs plus a Cargo-vendored dependency tree."""
+"""Bundle reviewed project inputs plus Cargo and Go dependency trees."""
 import argparse
 import hashlib
 import json
@@ -11,6 +11,7 @@ import tomllib
 import zipfile
 from pathlib import Path
 from archives import RESOURCES, dependency_manifest, place
+import mihomo
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md", "CHANGELOG.md",
@@ -30,9 +31,12 @@ def project_files():
         yield ROOT / name
     for directory in TREES:
         for path in sorted((ROOT / directory).rglob("*")):
+            if path.is_relative_to(ROOT / mihomo.VENDOR):
+                continue
             if path.is_symlink():
                 raise ValueError(f"review link before packaging: {path.relative_to(ROOT)}")
-            if path.is_file() and (path.suffix in TYPES or path.name in {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE"}):
+            core = path.parent == ROOT / mihomo.CORE and (path.suffix == ".go" or path.name in {"go.mod", "go.sum"})
+            if path.is_file() and (core or path.suffix in TYPES or path.name in {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE"}):
                 extra.discard(path.relative_to(ROOT).as_posix())
                 yield path
     for name in sorted(extra):
@@ -86,6 +90,7 @@ def stage(root):
         dest = root / source.relative_to(ROOT)
         dest.parent.mkdir(exist_ok=True, parents=True)
         shutil.copy2(source, dest)
+    mihomo.vendor_sources(root / mihomo.VENDOR)
     # Cargo emits source replacement rules relative to the staged package.
     # gpui_platform_apple locates its shader type definitions in ../gpui.
     # Keep Cargo's unversioned directory for packages with one resolved version.
@@ -106,10 +111,13 @@ def stage(root):
 
 
 def verify(root, check_build):
-    isolated = dict(os.environ, CARGO_HOME=str(root.parent / "empty-cargo-home"),
+    isolated = dict(mihomo.go_env(), GOMODCACHE=str(root.parent / "empty-go-modules"),
+                    CARGO_HOME=str(root.parent / "empty-cargo-home"),
                     CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(ROOT / "target/offline-check"))
     subprocess.run(["cargo", "metadata", "--frozen", "--format-version", "1"],
                    check=True, stdout=subprocess.DEVNULL, cwd=root, env=isolated)
+    subprocess.run(["go", "list", "-mod=vendor", "-deps", "."], check=True, stdout=subprocess.DEVNULL,
+                   cwd=root / mihomo.CORE, env=isolated)
     if check_build:
         subprocess.run(["cargo", "test", "--workspace", "--quiet", "--frozen"],
                        check=True, cwd=root, env=isolated)

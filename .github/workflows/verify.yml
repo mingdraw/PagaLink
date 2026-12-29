@@ -41,6 +41,39 @@ jobs:
         if: inputs.release
         shell: bash
         run: python scripts/release_notes.py "$GITHUB_REF_NAME" --github-output "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        if: &mihomo steps.tag.outputs.plugin == '' || steps.tag.outputs.plugin == 'mihomo'
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: adapters/mihomo/core/go.sum
+      - name: Install the UCRT C compiler for Mihomo only
+        if: runner.os == 'Windows' && (steps.tag.outputs.plugin == '' || steps.tag.outputs.plugin == 'mihomo')
+        shell: pwsh
+        run: |
+          $arch, $hash = if ($env:PAGALINK_TARGET -eq 'windows_arm64') {
+            'aarch64', '229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6'
+          } else {
+            'x86_64', '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
+          }
+          $name = "llvm-mingw-20261215-ucrt-$arch"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $hash) { throw 'Invalid toolchain digest' }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          "PAGALINK_MIHOMO_LLVM=$env:RUNNER_TEMP\$name" >> $env:GITHUB_ENV
+      - name: Test the embedded Mihomo policy engine
+        if: *mihomo
+        working-directory: adapters/mihomo/core
+        shell: bash
+        run: |
+          export CGO_ENABLED=1
+          if [[ "$PAGALINK_TARGET" == windows_* ]]; then
+            arch=x86_64
+            if [[ "$PAGALINK_TARGET" == windows_arm64 ]]; then arch=aarch64; fi
+            export CC="$(cygpath -m "$PAGALINK_MIHOMO_LLVM")/bin/$arch-w64-mingw32-clang.exe"
+          fi
+          go test -mod=readonly ./...
+          go mod verify
       - name: Install Linux build and virtual display dependencies
         if: runner.os == 'Linux'
         run: |
