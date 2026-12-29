@@ -1320,7 +1320,10 @@ impl Dashboard {
                 move |s, w, cx| s.go(page, w, cx),
             )
         };
-        let capsule = row()
+        let capsule_node = row().id("topbar-nav");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let capsule_node = gpui_kit::test::TestSupportExt::test_support(capsule_node);
+        let capsule = capsule_node
             .flex_none()
             .gap(px(2.))
             .p(px(3.))
@@ -1385,6 +1388,12 @@ impl Dashboard {
                 cx.notify();
             }));
 
+        let show_search_label = viewport_w
+            >= if cfg!(target_os = "windows") || linux_csd {
+                1260.
+            } else {
+                1160.
+            };
         let palette_node = row().id("open-palette");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let palette_node = gpui_kit::test::TestSupportExt::test_support(palette_node);
@@ -1407,7 +1416,7 @@ impl Dashboard {
                     .role(Role::Button)
                     .aria_label("打开命令面板")
                     .child(icon("search", 13., c.muted))
-                    .when(viewport_w >= 1160., |r| {
+                    .when(show_search_label, |r| {
                         r.child(text("搜索 / 诊断…", 11.5, c.muted))
                     })
                     .child(components::kbd_chip(kbd, c))
@@ -1430,7 +1439,7 @@ impl Dashboard {
         });
 
         let drag_spacer = |id: &'static str| {
-            let spacer = div().id(id).flex_1().min_w(px(8.)).h_full();
+            let spacer = div().id(id).flex_1().min_w(px(12.)).h_full();
             #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
             let spacer = gpui_kit::test::TestSupportExt::test_support(spacer);
             spacer.when(cfg!(target_os = "windows"), |d| {
@@ -1460,9 +1469,7 @@ impl Dashboard {
             .w_full()
             .h(px(topbar_h))
             .flex_none()
-            .pl(px(left_pad))
-            .pr(px(right_pad))
-            .gap(px(8.))
+            .gap_0()
             .bg(c.rail_bg())
             .border_b_1()
             .border_color(rgb(c.line))
@@ -1518,23 +1525,59 @@ impl Dashboard {
                     window.show_window_menu(ev.position);
                 })
             });
+        let left_content = row().flex_none().h_full().gap_0().pl(px(left_pad));
         #[cfg(target_os = "linux")]
-        let bar = bar.when(has_linux_left, |b| {
+        let left_content = left_content.when(has_linux_left, |b| {
             b.child(linux_controls(
                 "linux-left",
                 &linux_left,
                 chrome.maximized,
                 c,
             ))
-            .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgb(c.line)))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .ml(px(4.))
+                    .mr(px(8.))
+                    .bg(rgb(c.line)),
+            )
         });
-        bar.child(brand_group)
-            .child(drag_spacer("topbar-drag-left"))
-            .child(capsule)
-            .child(drag_spacer("topbar-drag-right"))
-            .child(right)
-            .into_any_element()
+        let left_content = left_content.child(brand_group);
+        let right_content = right.pr(px(right_pad));
+        assemble_centered_topbar(
+            bar,
+            left_content,
+            drag_spacer("topbar-drag-left"),
+            capsule,
+            drag_spacer("topbar-drag-right"),
+            right_content,
+        )
+        .into_any_element()
     }
+}
+
+fn assemble_centered_topbar<B: ParentElement>(
+    bar: B,
+    left_content: impl IntoElement,
+    drag_left: impl IntoElement,
+    center: impl IntoElement,
+    drag_right: impl IntoElement,
+    right_content: impl IntoElement,
+) -> B {
+    let left_slot = row()
+        .flex_1()
+        .h_full()
+        .gap_0()
+        .child(left_content)
+        .child(drag_left);
+    let right_slot = row()
+        .flex_1()
+        .h_full()
+        .gap_0()
+        .child(drag_right)
+        .child(right_content);
+    bar.child(left_slot).child(center).child(right_slot)
 }
 
 impl Render for Dashboard {

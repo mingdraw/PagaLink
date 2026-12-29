@@ -3822,3 +3822,135 @@ fn win_controls_use_compact_rounded_buttons_and_close_window(cx: &mut TestAppCon
     cx.run_until_parked();
     assert!(closed.get(), "clicking win-close should close the window");
 }
+
+#[gpui_kit::test]
+fn topbar_nav_stays_centered_across_asymmetric_platform_chrome(cx: &mut TestAppContext) {
+    use super::{assemble_centered_topbar, row};
+    use gpui_kit::{
+        Context, InteractiveElement as _, IntoElement, Render, Styled as _, div,
+        test::TestSupportExt as _,
+    };
+
+    for (width, check_centered) in [(1080., true), (1200., true), (860., false)] {
+        let mut cfg = Settings::default();
+        crate::desktop::demo(&mut cfg);
+        mount(cx, width, 725., cfg, |w, _, _, cx| {
+            w.render_frame(cx);
+            let bar = w.find("topbar").bounds();
+            let brand = w.find("brand-home").bounds();
+            let nav = w.find("topbar-nav").bounds();
+            let palette = w.find("open-palette").bounds();
+            assert!(
+                brand.right() < nav.left(),
+                "width {width}: brand {:?} overlaps nav {:?}",
+                brand.right(),
+                nav.left()
+            );
+            assert!(
+                nav.right() < palette.left(),
+                "width {width}: nav {:?} overlaps palette {:?}",
+                nav.right(),
+                palette.left()
+            );
+            if check_centered {
+                let delta = (nav.center().x - bar.center().x).abs();
+                assert!(
+                    delta <= px(1.),
+                    "width {width}: nav center {:?} != bar center {:?} (delta {delta:?})",
+                    nav.center().x,
+                    bar.center().x
+                );
+            }
+        });
+    }
+
+    struct AsymmetricHost {
+        left_w: f32,
+        center_w: f32,
+        right_w: f32,
+    }
+
+    impl Render for AsymmetricHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let bar = row()
+                .id("asym-bar")
+                .w_full()
+                .h(px(54.))
+                .gap_0()
+                .test_support();
+            let left = div()
+                .id("asym-left")
+                .flex_none()
+                .w(px(self.left_w))
+                .h_full()
+                .test_support();
+            let center = div()
+                .id("asym-center")
+                .flex_none()
+                .w(px(self.center_w))
+                .h(px(36.))
+                .test_support();
+            let right = div()
+                .id("asym-right")
+                .flex_none()
+                .w(px(self.right_w))
+                .h_full()
+                .test_support();
+            let drag_left = div().id("asym-drag-left").flex_1().min_w(px(12.)).h_full();
+            let drag_right = div().id("asym-drag-right").flex_1().min_w(px(12.)).h_full();
+            assemble_centered_topbar(bar, left, drag_left, center, drag_right, right)
+        }
+    }
+
+    let cases = [
+        ("macos-like", 1080., 240., 480., 120., true),
+        ("windows-like", 1080., 160., 410., 260., true),
+        ("linux-left-csd", 1120., 280., 420., 140., true),
+        ("narrow-windows", 860., 150., 410., 260., false),
+    ];
+    for (name, win_w, left_w, center_w, right_w, expect_centered) in cases {
+        let win = cx.open_window(size(px(win_w), px(80.)), |w, cx| {
+            let host = cx.new(|_| AsymmetricHost {
+                left_w,
+                center_w,
+                right_w,
+            });
+            gpui_kit::base::Root::new(host, w, cx)
+        });
+        cx.update_window(win.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let bar = w.find("asym-bar").bounds();
+            let left = w.find("asym-left").bounds();
+            let center = w.find("asym-center").bounds();
+            let right = w.find("asym-right").bounds();
+            assert!(
+                left.right() + px(12.) <= center.left(),
+                "{name}: left {:?} encroaches center {:?}",
+                left.right(),
+                center.left()
+            );
+            assert!(
+                center.right() + px(12.) <= right.left(),
+                "{name}: center {:?} encroaches right {:?}",
+                center.right(),
+                right.left()
+            );
+            assert!(
+                right.right() <= bar.right() + px(0.5),
+                "{name}: right {:?} overflows bar {:?}",
+                right.right(),
+                bar.right()
+            );
+            if expect_centered {
+                let delta = (center.center().x - bar.center().x).abs();
+                assert!(
+                    delta <= px(1.),
+                    "{name}: center {:?} != bar center {:?} (delta {delta:?})",
+                    center.center().x,
+                    bar.center().x
+                );
+            }
+        })
+        .unwrap();
+    }
+}
