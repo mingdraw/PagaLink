@@ -592,9 +592,7 @@ impl TrayPopover {
         &self,
         v: &View,
         online: usize,
-        online_only: bool,
-        is_filtered: bool,
-        filtered_profiles: Vec<&Profile>,
+        (online_only, is_filtered, filtered_profiles): (bool, bool, Vec<&Profile>),
         c: theme::Colors,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1155,7 +1153,7 @@ impl Render for TrayPopover {
                     }
                 }
             }))
-            .child(self.render_panel(&view, online, online_only, is_filtered, filtered, c, cx))
+            .child(self.render_panel(&view, online, (online_only, is_filtered, filtered), c, cx))
     }
 }
 
