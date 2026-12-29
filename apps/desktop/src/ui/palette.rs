@@ -81,11 +81,8 @@ fn lookup_target(query: &str) -> Option<Target> {
     if trimmed.is_empty() || trimmed.contains(' ') {
         return None;
     }
-    if trimmed.contains(':') {
-        return Target::parse(trimmed, None).ok();
-    }
-    if trimmed.contains('.') || trimmed.parse::<std::net::Ipv4Addr>().is_ok() {
-        return Target::parse(trimmed, Some(443)).ok();
+    if trimmed.contains([':', '.']) {
+        return Target::diagnostic(trimmed).ok();
     }
     None
 }
@@ -286,6 +283,13 @@ impl Dashboard {
                 "路由诊断",
                 "检查路径归属与 TCP 连通性",
                 Page::Diagnose,
+            ),
+            (
+                "palette-connections",
+                "list",
+                "连接日志",
+                "查看实际路由、未命中和 Clash 分流",
+                Page::Connections,
             ),
             (
                 "palette-plugins",

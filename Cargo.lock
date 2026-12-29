@@ -7233,7 +7233,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-anyconnect"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7247,7 +7247,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-atrust"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "libreatrust-core",
@@ -7269,6 +7269,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_bytes",
+ "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.24",
  "tokio",
@@ -7323,7 +7324,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-easyconnect"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "ec-compat",
@@ -7355,7 +7356,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-forticlient"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -7382,8 +7383,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pagalink-mihomo"
+version = "0.1.7"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "pagalink-contracts",
+ "pagalink-gateway-tls",
+ "pagalink-transport",
+ "pagalink-vpn-net",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "pagalink-pagagateway"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "pagalink-contracts",
@@ -7421,6 +7441,7 @@ version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "etherparse 0.16.1",
+ "flate2",
  "geiserx_tailscale",
  "geiserx_ts_derp",
  "geiserx_ts_keys",
@@ -7434,6 +7455,7 @@ dependencies = [
  "pagalink-fixtures",
  "pagalink-forticlient",
  "pagalink-gateway-tls",
+ "pagalink-mihomo",
  "pagalink-pagagateway",
  "pagalink-tailscale",
  "pagalink-transport",
@@ -7452,7 +7474,7 @@ dependencies = [
 
 [[package]]
 name = "pagalink-tailscale"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "geiserx_tailscale",

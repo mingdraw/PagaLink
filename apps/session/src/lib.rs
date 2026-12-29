@@ -155,8 +155,18 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
         };
         return ipc.frame(response)?.write(&mut stdout).await;
     }
+    let preview = matches!(first, Message::PreviewClash(_));
+    let mut clash_defaults = None;
     let (profile, routes) = match first {
-        Message::Init(profile) => (profile, vec![]),
+        Message::Init(profile) | Message::PreviewClash(profile) => (profile, vec![]),
+        Message::InitClash {
+            profile,
+            routes,
+            defaults,
+        } if valid_routes(profile.protocol, &routes) => {
+            clash_defaults = Some(defaults);
+            (profile, routes)
+        }
         Message::InitWithRoutes(profile, routes) if valid_routes(profile.protocol, &routes) => {
             (profile, routes)
         }
@@ -170,6 +180,38 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     profile.validate_login()?;
     if ipc.confirms_init() {
         ipc.frame(Message::Initialized)?.write(&mut stdout).await?;
+    }
+    if preview {
+        let Message::Authenticate(link) = timeout(Duration::from_secs(5), ipc.read(&mut stdin))
+            .await
+            .map_err(|_| Fault::Timeout)??
+        else {
+            return Err(Fault::Protocol);
+        };
+        if link.expose().len() > 4096 {
+            return Err(Fault::Protocol);
+        }
+        let result = tokio::select! {
+                biased;
+                _ = ipc.read(&mut stdin) => return Err(Fault::Cancelled),
+                result = timeout(Duration::from_secs(40), adapter.preview_clash(profile, link)) => {
+                    result.unwrap_or(Err(Fault::Timeout))
+                }
+        };
+        let reply = match result
+            .and_then(|(state, cache)| Ok((ipc.clash_publication(state, None)?, cache)))
+        {
+            Ok((reply, cache)) => {
+                if ipc.clash_cache() {
+                    for part in cache.parts() {
+                        ipc.frame(part)?.write(&mut stdout).await?;
+                    }
+                }
+                reply
+            }
+            Err(error) => ipc.failure(error),
+        };
+        return ipc.frame(reply)?.write(&mut stdout).await;
     }
     let inline = matches!(protocol, Protocol::ATrust | Protocol::PagaGateway);
     let mut input = mux::inbox_with_failure(ipc, stdin, inline, || {
@@ -190,7 +232,7 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     let out = Outbox::start(ipc, stdout);
     let drained = out.clone();
     let save_session = plugin.capabilities.resume && profile.auto_connect;
-    let login = login(ipc, profile, adapter, &out, &mut input);
+    let login = login(ipc, profile, adapter, &out, &mut input, clash_defaults);
     let result = match tokio::select! {
         _=out.failed()=>return Err(Fault::ProcessLost),
         res=timeout(Duration::from_secs(360),login)=>res.unwrap_or(Err(Fault::Timeout))
@@ -243,9 +285,19 @@ async fn login(
     adapter: &dyn Adapter,
     out: &Outbox,
     input: &mut Inbox,
+    clash_defaults: Option<ClashDefaults>,
 ) -> Result<Arc<dyn Tunnel>> {
     let mut resume = None;
-    let (password, interactive) = match receive(input).await? {
+    let mut auth = receive(input).await?;
+    let mut cache = ClashCacheReader::default();
+    while let Message::ClashCachePart(part) = auth {
+        if !ipc.clash_cache() || profile.protocol != Protocol::Mihomo {
+            return Err(Fault::Protocol);
+        }
+        cache.push(part)?;
+        auth = receive(input).await?;
+    }
+    let (password, interactive) = match auth {
         Message::ResumeLogin {
             material,
             password,
@@ -271,6 +323,10 @@ async fn login(
     };
     out.send(Message::Phase(Phase::Authenticating))?;
     let (mut prompts, mut questions) = Prompts::channel();
+    prompts.clash_defaults = clash_defaults;
+    if let Some(source) = profile.clash_source() {
+        prompts.clash_cache = cache.finish(source)?.map(Arc::new);
+    }
     prompts.report_atrust_mac = profile.protocol == Protocol::ATrust && ipc.reports_atrust_mac();
     let legacy_link_prompt = profile.protocol == Protocol::ATrust
         && ipc.supports_captcha_link()
@@ -381,6 +437,9 @@ async fn work(
     let mut current: Option<Snapshot> = None;
     let mut refresh_epoch = 0;
     let mut refresh_requested = true;
+    let mut reload_subscription = false;
+    let mut pending_choice = None;
+    let mut choice_stale = false;
     let mut jobs = tokio::task::JoinSet::new();
     let mut interval = interval_at(
         Instant::now() + Duration::from_secs(30),
@@ -394,11 +453,18 @@ async fn work(
     loop {
         if refresh_requested && jobs.is_empty() {
             refresh_requested = false;
+            let explicit = std::mem::take(&mut reload_subscription);
+            if let Some(choice) = pending_choice.take() {
+                tunnel.select_clash(choice)?;
+            }
             let tunnel = tunnel.clone();
             jobs.spawn(async move {
-                let result = timeout(Duration::from_secs(22), async {
+                // A subscription and its nested providers have separate
+                // bounded downloads. Keep the original VPN watchdog intact.
+                let budget = if protocol == Protocol::Mihomo { 40 } else { 22 };
+                let result = timeout(Duration::from_secs(budget), async {
                     tunnel.health().await?;
-                    let resources = tunnel.resources().await?;
+                    let resources = tunnel.refresh_resources(explicit).await?;
                     tunnel.health().await?;
                     Ok::<_, Fault>(resources)
                 })
@@ -414,12 +480,28 @@ async fn work(
         }
         tokio::select! {
             Some(res)=jobs.join_next()=>{
-                let resources=res.map_err(|_|Fault::ProcessLost)??;
+                let mut resources=res.map_err(|_|Fault::ProcessLost)??;
+                if !ipc.datagrams() {
+                    resources.legacy_tcp();
+                }
+                if protocol == Protocol::Mihomo && !ipc.clash_config() {
+                    resources.edit().retain(|r| !matches!(r.pattern, Pattern::Network6(_)));
+                }
                 // An explicit refresh during I/O requires a fresh read. Never
                 // re-open the listener on an obsolete intermediate result.
                 let snapshot=Snapshot{revision:current.as_ref().map_or(1,|s|s.revision+1),refresh_epoch,resources};
                 snapshot.validate()?;
-                mux.revalidate_with(&snapshot, |t| tunnel.permits_resolved_ip(t));
+                if protocol == Protocol::Mihomo {
+                    let changed = tunnel.take_policy_change();
+                    mux.revalidate_clash(changed);
+                    // A control arriving during a heartbeat waits for the
+                    // in-progress load. Never apply old indices to new nodes.
+                    if changed && pending_choice.take().is_some() {
+                        choice_stale = true;
+                    }
+                } else {
+                    mux.revalidate_with(&snapshot, |t, transport| tunnel.permits_resolved_ip(t, transport));
+                }
                 if refresh_requested {continue;}
                 // A normal policy refresh can also rotate the server cookie.
                 // Couple it to this epoch and never retain a second plaintext copy.
@@ -431,7 +513,28 @@ async fn work(
                         last_material.replace(key) != Some(key)
                     })
                 } else { None };
-                mux.out.send(Message::Publish(snapshot.clone(),update,tunnel.login_path()))?;
+                if protocol == Protocol::Mihomo {
+                    let mut state = tunnel.clash_state().ok_or(Fault::Protocol)?;
+                    if std::mem::take(&mut choice_stale) {
+                        state.warning = Some(ClashWarning::PolicyChanged);
+                    } else if !ipc.clash_download_errors() && matches!(state.warning, Some(ClashWarning::Download(_))) {
+                        state.warning = Some(ClashWarning::UpdateFailed);
+                    }
+                    if ipc.clash_config() {
+                        let policy = ipc.clash_publication(state, Some(snapshot.clone()))?;
+                        if let Some(cache) = tunnel.take_clash_cache() && ipc.clash_cache() {
+                            for part in cache.parts() {
+                                mux.out.send(part)?;
+                            }
+                        }
+                        mux.out.send(policy)?;
+                    } else {
+                        state.catalog = None;
+                        mux.out.send(Message::ClashPublish { snapshot: snapshot.clone(), state })?;
+                    }
+                } else {
+                    mux.out.send(Message::Publish(snapshot.clone(),update,tunnel.login_path()))?;
+                }
                 current=Some(snapshot);
             }
             Some(_)=dials.join_next()=>{},
@@ -459,6 +562,20 @@ async fn work(
                 Message::Stop=>return Err(Fault::Cancelled),
                 Message::Refresh(epoch) if epoch > refresh_epoch => {
                     refresh_epoch = epoch;
+                    reload_subscription = true;
+                    refresh_requested = true;
+                }
+                Message::RecheckClash(epoch) if protocol == Protocol::Mihomo && epoch > refresh_epoch => {
+                    refresh_epoch = epoch;
+                    refresh_requested = true;
+                }
+                Message::ClashControl { epoch, revision, choice } if protocol == Protocol::Mihomo && epoch > refresh_epoch => {
+                    refresh_epoch = epoch;
+                    if current.as_ref().is_some_and(|s| s.revision == revision) && pending_choice.is_none() {
+                        pending_choice = Some(choice);
+                    } else {
+                        choice_stale = true;
+                    }
                     refresh_requested = true;
                 }
                 Message::UpdateRoutes{epoch,routes} if epoch > refresh_epoch && valid_routes(protocol, &routes) => {
@@ -470,16 +587,28 @@ async fn work(
                     tunnel.demo(action)?;
                     refresh_requested=true;
                 }
-                Message::OpenTcp{flow,revision,target,nodes,purpose}=>{
+                request @ (Message::OpenTcp {..} | Message::OpenClashTcp {..} | Message::OpenUdp{..}) => {
+                    let transport = if matches!(request, Message::OpenUdp{..}) { Transport::Udp } else { Transport::Tcp };
+                    let (flow, revision, target, nodes, purpose, binding) = match request {
+                        Message::OpenUdp {flow,revision,target,binding} if ipc.datagrams()
+                            && (binding.is_none() || protocol == Protocol::Mihomo) =>
+                            (flow, revision, target, None, TcpPurpose::Relay, binding),
+                        Message::OpenTcp {flow,revision,target,nodes,purpose} =>
+                            (flow,revision,target,nodes,purpose,None),
+                        Message::OpenClashTcp {flow,revision,target,purpose,binding}
+                            if protocol == Protocol::Mihomo && ipc.clash_bindings() =>
+                            (flow,revision,target,None,purpose,Some(binding)),
+                        _ => return Err(Fault::Protocol),
+                    };
                     if flow<=last_flow {mux.reject(flow,Fault::Stale)?; continue;}
                     last_flow=flow;
                     let Some(snapshot)=current.as_ref() else{mux.reject(flow,Fault::ProfileOffline)?;continue};
                     if refresh_requested || !jobs.is_empty() || snapshot.revision!=revision {
                         mux.reject(flow,Fault::Stale)?;
-                    } else if !snapshot.allows(&target) {
+                    } else if !(if protocol == Protocol::Mihomo { target.clash_destination() } else { snapshot.resources.allows_for(&target, transport) }) {
                         mux.reject(flow,Fault::AccessDenied)?;
                     } else {
-                        let peer=match mux.register(flow,target.clone()){
+                        let mut peer=match mux.register_for(flow,target.clone(),transport){
                             Ok(peer)=>peer,
                             Err(e)=>{mux.reject(flow,e)?;continue}
                         };
@@ -487,9 +616,20 @@ async fn work(
                         dials.spawn(async move {
                             use pagalink_transport::Dial;
                             let stop=peer.cancellation();
+                            let mut trace = None;
                             let dial = async {
+                                if transport == Transport::Udp {
+                                    let (socket, hit) = tunnel.dial_clash_udp(target, binding).await;
+                                    if ipc.clash_details() { trace = hit; }
+                                    return socket.map(Dial::Datagram);
+                                }
                                 match nodes {
                                     Some(trusted) => tunnel.dial_with_nodes(target, trusted).await,
+                                    None if ipc.clash_details() => {
+                                        let (socket, hit) = tunnel.dial_clash(target, binding).await;
+                                        trace = hit;
+                                        socket.map(Dial::Connected)
+                                    }
                                     None => tunnel.dial_tcp(target).await.map(Dial::Connected),
                                 }
                             };
@@ -497,9 +637,13 @@ async fn work(
                                 _=stop.cancelled()=>return,
                                 res=timeout(mux::OPEN_TIMEOUT,dial)=>res.unwrap_or(Err(Fault::Timeout)),
                             };
+                            if let Some(hit) = trace {
+                                peer.set_clash(hit);
+                            }
                             match result {
                                 Ok(Dial::Review(_)) if purpose == TcpPurpose::IdleCheck => peer.fail(Fault::NodeChanged),
                                 Ok(Dial::Review(cert)) => peer.review(cert),
+                                Ok(Dial::Datagram(socket))=>{ let _ = peer.attach_udp(socket).await; }
                                 Ok(Dial::Connected(socket))=>{ let _ = peer.attach(socket, purpose).await; }
                                 // The control loop owns session revocation. A concurrent
                                 // dial can only fail its own stream, even on old IPC.
@@ -508,6 +652,7 @@ async fn work(
                         });
                     }
                 }
+                Message::Stream{signal:Signal::ClashResult(..),..}=>return Err(Fault::Protocol),
                 Message::Stream{flow,signal}=>mux.dispatch(flow,signal)?,
                 _=>return Err(Fault::Protocol),
             }

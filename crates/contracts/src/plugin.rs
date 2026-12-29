@@ -31,6 +31,7 @@ pub struct Capabilities {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginSpec {
     pub id: &'static str,
+    pub ipv6_tcp: bool,
     pub capabilities: Capabilities,
     /// Per-type host policy. Never populated from a plugin, a gateway or a profile.
     pub ipc: IpcOffer,
@@ -60,6 +61,7 @@ impl Protocol {
         Self::AnyConnect,
         Self::Tailscale,
         Self::PagaGateway,
+        Self::Mihomo,
     ];
 
     pub const fn plugin(self) -> PluginSpec {
@@ -73,25 +75,30 @@ impl Protocol {
             AnyConnect => ("anyconnect", Userspace, Tls),
             Tailscale => ("tailscale", Userspace, Tls),
             PagaGateway => ("pagagateway", ManagedTcp, GatewayProbe::None),
+            Mihomo => ("mihomo", ManagedTcp, Tls),
             DemoA | DemoB => ("demo", Fixture, GatewayProbe::None),
         };
         // Keep each capability opt-in, including when adding another protocol.
         PluginSpec {
             id,
-            ipc: if matches!(self, ATrust) {
-                IpcOffer::ATRUST
-            } else {
-                IpcOffer::CURRENT
+            ipv6_tcp: matches!(self, Mihomo),
+            ipc: match self {
+                ATrust => IpcOffer::ATRUST,
+                Mihomo => IpcOffer::MIHOMO,
+                _ => IpcOffer::CURRENT,
             },
             capabilities: Capabilities {
                 data_plane,
                 probe,
                 resume: matches!(self, ATrust | Tailscale),
                 node_review: matches!(self, ATrust),
-                manual_ip: matches!(self, EasyConnect | FortiClient | AnyConnect | PagaGateway),
+                manual_ip: matches!(
+                    self,
+                    EasyConnect | FortiClient | AnyConnect | PagaGateway | Mihomo
+                ),
                 manual_domain: matches!(
                     self,
-                    ATrust | EasyConnect | FortiClient | AnyConnect | PagaGateway
+                    ATrust | EasyConnect | FortiClient | AnyConnect | PagaGateway | Mihomo
                 ),
             },
         }
@@ -128,6 +135,7 @@ impl PluginSpec {
 
     pub fn accepts_route(self, route: &Resource) -> bool {
         route.manual()
+            && (self.ipv6_tcp || !matches!(route.pattern, crate::Pattern::Network6(_)))
             && if route.dns_only() {
                 self.capabilities.manual_domain
             } else {

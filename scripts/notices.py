@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from archives import NOTICES, RESOURCES, VENDOR_NOTICES, place, read_dependencies, record
 from plugins import PLUGINS
+import mihomo
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTRA = ROOT / "third_party/notices"
@@ -92,6 +93,12 @@ def shipping_packages(host=None, plugin=None, offline=False):
         raise ValueError(f"missing metadata for {sorted(missing)}")
     shipping = {key: value for key, value in owners.items()
                 if packages[key]["source"] or key[0] in {"libreatrust-core", "netstack-smoltcp", *TAILSCALE_PATCHES}}
+    if plugin in (None, "mihomo"):
+        for key, pkg in mihomo.packages(host).items():
+            if key in packages:
+                raise ValueError(f"Go module conflicts with Cargo package {key}")
+            packages[key] = pkg
+            shipping[key] = {"mihomo"}
     return host, packages, shipping
 
 
@@ -106,13 +113,13 @@ def collect(dst, host=None, plugin=None):
         for name, version in sorted(owners):
             pkg = packages[name, version]
             base = Path(pkg["manifest_path"]).parent
-            roots = [base]
+            roots = [] if "go_notices" in pkg else [base]
             license_text = pkg["license"]
             if name == "libreatrust-core":
                 if base.parent.name == "crates":
                     roots.append(base.parents[1])
                 license_text = "AGPL-3.0-only (upstream LICENSE.txt)"
-            paths = set()
+            paths = set(pkg.get("go_notices", ()))
             for folder in roots:
                 for p in folder.iterdir():
                     if p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "COPYRIGHT",

@@ -1,10 +1,12 @@
 use super::*;
+use pagalink_core::{Diagnosis, PathVerification, ProfileStatus};
 
 pub(super) struct PathCheck {
     session: SessionId,
     revision: u64,
-    pending: Receiver<Reply<Duration>>,
-    result: Option<Reply<Duration>>,
+    transport: Transport,
+    pending: Receiver<Reply<PathVerification>>,
+    result: Option<Reply<PathVerification>>,
 }
 
 impl PathCheck {
@@ -15,22 +17,80 @@ impl PathCheck {
 
 impl Dashboard {
     #[cfg(all(feature = "visual-check", debug_assertions))]
-    pub(crate) fn preview_tcp(&mut self, id: Uuid, w: &mut Window, cx: &mut Ui) {
+    pub(crate) fn preview_clash_binding(&mut self, id: Uuid, w: &mut Window, cx: &mut Ui) {
+        let view = self.client.view();
+        let source = view.profile(id).unwrap().clash_source().unwrap();
+        self.rule_kind = RuleKind::ClashGroup(wire::ClashGroupKey::new(source, "工作"));
+        self.fields[0].update(cx, |t, cx| t.set_value("2001:db8:1::/64", w, cx));
+        self.fields[1].update(cx, |t, cx| t.set_value("8443", w, cx));
+    }
+
+    #[cfg(all(feature = "visual-check", debug_assertions))]
+    pub(crate) fn preview_ipv6(&mut self, w: &mut Window, cx: &mut Ui) {
+        use pagalink_core::connections::{ConnectionRoute, DialPath, Transport};
+        self.fields[0].update(cx, |t, cx| t.set_value("https://[2001:db8::9]/", w, cx));
+        self.submit_diagnose(w, cx);
+        let log = self.client.engine.connections();
+        log.record(
+            log.begin(),
+            "[2001:db8::9]:443".into(),
+            Transport::Tcp,
+            DialPath {
+                route: ConnectionRoute::Original,
+                clash: None,
+            },
+            Ok(()),
+        );
+    }
+
+    #[cfg(all(feature = "visual-check", debug_assertions))]
+    pub(crate) fn preview_path(
+        &mut self,
+        id: Uuid,
+        mihomo: bool,
+        transport: Transport,
+        w: &mut Window,
+        cx: &mut Ui,
+    ) {
+        use pagalink_contracts::wire::{ClashExit, ClashHit, ClashMode, ClashTrace};
         let target = Target::new("10.0.0.8", 5432).unwrap();
         self.bound = Some(id);
+        self.diagnostic_transport = transport;
         self.fields[0].update(cx, |t, cx| t.set_value(target.to_string(), w, cx));
         let status = self.client.engine.status(id).unwrap();
         self.path_check = Some(PathCheck {
             session: status.id,
             revision: status.snapshot.unwrap().revision,
+            transport,
             pending: async_channel::bounded(1).1,
-            result: Some(Err(Fault::NodeValidity {
-                expired: true,
-                boundary: Some(1_735_689_600),
-                port: 441,
-                published: 2,
-                attempted: 3,
-            })),
+            result: Some(if mihomo {
+                Ok(PathVerification {
+                    result: Ok(Duration::from_millis(48)),
+                    clash: Some(Arc::new(ClashTrace {
+                        mode: ClashMode::Rule,
+                        rule: Some(ClashHit {
+                            table: String::new(),
+                            index: if transport == Transport::Udp { 3 } else { 4 },
+                            text: match transport {
+                                Transport::Tcp => "IP-CIDR,10.0.0.0/24,工作,no-resolve",
+                                Transport::Udp => "NETWORK,UDP,工作",
+                            }
+                            .into(),
+                        }),
+                        sub_rule: None,
+                        groups: vec!["工作".into(), "节点选择".into()],
+                        exit: ClashExit::Node("香港 01".into()),
+                    })),
+                })
+            } else {
+                Err(Fault::NodeValidity {
+                    expired: true,
+                    boundary: Some(1_735_689_600),
+                    port: 441,
+                    published: 2,
+                    attempted: 3,
+                })
+            }),
         });
         self.diagnostic = Some(target);
     }
@@ -160,7 +220,7 @@ impl Dashboard {
         {
             let session = state.id;
             let revision = snapshot.revision;
-            if !snapshot.allows(target) {
+            if !state.permits(target) {
                 node = node.child(text("当前授权未覆盖这个目标和端口。", 12., c.bad));
             } else {
                 let check = v.checks.get(&id);
@@ -224,10 +284,41 @@ impl Dashboard {
         };
         let mut cfg = self.client.view().copy_config();
         let mut entry = if let Some(profile) = profile {
-            match Target::parse(self.value(1, cx).trim(), None) {
+            let ipv6 = cfg
+                .profiles
+                .iter()
+                .any(|p| p.id == profile && p.protocol.plugin().ipv6_tcp);
+            match Target::mapping(self.value(1, cx).trim()) {
+                Ok(target) if target.is_ipv6() && !ipv6 => {
+                    self.invalid(
+                        1,
+                        "该 VPN 不支持 IPv6 TCP，请选择 Clash(Mihomo) 或填写 IPv4 地址或域名",
+                        w,
+                        cx,
+                    );
+                    return;
+                }
+                Ok(target) if target.is_ipv6() && !target.clash_destination() => {
+                    self.invalid(
+                        1,
+                        "请输入可用的 IPv6 单播地址和端口，例如 [2001:db8::1]:443",
+                        w,
+                        cx,
+                    );
+                    return;
+                }
                 Ok(target) => Entry::forward(profile, port, target),
                 Err(_) => {
-                    self.invalid(1, "请输入域名或 IPv4 和端口，例如 db.corp.test:5432", w, cx);
+                    self.invalid(
+                        1,
+                        if ipv6 {
+                            "请输入域名或 IP 和端口，例如 [2001:db8::1]:443"
+                        } else {
+                            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432"
+                        },
+                        w,
+                        cx,
+                    );
                     return;
                 }
             }
@@ -248,7 +339,7 @@ impl Dashboard {
         let pattern = match Pattern::parse(self.value(0, cx).trim()) {
             Ok(v) => v,
             Err(_) => {
-                self.invalid(0, "请输入有效的域名、子域名或 IPv4 网段", w, cx);
+                self.invalid(0, "请输入域名、*.子域名、IPv4 或 IPv6 地址及网段", w, cx);
                 return;
             }
         };
@@ -264,23 +355,60 @@ impl Dashboard {
                 }
             }
         };
+        let view = self.client.view();
+        if matches!(pattern, Pattern::Network6(_)) {
+            if !view
+                .profile(id)
+                .is_some_and(|p| p.protocol.plugin().ipv6_tcp)
+            {
+                self.invalid(
+                    0,
+                    "该 VPN 不支持 IPv6 TCP，请选择 Clash(Mihomo) 或填写 IPv4 地址或域名",
+                    w,
+                    cx,
+                );
+                return;
+            }
+            if !pattern.split_ipv6() {
+                self.invalid(
+                    0,
+                    "请输入具体的 IPv6 单播地址或网段，例如 2001:db8:1::/64 或 fd01::/64",
+                    w,
+                    cx,
+                );
+                return;
+            }
+        }
+        if self.rule_kind.is_binding()
+            && view
+                .profile(id)
+                .is_some_and(|p| p.protocol == Protocol::Mihomo)
+            && self.binding_label(&view, id, self.rule_kind).is_none()
+        {
+            self.error = Some("请选择当前 Clash 配置中的目标策略组。".into());
+            return;
+        }
         let rule = Rule {
             id: self.editing_rule.unwrap_or_else(Uuid::new_v4),
             profile: id,
-            kind: self.rule_kind,
+            kind: if self.rule_kind == RuleKind::SupplementalBinding && !pattern.is_ip() {
+                RuleKind::Explicit
+            } else {
+                self.rule_kind
+            },
             port,
             pattern,
         };
-        if rule.kind == RuleKind::Manual && !rule.manual_resource().is_some_and(|r| r.manual()) {
-            self.invalid(
-                0,
-                "请输入具体的内网 IPv4 或网段，例如 10.0.0.0/24。域名请使用「域名或 IP 绑定」。",
-                w,
-                cx,
-            );
+        if rule.kind.is_binding()
+            && rule.pattern.is_ip()
+            && view
+                .profile(id)
+                .is_some_and(|p| p.protocol.plugin().capabilities.manual_ip)
+            && !rule.manual_resource().is_some_and(|r| r.manual())
+        {
+            self.invalid(0, "请输入具体的单播 IP 地址或网段，例如 10.0.0.0/24", w, cx);
             return;
         }
-        let view = self.client.view();
         let mut cfg = view.copy_config();
         if let Some(key) = self.editing_rule {
             if !cfg.rules.iter().any(|r| r.id == key && r.profile == id) {
@@ -290,7 +418,11 @@ impl Dashboard {
             cfg.rules.retain(|r| r.id != key);
         }
         if cfg.rules.iter().any(|r| {
-            r.profile == id && r.pattern == rule.pattern && r.port == port && r.kind == rule.kind
+            r.profile == id
+                && (r.pattern == rule.pattern
+                    || (r.pattern.is_ip() && r.pattern.ip_bounds() == rule.pattern.ip_bounds()))
+                && r.port == port
+                && (r.kind == rule.kind || (r.kind.is_binding() && rule.kind.is_binding()))
         }) {
             self.invalid(0, "已存在相同规则，请修改目标或端口", w, cx);
             return;
@@ -307,10 +439,18 @@ impl Dashboard {
 
     pub(super) fn submit_diagnose(&mut self, w: &mut Window, cx: &mut Ui) {
         self.path_check = None;
-        match Target::parse(self.value(0, cx).trim(), None) {
-            Ok(t) => self.diagnostic = Some(t),
+        match Target::diagnostic(&self.value(0, cx)) {
+            Ok(t) => {
+                self.fields[0].update(cx, |field, cx| field.set_value(t.to_string(), w, cx));
+                self.diagnostic = Some(t);
+            }
             Err(_) => {
-                self.invalid(0, "请输入域名或 IPv4 和端口，例如 db.corp.test:5432", w, cx);
+                self.invalid(
+                    0,
+                    "请输入 HTTP(S) 链接、域名或 IP 地址，IPv6 指定端口请用 [地址]:端口",
+                    w,
+                    cx,
+                );
                 self.diagnostic = None;
             }
         }
@@ -326,9 +466,12 @@ impl Dashboard {
     ) -> Div {
         let back = profile.map_or(Page::Home, Page::Details);
         let mut content = col().child(self.input("本机监听端口", &self.fields[0], c));
-        if profile.is_some() {
+        if let Some(id) = profile {
             content = content
                 .child(self.input("目标地址与端口", &self.fields[1], c))
+                .when(v.profile(id).is_some_and(|p| p.protocol.plugin().ipv6_tcp), |d| {
+                    d.child(subtitle("请指定单个目标和端口，例如 [2001:db8::1]:443。网段请使用「域名或 IP 绑定」。", c))
+                })
                 .child(text(
                     if v.config.forbid_forward {
                         "已在设置中禁用 TCP 转发，保存后仍将保持关闭。"
@@ -794,15 +937,15 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn pinned_rule(&self, rule: &Rule, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn pinned_rule(&self, rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
         let id = rule.profile;
         let key = rule.id;
         let kind = rule.kind;
         let label = match kind {
-            RuleKind::Explicit if rule.pattern.interval().is_none() => "手动 DNS",
-            RuleKind::Explicit => "显式绑定",
+            RuleKind::ClashGroup(_) => "策略组绑定",
+            RuleKind::Explicit if !rule.pattern.is_ip() => "域名绑定",
+            RuleKind::Explicit | RuleKind::SupplementalBinding => "IP 绑定",
             RuleKind::Confirmed => "已确认归属",
-            RuleKind::Manual => "手动 IP",
             RuleKind::Preferred { .. } => "首选 VPN",
         };
         let ports = match (rule.port, kind) {
@@ -813,11 +956,33 @@ impl Dashboard {
             (None, _) => "*".into(),
         };
         let mut item = row().child(badge(label, c.blue, c.tint)).child(
-            text(format!("{}   ·   TCP {ports}", rule.pattern), 14., c.ink)
+            text(format!("{}   ·   端口 {ports}", rule.pattern), 14., c.ink)
                 .min_w_0()
                 .flex_1()
                 .truncate(),
         );
+        if matches!(kind, RuleKind::ClashGroup(_)) {
+            let (name, tint) = if let Some(name) = self.binding_label(v, id, kind) {
+                (name, c.cyan)
+            } else if self.binding_policy(v, id).is_some() {
+                ("策略组已失效，请编辑", c.bad)
+            } else if v.phase(id).active()
+                || self
+                    .clash_preview
+                    .as_ref()
+                    .is_some_and(clash::Preview::is_pending)
+            {
+                ("等待读取策略组", c.sub)
+            } else {
+                ("策略组不可用，请检查分流", c.warn)
+            };
+            item = item.child(
+                text(format!("→  {name}"), 13., tint)
+                    .min_w_0()
+                    .max_w(px(225.))
+                    .truncate(),
+            );
+        }
         if !matches!(kind, RuleKind::Preferred { .. }) {
             let pattern = rule.pattern.to_string();
             let port = rule.port.map(|p| p.to_string()).unwrap_or_default();
@@ -852,33 +1017,46 @@ impl Dashboard {
         ))
     }
 
-    pub(super) fn rule(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn rule(&mut self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
         let profile = v.profile(id);
         let alias = profile.map_or("", |p| &p.alias);
         let protocol = profile.map(|p| p.protocol);
         let manual_ip = protocol.is_some_and(|p| p.plugin().capabilities.manual_ip);
+        let mihomo =
+            profile.filter(|p| p.protocol == Protocol::Mihomo && self.rule_kind.is_binding());
+        if let Some(p) = mihomo
+            && !v.phase(id).active()
+            && v.saved.contains(&id)
+        {
+            self.poll_saved_policy(v, p, cx);
+        }
+        let can_save = mihomo.is_none() || self.binding_label(v, id, self.rule_kind).is_some();
+        let binding = self
+            .editing_rule
+            .and_then(|key| v.config.rules.iter().find(|r| r.id == key))
+            .filter(|r| r.kind == RuleKind::SupplementalBinding)
+            .map_or(RuleKind::Explicit, |r| r.kind);
         let mut kinds = row().flex_wrap();
         for (flag, name) in [
-            (RuleKind::Explicit, "域名或 IP 绑定"),
+            (binding, "域名或 IP 绑定"),
             (RuleKind::Confirmed, "已确认归属"),
-            (RuleKind::Manual, "手动 IP 路由"),
         ] {
-            if !manual_ip && flag == RuleKind::Manual {
-                continue;
-            }
             kinds = kinds.child(btn(
                 cx,
                 c,
                 name,
                 "",
                 name,
-                if self.rule_kind == flag {
+                if self.rule_kind == flag || (flag.is_binding() && self.rule_kind.is_binding()) {
                     Style::On
                 } else {
                     Style::Normal
                 },
                 move |s, _, _| {
-                    s.rule_kind = flag;
+                    if !(s.rule_kind.is_binding() && flag.is_binding()) {
+                        s.rule_kind = flag;
+                    }
+                    s.error = None;
                     s.field_error = None;
                 },
             ));
@@ -909,57 +1087,87 @@ impl Dashboard {
                 .child(subtitle(
                     match self.rule_kind {
                         RuleKind::Confirmed => "其他 VPN 也确认拥有该目标时，会提示冲突。",
-                        RuleKind::Manual if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的 IPv4 或网段。建议同时指定允许访问的端口。",
-                        RuleKind::Manual => "仅在网关未下发 TCP 资源或可用网段时生效。请填写已获准的 IPv4 或网段。",
+                        RuleKind::SupplementalBinding => "此绑定由旧配置迁移，保留原有补充范围。同址冲突时请在「统一路由」选择首选 VPN。",
+                        _ if protocol == Some(Protocol::Mihomo) => "规则模式优先使用指定的策略组。切换组内节点后，新连接将使用新的出口。",
                         _ if protocol == Some(Protocol::Tailscale) => "只绑定已发布的节点名、节点 IP 或获准子网。此规则不会为设备新增访问权限。",
-                        _ if protocol == Some(Protocol::PagaGateway) => "域名交给远端客户端解析并核对允许列表。添加新 IP 时请选择「手动 IP 路由」。",
-                        _ if manual_ip => "域名和 *.corp.test 由此 VPN 解析。绑定 IP 时需已有可用路由，网关未下发网段时请选择「手动 IP 路由」。",
+                        _ if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的域名、IPv4 地址或网段。建议同时指定允许访问的端口。",
+                        _ if manual_ip => "域名由此 VPN 解析。网关未下发可用网段时，绑定的 IPv4 地址或网段会自动补充到路由中。",
                         _ => "aTrust 已发布的域名由授权节点处理。其他域名需网关提供可用的内网 DNS，并授权解析后的 IP 和端口。",
                     },
                     c,
                 ))
-                .child(self.input(if self.rule_kind == RuleKind::Manual {"IPv4 地址或网段"} else {"域名、子域名或 IPv4 网段"}, &self.fields[0], c))
-                .child(self.input("限定 TCP 端口（可选）", &self.fields[1], c))
+                .child(self.input("域名、IP 地址或网段", &self.fields[0], c))
+                .child(self.input("限定端口（可选）", &self.fields[1], c))
+                .when_some(mihomo, |form, p| form.child(self.binding_picker(v, p, c, cx)))
                 .child(subtitle(
-                    "规则只决定归属。实际访问仍需通过所选 VPN 的资源授权。",
+                    if protocol == Some(Protocol::Mihomo) {
+                        "支持单个 IPv6 地址和 CIDR 网段，例如 2001:db8:1::/64。端口请单独填写。"
+                    } else {
+                        "实际访问仍需通过所选 VPN 的资源授权。网关明确排除的地址和端口不可用。"
+                    },
                     c,
                 ))
-                .child(form_actions(
-                    cx, c, Page::Details(id), "cancel-rule", ("save-rule", "check", "保存规则"),
+                .child(cancel_row(cx, c, "cancel-rule", Page::Details(id)).child(btn(
+                    cx, c, "save-rule", "check", "保存规则",
+                    if can_save { Style::Primary } else { Style::Disabled },
                     move |s, w, cx| s.submit_rule(id, w, cx),
-                )),
+                ))),
         )
     }
 
     pub(super) fn diagnose(&mut self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+        let transport = self.diagnostic_transport;
+        let protocols = segments(
+            c,
+            cx,
+            transport,
+            &[
+                (Transport::Tcp, "diagnose-tcp", "TCP"),
+                (Transport::Udp, "diagnose-udp", "UDP"),
+            ],
+            |s, selected| {
+                if s.diagnostic_transport != selected {
+                    s.diagnostic_transport = selected;
+                    s.path_check = None;
+                }
+            },
+        );
         let profiles = v
             .config
             .profiles
             .iter()
             .map(|p| (Some(p.id), format!("pick{}", p.id), p.alias.clone()));
         let scopes = std::iter::once((None, "auto".into(), "统一路由".into())).chain(profiles);
-        let options = row().flex_wrap().children(scopes.map(|(bound, id, label)| {
-            let style = if self.bound == bound {
-                Style::On
-            } else {
-                Style::Normal
-            };
-            btn(cx, c, id, "", label, style, move |s, _, _| {
-                s.bound = bound;
-                s.path_check = None;
-            })
-        }));
+        let options =
+            row()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .children(scopes.map(|(bound, id, label)| {
+                    let style = if self.bound == bound {
+                        Style::On
+                    } else {
+                        Style::Normal
+                    };
+                    btn(cx, c, id, "", label, style, move |s, _, _| {
+                        s.bound = bound;
+                        s.path_check = None;
+                    })
+                }));
         let mut panel = col()
             .child(header(
                 "路由诊断",
-                "「检查路径」只查本机规则。点击「验证目标 TCP」才会通过选中的 VPN 尝试连接。",
+                "「检查路径」只读取本机路由和最近访问记录。验证目标时，Clash 会返回实际命中的规则、策略组和出口。",
                 c,
             ))
             .child(
                 card(c)
-                    .gap(px(15.))
-                    .child(title("诊断范围", 14., c.ink))
-                    .child(options)
+                    .gap(px(10.))
+                    .child(row()
+                        .child(title("诊断范围", 14., c.ink).flex_none())
+                        .child(options)
+                        .child(text("传输协议", 13., c.sub))
+                        .child(protocols))
                     .child(
                         row()
                             .items_end()
@@ -973,14 +1181,18 @@ impl Dashboard {
                                 Style::Primary,
                                 |s, w, cx| s.submit_diagnose(w, cx),
                             )),
-                    ),
+                    )
+                    .child(subtitle("未填端口时，HTTP 使用 80，HTTPS 和其他地址使用 443。IPv6 可写为 [2001:db8::1]:8443。", c)),
             );
         if let Some(target) = self.diagnostic.clone() {
-            if Target::parse(self.value(0, cx).trim(), None).as_ref() != Ok(&target) {
+            if Target::diagnostic(&self.value(0, cx)).as_ref() != Ok(&target) {
                 self.path_check = None;
                 return panel;
             }
-            let d = self.client.engine.diagnose(self.bound, &target);
+            let d = self
+                .client
+                .engine
+                .diagnose_for(self.bound, &target, transport);
             let owners = |ids: &[Uuid]| {
                 let names = v
                     .config
@@ -1005,7 +1217,9 @@ impl Dashboard {
                 None => "无匹配规则",
             };
             let route = d.decision.owner().ok();
-            let ip = target.host.parse::<std::net::Ipv4Addr>().is_ok();
+            let session = route.and_then(|id| v.sessions.get(&id));
+            let mihomo = session.is_some_and(|s| s.clash.is_some());
+            let ip = target.host.parse::<std::net::IpAddr>().is_ok();
             let local = d.decision.source == Some(Source::LocalNetwork);
             let owner = if local {
                 "本地物理网络".to_string()
@@ -1013,14 +1227,35 @@ impl Dashboard {
                 owners(&d.decision.owners)
             };
             let policy = match d.authorization {
+                Ok(_) if mihomo => format!("{owner}  ·  Clash 按 {} 流量匹配规则并选择出口。", transport.label()),
                 Ok(rev) if !ip => {
                     format!("{owner}  ·  资源版本 {rev} 匹配域名，连接时校验解析结果和端口。")
                 }
                 Ok(rev) => format!("{owner}  ·  资源版本 {rev} 已授权，实际连接仍需网关复核。"),
                 Err(_) if local => "当前局域网与 Tailscale 子网重叠，普通访问保留本地直连。可指定 VPN 检查远端同址服务。".into(),
+                Err(Fault::NoRoute) if target.is_ipv6() && self.bound.is_none() => {
+                    use pagalink_tun::Status;
+                    if !target.clash_destination() {
+                        "该 IPv6 地址不在 Clash 可用的单播范围内。".into()
+                    } else {
+                        match v.tun {
+                            Status::Full => "未命中 VPN。全流量模式下，网卡有 IPv6 原出口时会尝试直连普通 IPv6 流量，实际结果以日志为准。",
+                            Status::Running | Status::Fallback(_) => "未命中 VPN。仅 VPN 流量模式下，未接管的 IPv6 地址由系统选路。可为 Clash(Mihomo) 绑定该地址或网段。",
+                            _ => "未命中 VPN。当前未确认网卡接管此 IPv6 地址，普通访问由系统选路。可在 Clash(Mihomo) 中添加 IPv6 网段绑定。",
+                        }.into()
+                    }
+                }
                 Err(e) => e.to_string(),
             };
             let ok_path = local || d.authorization.is_ok();
+            let unmatched = d.authorization == Err(Fault::NoRoute) && self.bound.is_none();
+            let color = if ok_path {
+                c.good
+            } else if unmatched {
+                c.warn
+            } else {
+                c.bad
+            };
             let mut result_body = col()
                 .p(px(18.))
                 .gap(px(12.))
@@ -1028,17 +1263,27 @@ impl Dashboard {
                     row()
                         .child(title("路由路径追踪", 15., c.ink))
                         .child(
-                            badge(target.to_string(), c.cyan, c.soft(c.cyan))
-                                .font_family(mono_font()),
+                            badge(
+                                format!("{}  ·  {target}", transport.label()),
+                                c.cyan,
+                                c.soft(c.cyan),
+                            )
+                            .font_family(mono_font())
+                            .min_w_0()
+                            .truncate(),
                         )
                         .child(div().flex_1())
                         .child(state_chip(
-                            if ok_path {
+                            if ok_path && mihomo {
+                                "已选定 VPN"
+                            } else if ok_path {
                                 "路径有效"
+                            } else if unmatched {
+                                "未命中 VPN"
                             } else {
                                 "不可达 / 需处理"
                             },
-                            if ok_path { c.good } else { c.bad },
+                            color,
                             c,
                         )),
                 )
@@ -1046,9 +1291,9 @@ impl Dashboard {
                     row()
                         .p(px(10.))
                         .rounded(px(8.))
-                        .bg(rgb(c.soft(if ok_path { c.good } else { c.bad })))
+                        .bg(rgb(c.soft(color)))
                         .border_1()
-                        .border_color(rgb(c.edge(if ok_path { c.good } else { c.bad })))
+                        .border_color(rgb(c.edge(color)))
                         .child(icon(
                             if ok_path {
                                 "shield-check"
@@ -1056,19 +1301,26 @@ impl Dashboard {
                                 "circle-alert"
                             },
                             15.,
-                            if ok_path { c.good } else { c.bad },
+                            color,
                         ))
-                        .child(text(policy, 13., if ok_path { c.good } else { c.bad }).flex_1()),
+                        .child(text(policy, 13., color).flex_1()),
                 );
-            if let (Some(session), Ok(revision)) = (
-                route.and_then(|id| v.sessions.get(&id)).map(|s| s.id),
-                d.authorization,
-            ) {
+            if let (Some(session), Ok(revision)) = (session, d.authorization) {
                 result_body = result_body
-                    .child(self.tcp_diagnosis(target, session, revision, d.recent_tcp, c, cx))
+                    .child(self.path_diagnosis(target, session, revision, &d, c, cx))
                     .child(line(c));
             } else {
                 self.path_check = None;
+                if self.bound.is_none()
+                    && let Some(entry) = self
+                        .client
+                        .engine
+                        .connections()
+                        .latest_for(&target.to_string(), transport)
+                    && let Some(recent) = connections::recent_unmanaged(&entry, c)
+                {
+                    result_body = result_body.child(subtitle(recent, c));
+                }
             }
             let mut trace_grid = row().gap(px(8.)).flex_wrap();
             for (name, value, accent) in [
@@ -1111,7 +1363,7 @@ impl Dashboard {
                 result_body = result_body.child(
                     subtitle(
                         format!(
-                            "命中规则 {}  ·  TCP {}",
+                            "PagaLink 归属规则 {}  ·  端口 {}",
                             r.pattern,
                             r.port.map_or_else(|| "*".into(), |p| p.to_string())
                         ),
@@ -1121,7 +1373,7 @@ impl Dashboard {
                 );
             }
             let result = card(c)
-                .border_color(rgb(c.edge(if ok_path { c.good } else { c.bad })))
+                .border_color(rgb(c.edge(color)))
                 .p_0()
                 .gap_0()
                 .child(result_body.child(row().child(btn(
@@ -1138,51 +1390,56 @@ impl Dashboard {
         panel
     }
 
-    fn tcp_diagnosis(
+    fn path_diagnosis(
         &mut self,
         target: Target,
-        session: SessionId,
+        status: &ProfileStatus,
         revision: u64,
-        recent_tcp: Option<pagalink_core::TcpAttempt>,
+        diagnosis: &Diagnosis,
         c: Colors,
         cx: &mut Ui,
     ) -> Div {
-        let mut tcp = col().gap(px(8.));
-        let recent_failure = recent_tcp.and_then(|attempt| attempt.result.err());
+        let session = status.id;
+        let mihomo = status.clash.is_some();
+        let transport = self.diagnostic_transport;
+        let protocol = transport.label();
+        let (recent, established, check_id, check_label, note) = match transport {
+            Transport::Tcp => (
+                diagnosis.recent_tcp,
+                "已建立 TCP 连接",
+                "check-path-tcp",
+                "验证目标 TCP",
+                "仅连接目标端口，不发送网页请求。",
+            ),
+            Transport::Udp => (
+                diagnosis.recent_udp,
+                "已建立 UDP 关联",
+                "check-path-udp",
+                "验证目标 UDP",
+                "仅建立 UDP 转发关联，不发送测试数据，无法确认目标是否回包。",
+            ),
+        };
+        let mut details = col().gap(px(8.));
+        let recent_failure = recent.and_then(|attempt| attempt.result.err());
         let source = if self.bound.is_none() {
             "统一路由"
         } else {
             "指定 VPN"
         };
-        if let Some(attempt) = recent_tcp {
-            let (message, color) = match attempt.result {
-                Ok(()) => ("已建立 TCP 连接".to_string(), c.good),
-                Err(error) => (error.to_string(), c.bad),
-            };
-            tcp = tcp.child(text(
-                format!(
-                    "{source}  ·  {} 秒前  ·  {} ms  ·  {message}",
-                    attempt.when.elapsed().as_secs(),
-                    attempt.elapsed.as_millis()
-                ),
-                13.,
-                color,
-            ));
-            if let Some(note) = recent_failure.and_then(certificate::node_note) {
-                tcp = tcp.child(subtitle(note, c));
-            }
-        } else {
-            tcp = tcp.child(subtitle(
-                format!("本次会话暂无{source}访问此目标的记录。"),
-                c,
-            ));
-        }
         if let Some(q) = self.path_check.as_mut() {
             // A routine publication can arrive while the user is reviewing a
             // node. Keep the pending receiver alive only for the same session.
             // The controller rechecks the current owner and grants on approval.
+            // A completed Mihomo trace describes this specific past attempt.
+            // Keep it across routine publications, never across generations.
+            let observed = q
+                .result
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|v| v.clash.is_some()));
             if q.session != session
-                || (q.revision != revision
+                || q.transport != transport
+                || (!observed
+                    && q.revision != revision
                     && (q.result.is_some() || !q.pending.is_empty() || q.pending.is_closed()))
             {
                 self.path_check = None;
@@ -1190,27 +1447,45 @@ impl Dashboard {
                 q.revision = revision;
             }
         }
+        if mihomo && status.plugin_version.as_ref().is_some_and(|p| p.ipc < 26) {
+            details = details.child(text(
+                "当前 Clash(Mihomo) 插件不提供分流详情，请更新插件并重新连接。",
+                13.,
+                c.warn,
+            ));
+        }
         if let Some(q) = self.path_check.as_mut() {
             if q.result.is_none() {
                 q.result = poll_reply(&q.pending);
             }
-            let (message, color) = match q.result {
-                None => ("正在通过 VPN 验证目标 TCP…".to_string(), c.blue),
+            let outcome = q
+                .result
+                .as_ref()
+                .map(|r| r.as_ref().map_err(|e| *e).and_then(|v| v.result));
+            let (message, color) = match outcome {
+                None => (format!("正在通过 VPN 验证目标 {protocol}…"), c.blue),
                 Some(Ok(elapsed)) => (
-                    format!(
-                        "手动验证成功  ·  已建立 TCP 连接  ·  {} ms",
-                        elapsed.as_millis()
-                    ),
+                    format!("本次验证  ·  {established}  ·  {} ms", elapsed.as_millis()),
                     c.good,
                 ),
                 Some(Err(error)) => (format!("手动验证失败  ·  {error}"), c.bad),
             };
-            tcp = tcp.child(text(message, 13., color));
-            if let Some(Err(error)) = q.result
+            details = details.child(text(message, 13., color));
+            if let Some(Ok(verification)) = &q.result
+                && let Some(trace) = &verification.clash
+            {
+                details = details.child(clash::trace_panel(
+                    c,
+                    "本次验证",
+                    trace,
+                    verification.result.is_err(),
+                ));
+            }
+            if let Some(Err(error)) = outcome
                 && Some(error) != recent_failure
                 && let Some(note) = certificate::node_note(error)
             {
-                tcp = tcp.child(subtitle(note, c));
+                details = details.child(subtitle(note, c));
             }
         }
         let checking = self.path_check.as_ref().is_some_and(|q| q.result.is_none());
@@ -1218,12 +1493,12 @@ impl Dashboard {
         let verify = btn(
             cx,
             c,
-            "check-path-tcp",
+            check_id,
             "activity",
             if checking {
                 "取消验证"
             } else {
-                "验证目标 TCP"
+                check_label
             },
             Style::Normal,
             move |s, w, cx| {
@@ -1232,7 +1507,8 @@ impl Dashboard {
                     return;
                 }
                 if s.bound != bound
-                    || Target::parse(s.value(0, cx).trim(), None).as_ref() != Ok(&target)
+                    || s.diagnostic_transport != transport
+                    || Target::diagnostic(&s.value(0, cx)).as_ref() != Ok(&target)
                 {
                     s.invalid(0, "目标已更改，请重新检查路径", w, cx);
                     return;
@@ -1241,21 +1517,53 @@ impl Dashboard {
                     bound,
                     session,
                     revision,
+                    transport,
                     target: target.clone(),
                     reply,
                 });
                 s.path_check = Some(PathCheck {
                     session,
                     revision,
+                    transport,
                     pending,
                     result,
                 });
             },
         );
-        tcp.child(
-            row()
-                .child(subtitle("仅连接目标端口，不发送网页请求。", c).flex_1())
-                .child(verify),
-        )
+        if let Some(attempt) = recent {
+            let (message, color) = match attempt.result {
+                Ok(()) => (established.to_string(), c.good),
+                Err(error) => (error.to_string(), c.bad),
+            };
+            details = details.child(text(
+                format!(
+                    "最近访问  ·  {source}  ·  {} 秒前  ·  {} ms  ·  {message}",
+                    attempt.when.elapsed().as_secs(),
+                    attempt.elapsed.as_millis()
+                ),
+                13.,
+                color,
+            ));
+            if let Some(note) = recent_failure.and_then(certificate::node_note) {
+                details = details.child(subtitle(note, c));
+            }
+            if let Some(trace) = &diagnosis.recent_clash {
+                details = details.child(clash::trace_panel(
+                    c,
+                    "最近访问",
+                    trace,
+                    recent_failure.is_some(),
+                ));
+            }
+        } else if self.path_check.is_none() {
+            details = details.child(subtitle(
+                format!("{source}下暂时没有此目标的 {protocol} 访问记录。"),
+                c,
+            ));
+        }
+        col()
+            .gap(px(8.))
+            .child(row().child(subtitle(note, c).flex_1()).child(verify))
+            .child(details)
     }
 }

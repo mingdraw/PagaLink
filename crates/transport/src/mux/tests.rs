@@ -22,6 +22,154 @@ fn packet(id: SessionId, signal: Signal) -> Frame {
 }
 
 #[tokio::test]
+async fn datagrams_preserve_boundaries_and_backpressure_in_both_directions() {
+    let ipc = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    let (write, read) = duplex(1024);
+    let mut frames = FrameReader::new(ipc, read);
+    let mux = Mux::new(Outbox::start(ipc, write));
+    let mut flow = mux
+        .register_for(1, Target::new("echo.test", 443).unwrap(), Transport::Udp)
+        .unwrap();
+    mux.dispatch(1, Signal::Opened).unwrap();
+    assert!(flow.opened().await.unwrap().is_none());
+    let mut peer = flow.into_udp().unwrap();
+    let (tx, mut rx) = peer.split();
+    for i in 0..WINDOW {
+        let bytes = if i == 1 {
+            vec![7; MAX_DATAGRAM]
+        } else {
+            vec![i as u8; i]
+        };
+        tx.send(bytes.clone()).await.unwrap();
+        assert!(
+            matches!(frames.recv().await.unwrap(), Message::Stream { flow: 1, signal: Signal::Data(got) } if got == bytes)
+        );
+        mux.dispatch(1, Signal::Data(bytes)).unwrap();
+    }
+    assert_eq!(
+        tx.send(vec![0; MAX_DATAGRAM + 1]).await,
+        Err(Fault::Protocol)
+    );
+    tokio::select! {
+        biased;
+        _ = tx.send(vec![]) => panic!("exceeded UDP credit window"),
+        _ = std::future::ready(()) => {}
+    }
+    for i in 0..WINDOW {
+        let packet = rx.recv().await.unwrap();
+        if i == 1 {
+            assert_eq!(packet.len(), MAX_DATAGRAM);
+        } else {
+            assert_eq!(&*packet, vec![i as u8; i]);
+        }
+        drop(packet);
+        assert!(matches!(
+            frames.recv().await.unwrap(),
+            Message::Stream {
+                flow: 1,
+                signal: Signal::Credit
+            }
+        ));
+    }
+    mux.dispatch(1, Signal::Credit).unwrap();
+    tx.send(vec![]).await.unwrap();
+    mux.close();
+    assert_eq!(tx.send(vec![]).await, Err(Fault::Cancelled));
+    assert!(matches!(rx.recv().await, Err(Fault::Cancelled)));
+    drop(peer);
+    assert_eq!(mux.count(), 0);
+    assert_eq!(mux.stats.queued.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn malformed_udp_is_confined_to_its_flow_and_transport_revocation_is_independent() {
+    use pagalink_contracts::{Channel, Pattern, Resource};
+    let mux = fixture();
+    let target = Target::new("echo.test", 443).unwrap();
+    let tcp = mux.register(1, target.clone()).unwrap();
+    for id in 2..=6 {
+        let udp = mux
+            .register_for(id, target.clone(), Transport::Udp)
+            .unwrap();
+        if id != 2 {
+            mux.dispatch(id, Signal::Opened).unwrap();
+        }
+        match id {
+            2 => mux.dispatch(id, Signal::Data(vec![])).unwrap(),
+            3 => mux.dispatch(id, Signal::Fin).unwrap(),
+            4 => mux
+                .dispatch(id, Signal::Data(vec![1; MAX_DATAGRAM + 1]))
+                .unwrap(),
+            5 => mux.dispatch(id, Signal::Opened).unwrap(),
+            _ => {
+                for _ in 0..WINDOW {
+                    mux.dispatch(id, Signal::Data(vec![])).unwrap();
+                }
+                assert!(!udp.cancellation().is_cancelled());
+                mux.dispatch(id, Signal::Data(vec![])).unwrap();
+            }
+        }
+        assert!(udp.cancellation().is_cancelled());
+        assert!(!tcp.cancellation().is_cancelled());
+    }
+    let mut udp = mux.register_for(7, target, Transport::Udp).unwrap();
+    udp.accept(vec![Target::new("192.0.2.1", 443).unwrap()])
+        .unwrap();
+    let snapshot = |channel| Snapshot {
+        revision: 1,
+        refresh_epoch: 0,
+        resources: [("echo.test", Channel::NativeBoth), ("192.0.2.1", channel)]
+            .into_iter()
+            .map(|(name, channel)| Resource {
+                pattern: Pattern::parse(name).unwrap(),
+                first: 443,
+                last: 443,
+                channel,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    mux.revalidate(&snapshot(Channel::NativeUdp));
+    assert!(!udp.cancellation().is_cancelled());
+    mux.revalidate(&snapshot(Channel::NativeTcp));
+    assert!(udp.cancellation().is_cancelled());
+}
+
+#[tokio::test]
+async fn udp_driver_reports_post_open_denial() {
+    let ipc = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    let (write, read) = duplex(1024);
+    let mut frames = FrameReader::new(ipc, read);
+    let mux = Mux::new(Outbox::start(ipc, write));
+    let flow = mux
+        .register_for(1, Target::new("echo.test", 443).unwrap(), Transport::Udp)
+        .unwrap();
+    let driver = Udp::new(vec![], |_| async { Err(Fault::AccessDenied) });
+    assert_eq!(flow.attach_udp(driver).await, Err(Fault::AccessDenied));
+    assert!(matches!(
+        frames.recv().await,
+        Ok(Message::Stream {
+            flow: 1,
+            signal: Signal::Opened
+        })
+    ));
+    assert!(matches!(
+        frames.recv().await,
+        Ok(Message::Stream {
+            flow: 1,
+            signal: Signal::Reset(Fault::AccessDenied)
+        })
+    ));
+    assert_eq!(mux.count(), 0);
+}
+
+#[tokio::test]
 async fn full_data_queue_keeps_control_priority_and_ordered_fin() {
     timeout(Duration::from_secs(2), async {
         for peer in [IpcOffer::LEGACY, IpcOffer::CURRENT] {

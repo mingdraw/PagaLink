@@ -3,7 +3,7 @@ use crate::{Pattern, Resource, Target};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     ops::Deref,
     sync::{Arc, OnceLock},
 };
@@ -64,18 +64,18 @@ impl Eq for Grants {}
 
 // Implicit balanced interval tree. Each slice's midpoint stores the largest
 // end in that slice. An enclosing /8 cannot force a scan of all its /32s.
-type Interval = (Ipv4Addr, Ipv4Addr, usize);
+type Interval = (IpAddr, IpAddr, usize);
 
-fn annotate(ranges: &mut [Interval]) -> Ipv4Addr {
+fn annotate(ranges: &mut [Interval]) -> IpAddr {
     let (left, rest) = ranges.split_at_mut(ranges.len() / 2);
     let Some((root, right)) = rest.split_first_mut() else {
-        return Ipv4Addr::UNSPECIFIED;
+        return Ipv4Addr::UNSPECIFIED.into();
     };
     root.1 = root.1.max(annotate(left)).max(annotate(right));
     root.1
 }
 
-fn contains(ranges: &[Interval], ip: Ipv4Addr, matches: &impl Fn(usize) -> bool) -> bool {
+fn contains(ranges: &[Interval], ip: IpAddr, matches: &impl Fn(usize) -> bool) -> bool {
     let (left, rest) = ranges.split_at(ranges.len() / 2);
     let Some((&(start, max_end, i), right)) = rest.split_first() else {
         return false;
@@ -96,7 +96,7 @@ impl Index {
     fn new(rules: &[Resource]) -> Self {
         let mut index = Self::default();
         for (i, rule) in rules.iter().enumerate() {
-            if let Some((start, end)) = rule.pattern.interval() {
+            if let Some((start, end)) = rule.pattern.ip_bounds() {
                 index.ranges.push((start, end, i));
             } else if let Pattern::Exact(name) | Pattern::Subdomains(name) = &rule.pattern {
                 index.suffixes |= matches!(rule.pattern, Pattern::Subdomains(_));
@@ -120,7 +120,23 @@ impl Grants {
         Arc::ptr_eq(&self.0, &other.0)
     }
     pub fn allows(&self, target: &Target) -> bool {
-        self.allows_if(target, |_| true)
+        self.allows_for(target, crate::Transport::Tcp)
+    }
+    pub fn allows_for(&self, target: &Target, transport: crate::Transport) -> bool {
+        self.allows_if(target, |r| r.channel.supports(transport))
+    }
+    /// Subset an IPC 20–30 host understands. Never convert a UDP-only
+    /// resource into a legacy TCP grant.
+    pub fn legacy_tcp(&mut self) {
+        if self.iter().any(|r| r.channel.legacy() != Some(r.channel)) {
+            self.edit().retain_mut(|r| {
+                let Some(channel) = r.channel.legacy() else {
+                    return false;
+                };
+                r.channel = channel;
+                true
+            });
+        }
     }
     /// Only narrow the candidate list. Always check the original pattern, port
     /// and caller's channel restrictions, including DNS-only selectors.

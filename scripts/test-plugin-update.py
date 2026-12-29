@@ -79,7 +79,7 @@ class PluginUpdate(unittest.TestCase):
         script = str(Path(__file__).with_name("update-plugin.py"))
         updated = self.base / "updated"
         updated.mkdir()
-        for plugin in ("forticlient", "anyconnect", "tailscale", "pagagateway"):
+        for plugin in ("forticlient", "anyconnect", "tailscale", "pagagateway", "mihomo"):
             with self.subTest(plugin=plugin):
                 inventory(self.base, [
                     ("old", "1", plugin), ("shared", "1", f"atrust,{plugin}"),

@@ -37,10 +37,11 @@ async fn direct_transfer_pauses_until_the_original_exit_is_revalidated() {
     let addr: SocketAddr = "192.0.2.8:443".parse().unwrap();
     for index in [8, 9] {
         let (updates, link) = watch::channel(original.clone());
+        let (_policies, rules) = watch::channel(Policy::default());
         let router = Router {
             engine: Engine::new(&Settings::default()).unwrap(),
             names: Default::default(),
-            rules: watch::channel(Policy::default()).1,
+            rules,
             link,
             reports: mpsc::channel(1).0,
         };
@@ -82,6 +83,103 @@ async fn direct_transfer_pauses_until_the_original_exit_is_revalidated() {
     }
 }
 
+#[tokio::test]
+async fn a_new_clash_policy_stops_unfiltered_transfers_and_udp() {
+    let original = Arc::new(Link {
+        tunnel: NonZeroU32::new(12),
+        v4: NonZeroU32::new(8),
+        v6: NonZeroU32::new(8),
+        ..Default::default()
+    });
+    let (_updates, link) = watch::channel(original.clone());
+    let (policies, rules) = watch::channel(Policy::default());
+    let router = Router {
+        engine: Engine::new(&Settings::default()).unwrap(),
+        names: Default::default(),
+        rules,
+        link,
+        reports: mpsc::channel(1).0,
+    };
+    let addr: SocketAddr = "192.0.2.8:443".parse().unwrap();
+    let v6 = "[2001:db8::8]:443".parse().unwrap();
+    assert!(router.upstream(addr, &[]).is_some());
+    assert!(router.upstream(v6, &[]).is_some());
+    let mut relay =
+        std::pin::pin!(router.relay_direct(&original, addr.into(), std::future::pending()));
+    tokio::select! {
+        biased;
+        _ = &mut relay => panic!("completed before policy change"),
+        _ = std::future::ready(()) => {}
+    }
+    policies.send_modify(|p| p.clash = true);
+    let error = timeout(Duration::from_secs(1), relay)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
+    assert!(router.upstream(addr, &[]).is_none());
+    assert!(router.upstream(v6, &[]).is_none());
+}
+
+#[tokio::test]
+async fn gateway_tcp_exception_does_not_override_udp_or_same_prefix_changes() {
+    use pagalink_contracts::{Pattern, Profile, Rule, RuleKind, Uuid};
+    let dst: SocketAddr = "192.0.2.8:443".parse().unwrap();
+    let src = "198.19.0.1:55000".parse().unwrap();
+    let profile = Profile::demo(false);
+    let mut settings = Settings {
+        rules: vec![Rule {
+            id: Uuid::new_v4(),
+            profile: profile.id,
+            kind: RuleKind::Explicit,
+            pattern: Pattern::parse("192.0.2.0/24").unwrap(),
+            port: Some(8443),
+        }],
+        profiles: vec![profile],
+        ..Default::default()
+    };
+    let engine = Engine::new(&settings).unwrap();
+    let policy = || Policy::new(&settings, &engine.statuses(), &engine.local_networks());
+    let (_rules, rules) = watch::channel(policy());
+    let original = Arc::new(Link {
+        bypass: [dst].into(),
+        v4: NonZeroU32::new(8),
+        ..Default::default()
+    });
+    let (links, link) = watch::channel(original.clone());
+    let router = Router {
+        engine,
+        names: Default::default(),
+        rules,
+        link,
+        reports: mpsc::channel(1).0,
+    };
+    let direct = router.upstream(dst, &[]).unwrap();
+    let key = (src, dst, Some(direct));
+    assert!(router.keep_udp(key, &original));
+    settings.rules[0].port = Some(dst.port());
+    router.engine.configure(&settings).unwrap();
+    // The system prefix did not change, so no watch notification is needed.
+    assert!(
+        Policy::new(
+            &settings,
+            &router.engine.statuses(),
+            &router.engine.local_networks()
+        ) == *router.rules.borrow()
+    );
+    assert!(router.direct_allowed(&original, dst, Transport::Tcp));
+    assert!(router.upstream(dst, &[]).is_none());
+    assert!(!router.udp_direct_allowed(dst, direct));
+    assert!(!router.keep_udp(key, &original));
+    let vpn = (src, dst, None);
+    links.send_modify(|link| {
+        Arc::make_mut(link).bypass.clear();
+    });
+    assert!(router.keep_udp(vpn, &original));
+    links.send_modify(|link| Arc::make_mut(link).v4 = NonZeroU32::new(9));
+    assert!(!router.keep_udp(vpn, &original));
+}
+
 impl Link {
     // Translate only the final syscall address, after routing decisions,
     // loop prevention and interface binding have used the intended IP.
@@ -118,14 +216,14 @@ async fn ordinary_traffic(v6: bool) {
         echo_on_loopback: true,
         ..Link::default()
     };
-    let (_rules, rx) = watch::channel(Policy::new(
+    let (rules, rx) = watch::channel(Policy::new(
         &settings,
         &engine.statuses(),
         &engine.local_networks(),
     ));
-    let (_link, links) = watch::channel(Arc::new(link));
+    let (link, links) = watch::channel(Arc::new(link));
     let (tx, mut health) = mpsc::channel(8);
-    let pump = run(app, engine, rx, links, tx, Default::default());
+    let pump = run(app, engine.clone(), rx, links, tx, Default::default());
     let addr = if v6 { "[::1]:0" } else { "127.0.0.1:0" };
     let web = tokio::net::TcpListener::bind(addr).await.unwrap();
     let echo = UdpSocket::bind(addr).await.unwrap();
@@ -178,6 +276,21 @@ async fn ordinary_traffic(v6: bool) {
             (udp_port, 38170)
         );
 
+        // An unrelated gateway update must keep the same UDP source port.
+        rules.send_modify(|policy| {
+            policy.endpoints.insert(("other.test".into(), 443));
+        });
+        link.send_modify(|link| {
+            Arc::make_mut(link)
+                .bypass
+                .insert("192.0.2.9:443".parse().unwrap());
+        });
+        tokio::task::yield_now().await;
+        host.send(&frame).await.unwrap();
+        let (n, second) = echo.recv_from(&mut reply).await.unwrap();
+        assert_eq!(peer, second);
+        assert_eq!(&reply[..n], &payload);
+
         frame.truncate(4);
         packet()
             .tcp(38171, tcp_port, 4000, 65535)
@@ -227,6 +340,16 @@ async fn ordinary_traffic(v6: bool) {
         assert!(
             health.try_recv().is_err(),
             "duplicate SYN opened a second connection"
+        );
+        let events = engine.connections().snapshot();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].transport == Transport::Tcp && events[1].transport == Transport::Udp);
+        assert!(events[0].target.ends_with(&format!(":{tcp_port}")));
+        assert!(events[1].target.ends_with(&format!(":{udp_port}")));
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e.path.route, ConnectionRoute::Original) && e.result.is_ok())
         );
     };
     tokio::select! {

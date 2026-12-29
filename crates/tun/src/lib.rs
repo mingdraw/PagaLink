@@ -79,17 +79,26 @@ impl Controller {
             let _ = task.await;
         }
     }
+    fn begin(&mut self, engine: &Engine, settings: &Settings) -> Option<watch::Sender<Status>> {
+        if self.state.is_some() || !settings.tunnel_enabled {
+            return None;
+        }
+        // A settings save, policy change or wake recovery on the same
+        // controller must not erase the current recording.
+        engine.connections().clear();
+        let (tx, rx) = watch::channel(Status::Authorizing);
+        self.state = Some(rx);
+        Some(tx)
+    }
     pub fn start(
         &mut self,
         engine: &Engine,
         settings: &Settings,
         sessions: &HashMap<Uuid, ProfileStatus>,
     ) {
-        if self.state.is_some() || !settings.tunnel_enabled {
+        let Some(tx) = self.begin(engine, settings) else {
             return;
-        }
-        let (tx, rx) = watch::channel(Status::Authorizing);
-        self.state = Some(rx);
+        };
         #[cfg(target_os = "macos")]
         {
             let (rules, changes) = watch::channel(dns::Policy::new(
@@ -161,6 +170,44 @@ impl Drop for Controller {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn only_a_new_tunnel_clears_connections_and_fences_late_records() {
+    use pagalink_core::connections::{DialPath, Transport};
+    let mut settings = Settings::default();
+    let engine = Engine::new(&settings).unwrap();
+    let mut controller = Controller::default();
+    let log = engine.connections();
+    let add = |period| {
+        log.record(
+            period,
+            "example.test:80".into(),
+            Transport::Tcp,
+            DialPath::default(),
+            Ok(()),
+        )
+    };
+    add(log.begin());
+    assert!(controller.begin(&engine, &settings).is_none());
+    assert_eq!(log.snapshot().len(), 1);
+    settings.tunnel_enabled = true;
+    let _tx = controller.begin(&engine, &settings).unwrap();
+    assert!(log.snapshot().is_empty());
+    let old = log.begin();
+    add(old);
+    settings.tunnel_all = true;
+    assert!(controller.begin(&engine, &settings).is_none());
+    controller.stop().await;
+    assert_eq!(log.snapshot().len(), 1);
+    let _next = controller.begin(&engine, &settings).unwrap();
+    add(old);
+    assert!(log.snapshot().is_empty());
+    add(log.begin());
+    assert_eq!(log.snapshot().len(), 1);
+    log.clear();
+    assert!(log.snapshot().is_empty());
+}
+
 /// Exercise the real packet pump with a socket pair. No privileged helper,
 /// no outgoing socket can be opened (both egress interfaces are absent).
 #[cfg(all(target_os = "macos", feature = "integration-tests"))]
@@ -169,12 +216,12 @@ pub async fn test_packets(
     engine: Engine,
     settings: &Settings,
 ) -> std::io::Result<()> {
-    let (_tx, rx) = watch::channel(dns::Policy::new(
-        settings,
-        &engine.statuses(),
-        &engine.local_networks(),
-    ));
+    let policy = dns::Policy::new(settings, &engine.statuses(), &engine.local_networks());
+    let names = std::sync::Arc::new(dns::Names::default());
+    // Simulate a successful helper acknowledgement without changing system DNS.
+    names.set_full(policy.clash && policy.all_traffic);
+    let (_tx, rx) = watch::channel(policy);
     let (_l, link) = watch::channel(std::sync::Arc::new(forward::Link::default()));
     let (reports, _observations) = tokio::sync::mpsc::channel(1);
-    forward::run(device, engine, rx, link, reports, Default::default()).await
+    forward::run(device, engine, rx, link, reports, names).await
 }

@@ -1,4 +1,4 @@
-//! Only use managed TCP services and explicitly granted DNS inside this session.
+//! Only use managed TCP/UDP services and explicitly granted DNS inside this session.
 #![forbid(unsafe_code)]
 mod dns;
 mod returning;
@@ -8,7 +8,7 @@ use libreatrust_core::{
     PasswordLoginInput, RouteDecision,
 };
 use pagalink_contracts::{wire::*, *};
-use pagalink_transport::{Adapter, Dial, Prompts, Tcp, Tunnel, blocking};
+use pagalink_transport::{Adapter, Dial, Prompts, Tcp, Tunnel, Udp, blocking};
 use std::sync::{Arc, Mutex};
 
 pub struct ATrust;
@@ -238,12 +238,14 @@ fn resources(snapshot: &atr::ResourceSnapshot) -> Result<Vec<Resource>> {
             pattern,
             first: first.max(1),
             last,
-            channel: Channel::NativeTcp,
+            channel: match protocol {
+                "all" => Channel::NativeBoth,
+                "tcp" => Channel::NativeTcp,
+                "udp" => Channel::NativeUdp,
+                _ => return,
+            },
         };
-        if matches!(protocol, "all" | "tcp")
-            && snapshot.best_nodes.contains_key(group)
-            && grant.valid()
-        {
+        if snapshot.best_nodes.contains_key(group) && grant.valid() {
             rules.push(grant);
         }
     };
@@ -259,7 +261,9 @@ fn resources(snapshot: &atr::ResourceSnapshot) -> Result<Vec<Resource>> {
         } else {
             name
         };
-        if let Ok(pattern) = Pattern::parse(name) {
+        if !name.contains(':')
+            && let Ok(pattern) = Pattern::parse(name)
+        {
             push(
                 pattern,
                 r.port_min,
@@ -677,6 +681,53 @@ impl Tunnel for Session {
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
         self.dial(target, None).await
     }
+    async fn dial_udp(&self, target: Target) -> Result<Udp> {
+        let (client, grants, cache, revision) = {
+            let mut state = self.state.lock().unwrap();
+            let rev = state.revision;
+            (
+                state.client.clone(),
+                state.grants.clone(),
+                state.cache.for_dial(rev, None),
+                rev,
+            )
+        };
+        let (ip, required) =
+            dns::udp_destination(&client, &grants, &cache, revision, target).await?;
+        let current = || self.state.lock().unwrap().grants.same_instance(&grants);
+        if !current() {
+            return Err(Fault::Stale);
+        }
+        let socket = Arc::new(
+            blocking(move || client.open_udp_tunnel(&ip.host, ip.port).map_err(classify)).await?,
+        );
+        if !current() {
+            return Err(Fault::Stale);
+        }
+        Ok(Udp::new(required, move |mut link| async move {
+            let (tx, mut rx) = link.split();
+            let upload = async {
+                loop {
+                    let packet = rx.recv().await?;
+                    if socket
+                        .send_datagram(packet.to_vec())
+                        .await
+                        .map_err(classify)?
+                        != packet.len()
+                    {
+                        return Err(Fault::Network);
+                    }
+                }
+            };
+            let download = async {
+                loop {
+                    let packet = socket.recv_datagram().await.map_err(classify)?;
+                    tx.send(packet).await?;
+                }
+            };
+            tokio::select! { result = upload => result, result = download => result }
+        }))
+    }
     async fn dial_with_nodes(&self, target: Target, trusted: Vec<NodeCertificate>) -> Result<Dial> {
         let gateway = Target::new(&self.auth.server_host, self.auth.server_port)?;
         if trusted.len() > NodeCertificate::LIMIT {
@@ -886,14 +937,14 @@ mod tests {
         }
     }
     #[test]
-    fn only_explicit_tcp_with_serving_node() {
+    fn only_explicit_transport_with_serving_node() {
         let data=br#"{"data":{"appList":{"data":{"appInfo":[{"apps":[{"id":"db","nodeGroupId":"n","addressList":[{"protocol":"tcp","port":"5432","host":"db.corp.test"},{"protocol":"udp","port":"53","host":"10.0.0.1"},{"protocol":"tcp","port":"22","host":"10.0.0.8"}]}]}],"config":{"nodeGroupConf":{"majorNodeGroup":{"id":"n"},"nodeGroupList":[{"id":"n","addressInfo":[{"type":"wan","address":"vpn.example"}]}]}}}}}}"#;
         let mut snapshot = atr::parse_resource_bytes(data, "vpn.example").unwrap();
         let two_ports=String::from_utf8_lossy(data).replace(
             r#""port":"5432","host":"db.corp.test"}"#,
             r#""port":"5432","host":"db.corp.test"},{"protocol":"tcp","port":"443","host":"db.corp.test"}"#);
         let both = atr::parse_resource_bytes(two_ports.as_bytes(), "vpn.example").unwrap();
-        assert_eq!(resources(&both).unwrap().len(), 3);
+        assert_eq!(resources(&both).unwrap().len(), 4);
         let mut client = AtrClient::new(ClientConfig {
             server_host: "vpn.example".into(),
             ..Default::default()
@@ -907,7 +958,14 @@ mod tests {
             ));
         }
         let rules = resources(&snapshot).unwrap();
-        assert_eq!(rules.len(), 2);
+        assert_eq!(rules.len(), 3);
+        let udp_allowed = |host, port| {
+            rules
+                .iter()
+                .any(|r| r.allows_for(&Target::new(host, port).unwrap(), Transport::Udp))
+        };
+        assert!(udp_allowed("10.0.0.1", 53));
+        assert!(!udp_allowed("10.0.0.8", 22));
         for (host, port, granted) in [
             ("db.corp.test", 5432, true),
             ("db.corp.test", 22, false),
@@ -982,6 +1040,28 @@ mod tests {
             assert!(!allowed(&grants, name));
         }
         assert_eq!(grants.iter().filter(|r| r.dns_only()).count(), 4);
+        assert!(
+            dns::udp_destination(
+                &client,
+                &grants,
+                &cache,
+                0,
+                Target::new("10.0.0.53", 53).unwrap()
+            )
+            .await
+            .is_ok()
+        );
+        assert!(matches!(
+            dns::udp_destination(
+                &client,
+                &grants,
+                &cache,
+                0,
+                Target::new("static.test", 443).unwrap()
+            )
+            .await,
+            Err(Fault::AccessDenied)
+        ));
         let (ip, _) = dns::destination(
             &client,
             &grants,

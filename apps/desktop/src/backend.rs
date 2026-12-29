@@ -3,7 +3,7 @@ use crate::update;
 use async_channel::{Receiver, Sender};
 use pagalink_contracts::{wire::*, *};
 use pagalink_core::{
-    Engine, Entrances, LocalAuth, LocalNetworks, ProfileStatus, Router, SessionUpdate,
+    ClashUpdate, Engine, Entrances, LocalAuth, LocalNetworks, ProfileStatus, Router, SessionUpdate,
 };
 use pagalink_platform::{Network, Store};
 use std::{
@@ -19,6 +19,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval},
 };
 
+pub(crate) mod clash;
 pub(crate) mod logs;
 mod terminal;
 
@@ -55,6 +56,7 @@ pub(crate) fn empty_status(id: SessionId) -> ProfileStatus {
         last_grants: 0,
         synced_at: None,
         snapshot: None,
+        clash: None,
         challenge: None,
         authenticated: false,
         login_path: None,
@@ -92,6 +94,20 @@ pub struct LoginInput {
 
 pub enum Action {
     Save(u64, Settings),
+    SaveMihomo(u64, Settings, Uuid, clash::ClashEdit),
+    ReadClashLink {
+        version: u64,
+        id: Uuid,
+        reply: Sender<Result<Secret>>,
+    },
+    PreviewClash {
+        version: u64,
+        draft: Box<Profile>,
+        source: Option<Secret>,
+        saved: bool,
+        reply: Sender<clash::DraftReply>,
+    },
+    Clash(SessionId, u64, ClashChoice),
     MoveProfile {
         version: u64,
         profile: Uuid,
@@ -141,10 +157,12 @@ pub enum Action {
         session: SessionId,
         revision: u64,
         target: Target,
-        reply: Sender<Result<Duration>>,
+        transport: Transport,
+        reply: Sender<Result<pagalink_core::PathVerification>>,
     },
     RetryPorts,
     RetryTunnel,
+    ClearConnections,
     ReadPluginVersions,
     Update(update::Command),
     TunnelService(pagalink_tun::ServiceAction),
@@ -452,6 +470,9 @@ impl View {
         Some(err.to_string())
     }
     pub fn attempt(s: &ProfileStatus) -> String {
+        if s.clash.is_some() && s.phase == Phase::Ready {
+            return format!("分流配置已加载  ·  已建立 {} 次连接", s.opened);
+        }
         let login = match s.login_path {
             Some(LoginPath::Restored) => "已恢复上次会话",
             Some(LoginPath::GatewaySession) => "网关已签发新会话，未提交密码",
@@ -466,14 +487,14 @@ impl View {
         ) {
             "通道已关闭".into()
         } else if s.last_grants == 0 && s.phase == Phase::Ready {
-            "未获取到 TCP 路由".into()
+            "未获取到可用路由".into()
         } else if s.last_grants == 0 {
             "通道未就绪".into()
         } else {
             format!("已加载 {} 项授权", s.last_grants)
         };
         format!(
-            "最近一次登录  ·  {login}  ·  {policy}  ·  成功建立 {} 次 TCP",
+            "最近一次登录  ·  {login}  ·  {policy}  ·  已建立 {} 次连接",
             s.opened
         )
     }
@@ -605,6 +626,12 @@ impl Client {
             },
             rx,
         )
+    }
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn test_saved_link(&self, id: Uuid) {
+        Arc::make_mut(&mut self.data.write().unwrap())
+            .saved
+            .insert(id);
     }
     #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
     pub fn test_resumable(&self, id: Uuid, saved: bool) {
@@ -815,6 +842,7 @@ impl Backend {
         let sessions = store.sessions();
         let engine = Engine::new(&config)?
             .with_certificate_prompts()
+            .with_clash_cache_source(Arc::new(store.clash_cache_reader()?))
             .with_session_source(Arc::new(move |id| sessions.get(id)))
             .with_password_source(Arc::new(move |id| passwords.get(id)));
         let (sender, rx) = async_channel::bounded(64);
@@ -910,6 +938,11 @@ fn retain_profile_order(current: &Settings, draft: &mut Settings) {
 
 /// Fixed mappings and background checks must not inherit a different VPN identity.
 fn invalidate_entries(previous: &Settings, next: &mut Settings) {
+    next.clash_defaults.retain(|id, _| {
+        next.profiles
+            .iter()
+            .any(|p| p.id == *id && p.protocol == Protocol::Mihomo)
+    });
     next.idle_targets
         .retain(|id, _| next.profiles.iter().any(|p| p.id == *id));
     for p in &mut next.profiles {
@@ -956,9 +989,13 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
         };
         if !same_identity {
             next.idle_targets.remove(&p.id);
+            // The profile editor explicitly reconfirms bindings on identity
+            // change. Do not discard a confirmed IP just because the new
+            // plugin can use it as a supplemental route.
             next.rules.retain(|r| {
                 r.profile != p.id
-                    || !matches!(r.kind, RuleKind::Manual | RuleKind::Preferred { .. })
+                    || matches!(r.kind, RuleKind::Explicit | RuleKind::Confirmed)
+                    || (p.protocol == Protocol::Mihomo && matches!(r.kind, RuleKind::ClashGroup(_)))
             });
             for entry in next
                 .entries
@@ -1257,6 +1294,7 @@ impl Worker {
             if matches!(
                 action,
                 Action::Save(..)
+                    | Action::SaveMihomo(..)
                     | Action::MoveProfile { .. }
                     | Action::Forget(_)
                     | Action::Update(update::Command::Automatic(_))
@@ -1335,7 +1373,12 @@ impl Worker {
             self.tunnel.stop().await;
         }
     }
-    async fn save_settings(&mut self, version: u64, mut config: Settings) -> Result<()> {
+    async fn save_settings(
+        &mut self,
+        version: u64,
+        mut config: Settings,
+        subscription: Option<(Uuid, clash::ClashEdit)>,
+    ) -> Result<()> {
         if version != self.view.version {
             return Err(Fault::Stale);
         }
@@ -1344,21 +1387,76 @@ impl Worker {
         }
         prepare_entries(&mut config);
         invalidate_entries(&self.view.config, &mut config);
+        clash::validate_edit(&self.view, &config, subscription.as_ref())?;
         if self.commands.is_closed() {
             config.tunnel_enabled = false;
         }
         let config = Arc::new(config);
         let prepared = Engine::prepare(&config)?;
+        let policies = self.engine.statuses();
+        for (id, status) in &policies {
+            if status.phase.active()
+                && config.has_clash_bindings(*id)
+                && status.plugin_version.as_ref().is_some_and(|p| p.ipc < 29)
+            {
+                return Err(Fault::PluginVersion);
+            }
+            if status.clash.as_ref().is_some_and(|s| s.catalog.is_none())
+                && config
+                    .manual_routes(*id)
+                    .iter()
+                    .any(|r| matches!(r.pattern, Pattern::Network6(_)))
+            {
+                return Err(Fault::PluginVersion);
+            }
+        }
         self.login_checks.shutdown().await;
+        // Stage and commit the replacement before interrupting an otherwise
+        // healthy subscription. A locked vault must leave it untouched.
+        if let Some((id, edit)) = &subscription {
+            match &edit.draft.cache {
+                clash::DraftCache::Pulled(cache) => {
+                    self.store.save_clash_cache(
+                        &config,
+                        *id,
+                        edit.link.as_ref(),
+                        edit.draft.state(),
+                        cache,
+                    )?;
+                    self.engine.stop_saving_session(*id);
+                }
+                clash::DraftCache::Saved(revision) => {
+                    if !self.store.passwords().has(*id) {
+                        return Err(Fault::Reauthenticate);
+                    }
+                    let current = self
+                        .store
+                        .clash_cache_revision(*id)?
+                        .ok_or(Fault::ClashCacheMissing)?;
+                    if current != *revision {
+                        return Err(Fault::Stale);
+                    }
+                    self.store.save_shared(&config)?;
+                }
+            }
+        }
         let mut changed = Vec::new();
         for p in &self.view.config.profiles {
-            if !config.profiles.contains(p) {
+            if !config.profiles.contains(p)
+                || subscription
+                    .as_ref()
+                    .is_some_and(|(id, edit)| *id == p.id && !edit.draft.saved())
+                || self.view.config.clash_defaults.get(&p.id) != config.clash_defaults.get(&p.id)
+            {
                 self.remember.remove(&p.id);
                 changed.push(p.id);
             }
         }
         self.engine.disconnect_many(changed).await;
-        self.store.save_shared(&config)?;
+        if subscription.is_none() {
+            self.store.save_shared(&config)?;
+        }
+        self.credentials_dirty = true;
         if self.commands.is_closed() {
             self.view.config = config;
             self.view.version += 1;
@@ -1430,8 +1528,30 @@ impl Worker {
             }
             Action::Save(version, mut config) => {
                 retain_profile_order(&self.view.config, &mut config);
-                self.save_settings(version, config).await?;
+                self.save_settings(version, config, None).await?;
             }
+            Action::SaveMihomo(version, mut config, id, edit) => {
+                if self.view.temporary {
+                    return Err(Fault::InvalidProfile);
+                }
+                retain_profile_order(&self.view.config, &mut config);
+                self.save_settings(version, config, Some((id, edit)))
+                    .await?;
+            }
+            Action::ReadClashLink { version, id, reply } => {
+                self.read_clash_link(version, id, reply)
+            }
+            Action::PreviewClash {
+                version,
+                draft,
+                source,
+                saved,
+                reply,
+            } => self.load_clash(version, draft, source, saved, reply),
+            Action::Clash(session, revision, choice) => {
+                self.engine.select_clash(session, revision, choice)?
+            }
+            Action::ClearConnections => self.engine.connections().clear(),
             Action::MoveProfile {
                 version,
                 profile,
@@ -1536,7 +1656,7 @@ impl Worker {
                                 .find(|p| p.id == profile)
                                 .ok_or(Fault::Stale)?;
                             *p = next;
-                            self.save_settings(version, config).await?;
+                            self.save_settings(version, config, None).await?;
                         }
                         // An explicit relay-token rotation revokes the old token
                         // even on failure. A terminal login may keep its identity.
@@ -1690,14 +1810,20 @@ impl Worker {
                 session,
                 revision,
                 target,
+                transport,
                 reply,
             } => self.probe(
                 session.profile,
                 reply,
-                |engine| async move { engine.probe_path(bound, session, revision, target).await },
-                move |&result| logs::Probe::Route {
+                |engine| async move {
+                    Ok(engine
+                        .verify_path_for(bound, session, revision, target, transport)
+                        .await)
+                },
+                move |result| logs::Probe::Route {
                     unified: bound.is_none(),
-                    result,
+                    transport,
+                    result: result.as_ref().map_err(|e| *e).and_then(|v| v.result),
                 },
             ),
             Action::CheckMapping {
@@ -1753,6 +1879,18 @@ impl Worker {
                 self.remember.remove(&profile);
                 self.store.forget(profile)?;
                 self.credentials_dirty = true;
+                if self
+                    .view
+                    .config
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == profile && p.protocol == Protocol::Mihomo)
+                {
+                    // The active loader also holds the secret for scheduled
+                    // refreshes. Forgetting the link revokes that copy too.
+                    self.view.version += 1;
+                    self.engine.disconnect(profile).await;
+                }
                 self.engine.stop_saving_session(profile);
                 if self.store.cleanup_pending() {
                     self.warn_vault_cleanup();
@@ -1894,6 +2032,20 @@ impl Worker {
                 }
             }
             if !self.view.temporary
+                && let Some(update) = self.engine.take_clash_update(s.id)
+            {
+                let result = match update {
+                    ClashUpdate::Policy(state, cache) => {
+                        self.store
+                            .save_clash_cache(&self.view.config, *id, None, &state, &cache)
+                    }
+                    ClashUpdate::Revoked(_) => self.store.invalidate_clash_cache(*id),
+                };
+                if let Err(e) = result {
+                    self.notice(format!("订阅缓存未能更新，{e}"));
+                }
+            }
+            if !self.view.temporary
                 && let Some(update) = self.engine.take_session_update(s.id)
             {
                 let result = match update {
@@ -1939,7 +2091,9 @@ impl Worker {
             self.view.resumable.clear();
             self.view.terminal_only.clear();
             for p in &self.view.config.profiles {
-                if !p.username.is_empty() && self.store.passwords().has(p.id) {
+                if (p.protocol == Protocol::Mihomo || !p.username.is_empty())
+                    && self.store.passwords().has(p.id)
+                {
                     self.view.saved.insert(p.id);
                 }
                 if p.auto_connect

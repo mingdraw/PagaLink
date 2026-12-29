@@ -5,6 +5,7 @@ pub mod dns;
 #[cfg(target_os = "macos")]
 pub mod egress;
 pub mod mux;
+pub use mux::Udp;
 
 use async_trait::async_trait;
 use pagalink_contracts::{
@@ -84,6 +85,8 @@ pub struct Prompts {
     certificate_review: bool,
     /// Negotiated for this login only. The address never enters IPC.
     pub report_atrust_mac: bool,
+    pub clash_defaults: Option<ClashDefaults>,
+    pub clash_cache: Option<Arc<ClashCache>>,
     pub resume: Option<Arc<Secret>>,
 }
 impl Prompts {
@@ -94,6 +97,8 @@ impl Prompts {
                 sender,
                 certificate_review: false,
                 report_atrust_mac: false,
+                clash_defaults: None,
+                clash_cache: None,
                 resume: None,
             },
             receiver,
@@ -209,6 +214,13 @@ pub trait Adapter: Send + Sync {
     fn ipc_offer(&self) -> IpcOffer {
         IpcOffer::CURRENT
     }
+    async fn preview_clash(
+        &self,
+        _profile: Profile,
+        _source: Secret,
+    ) -> Result<(ClashState, ClashCache)> {
+        Err(Fault::Unsupported)
+    }
     async fn check_gateway(
         &self,
         _address: &GatewayAddress,
@@ -231,6 +243,7 @@ pub trait Adapter: Send + Sync {
 }
 pub enum Dial {
     Connected(Tcp),
+    Datagram(Udp),
     Review(Box<NodeCertificate>),
 }
 
@@ -238,7 +251,11 @@ pub enum Dial {
 pub trait Tunnel: Send + Sync {
     /// Extra constraints for a previously authorized name's resolved IP.
     /// This must never be used to authorize a direct connection.
-    fn permits_resolved_ip(&self, _target: &Target) -> bool {
+    fn permits_resolved_ip(
+        &self,
+        _target: &Target,
+        _transport: pagalink_contracts::Transport,
+    ) -> bool {
         false
     }
     fn saved_session(&self) -> Option<Secret> {
@@ -259,7 +276,50 @@ pub trait Tunnel: Send + Sync {
     }
     /// Called on first login and periodically. An error invalidates this session.
     async fn resources(&self) -> Result<Grants>;
+    /// Explicit refreshes also reload a remote subscription. Periodic
+    /// validation need not download an entire policy every 30 seconds.
+    async fn refresh_resources(&self, _explicit: bool) -> Result<Grants> {
+        self.resources().await
+    }
+    fn clash_state(&self) -> Option<ClashState> {
+        None
+    }
+    fn take_clash_cache(&self) -> Option<ClashCache> {
+        None
+    }
+    fn select_clash(&self, _choice: ClashChoice) -> Result<()> {
+        Err(Fault::Protocol)
+    }
+    /// A change to opaque rules cannot be verified from capture hints alone.
+    fn take_policy_change(&self) -> bool {
+        false
+    }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp>;
+    /// A fixed peer inside this session. Never use a host socket as fallback.
+    async fn dial_udp(&self, _target: Target) -> Result<Udp> {
+        Err(Fault::UdpUnsupported)
+    }
+    async fn dial_clash_udp(
+        &self,
+        target: Target,
+        binding: Option<ClashBinding>,
+    ) -> (Result<Udp>, Option<Box<ClashTrace>>) {
+        if binding.is_some() {
+            return (Err(Fault::Protocol), None);
+        }
+        (self.dial_udp(target).await, None)
+    }
+    /// Same dial with its actual policy decision, including explicit denials.
+    async fn dial_clash(
+        &self,
+        target: Target,
+        binding: Option<ClashBinding>,
+    ) -> (Result<Tcp>, Option<Box<ClashTrace>>) {
+        if binding.is_some() {
+            return (Err(Fault::Protocol), None);
+        }
+        (self.dial_tcp(target).await, None)
+    }
     async fn dial_with_nodes(
         &self,
         _target: Target,

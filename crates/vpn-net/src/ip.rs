@@ -8,7 +8,7 @@ use pagalink_contracts::{
     *,
 };
 use pagalink_transport::{
-    Tcp, Tunnel,
+    Tcp, Tunnel, Udp,
     dns::{Answer, Cache, Resolved, packet},
 };
 use std::{
@@ -156,7 +156,7 @@ impl Policy {
             grants.extend(
                 self.domains
                     .iter()
-                    .filter(|p| p.interval().is_none())
+                    .filter(|p| !p.is_ip())
                     .cloned()
                     .map(|p| resource(p, Channel::GatewayDns)),
             );
@@ -398,6 +398,70 @@ impl Session {
         )
             .into()
     }
+    async fn resolve_peer(&self, target: &Target, transport: Transport) -> Result<(Resolved, u64)> {
+        self.health().await?;
+        let (revision, grants, servers) = {
+            let s = self.state.lock().unwrap();
+            (s.revision, s.active.clone(), s.servers.clone())
+        };
+        if !grants.allows_for(target, transport) {
+            return Err(Fault::AccessDenied);
+        }
+        let resolved = match target.host.parse::<Ipv4Addr>() {
+            Ok(ip) => Resolved::literal(ip),
+            Err(_) => {
+                Cache::resolve(
+                    &self.dns,
+                    revision,
+                    target,
+                    |t| grants.allows_for(t, transport),
+                    lookup_udp(&servers, &target.host, || self.stack.udp_bind(self.local())),
+                )
+                .await?
+            }
+        };
+        if !usable(resolved.ip) {
+            return Err(Fault::AccessDenied);
+        }
+        if self.state.lock().unwrap().revision != revision {
+            return Err(Fault::Stale);
+        }
+        Ok((resolved, revision))
+    }
+}
+
+/// All three SSL VPN stacks bind their own virtual address. A reply from a
+/// different address or port must never enter this fixed-peer association.
+pub fn udp_peer(
+    socket: ts_netstack_smoltcp::netsock::UdpSocket,
+    peer: SocketAddr,
+    required: Vec<Target>,
+    mtu: usize,
+) -> Udp {
+    Udp::new(required, move |mut link| async move {
+        let (tx, mut rx) = link.split();
+        let upload = async {
+            loop {
+                let packet = rx.recv().await?;
+                if packet.len() + 28 <= mtu {
+                    socket
+                        .send_to(peer, &packet)
+                        .await
+                        .map_err(|_| Fault::Network)?;
+                }
+            }
+        };
+        let download = async {
+            loop {
+                let (source, packet) =
+                    socket.recv_from_bytes().await.map_err(|_| Fault::Network)?;
+                if source == peer && packet.len() + 28 <= mtu {
+                    tx.send(packet.to_vec()).await?;
+                }
+            }
+        };
+        tokio::select! { result = upload => result, result = download => result }
+    })
 }
 
 /// Query the selected session's virtual stack. A system socket cannot be
@@ -469,33 +533,7 @@ impl Tunnel for Session {
         Ok(state.active.clone())
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
-        self.health().await?;
-        let (revision, grants, servers) = {
-            let s = self.state.lock().unwrap();
-            (s.revision, s.active.clone(), s.servers.clone())
-        };
-        if !grants.allows(&target) {
-            return Err(Fault::AccessDenied);
-        }
-        let resolved = match target.host.parse::<Ipv4Addr>() {
-            Ok(ip) => Resolved::literal(ip),
-            Err(_) => {
-                Cache::resolve(
-                    &self.dns,
-                    revision,
-                    &target,
-                    |t| grants.allows(t),
-                    lookup_udp(&servers, &target.host, || self.stack.udp_bind(self.local())),
-                )
-                .await?
-            }
-        };
-        if !usable(resolved.ip) {
-            return Err(Fault::AccessDenied);
-        }
-        if self.state.lock().unwrap().revision != revision {
-            return Err(Fault::Stale);
-        }
+        let (resolved, revision) = self.resolve_peer(&target, Transport::Tcp).await?;
         let stream = timeout(
             Duration::from_secs(10),
             self.stack
@@ -508,6 +546,24 @@ impl Tunnel for Session {
             return Err(Fault::Stale);
         }
         Ok(Tcp::new(stream, resolved.required))
+    }
+    async fn dial_udp(&self, target: Target) -> Result<Udp> {
+        let (resolved, revision) = self.resolve_peer(&target, Transport::Udp).await?;
+        let socket = self
+            .stack
+            .udp_bind(self.local())
+            .await
+            .map_err(|_| Fault::Network)?;
+        let state = self.state.lock().unwrap();
+        if state.revision != revision {
+            return Err(Fault::Stale);
+        }
+        Ok(udp_peer(
+            socket,
+            (resolved.ip, target.port).into(),
+            resolved.required,
+            state.policy.mtu,
+        ))
     }
     async fn health(&self) -> Result<()> {
         if let Some(fault) = *self.failure.borrow() {

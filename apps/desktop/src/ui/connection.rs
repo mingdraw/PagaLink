@@ -1,5 +1,5 @@
-//! Protocol-specific non-secret settings. Login material only exists on the
-//! login page and is never copied when the protocol or control server changes.
+//! Protocol-specific settings. Keep subscription URLs out
+//! of the portal, account and ordinary profile settings.
 use super::*;
 use gpui_kit::component::checkbox::Checkbox;
 use profiles::NodeCheck;
@@ -51,12 +51,17 @@ impl Dashboard {
         }
         self.field_error = None;
         self.review_identity = None;
+        self.login_profile = None;
         self.error = None;
         self.node_check = NodeCheck::Verify;
         self.idle_enabled = false;
         self.accept_routes = false;
         self.headscale = false;
-        if self.protocol.uses_key() || protocol.uses_key() {
+        if self.protocol.uses_key()
+            || protocol.uses_key()
+            || self.protocol == Protocol::Mihomo
+            || protocol == Protocol::Mihomo
+        {
             self.fields[1].update(cx, |input, cx| input.set_value("", w, cx));
         } else if protocol == Protocol::FortiClient
             && let Ok(address) = GatewayAddress::parse(&self.value(1, cx))
@@ -65,6 +70,7 @@ impl Dashboard {
                 input.set_value(forti_endpoint(&address), w, cx)
             });
         }
+        self.clear_mihomo_fields(w, cx);
         for i in [2, 3, 5, 6, 7] {
             self.fields[i].update(cx, |input, cx| input.set_value("", w, cx));
         }
@@ -79,9 +85,20 @@ impl Dashboard {
         cx.notify();
     }
 
+    fn clear_mihomo_fields(&mut self, w: &mut Window, cx: &mut Ui) {
+        self.clash_preview = None;
+        self.clash = Default::default();
+        self.clash_link = Default::default();
+        self.fields[8].update(cx, |input, cx| input.set_value("", w, cx));
+    }
+
     pub(super) fn edit_gateway(&self, cx: &App) -> String {
         if self.protocol == Protocol::Tailscale && !self.headscale {
             TAILSCALE_CONTROL.to_string()
+        } else if self.protocol == Protocol::Mihomo && !self.value(8, cx).trim().is_empty() {
+            subscription_origin(self.value(8, cx).trim())
+                .map(|site| site.to_string())
+                .unwrap_or_default()
         } else {
             self.value(1, cx).trim().to_string()
         }
@@ -106,11 +123,67 @@ impl Dashboard {
         })
     }
 
+    fn mihomo_fields(&self, c: Colors, cx: &mut Ui) -> Div {
+        let block = col().gap(px(10.));
+        let view = self.client.view();
+        let saved = matches!(self.page, Page::Edit(Some(id))
+                if view.saved.contains(&id) && view.profile(id).is_some_and(|p|
+                    p.protocol == Protocol::Mihomo));
+        let replacing = saved && !self.uses_saved_link(cx);
+        let hint = if self.clash_link.failed {
+            "未能读取原订阅链接。请重新打开编辑页，或粘贴新链接并拉取。"
+        } else if self.clash_link.pending.is_some() {
+            "正在读取已保存的订阅链接…"
+        } else if replacing {
+            "链接已修改。请重新拉取订阅，保存后替换原配置。"
+        } else if saved {
+            "可直接修改链接并重新拉取。仅切换节点时无需拉取。"
+        } else {
+            "支持 Clash YAML 和节点订阅。链接、节点和分流规则会加密保存。"
+        };
+        block
+            .child(self.labeled_input(
+                "订阅链接",
+                &self.fields[8],
+                Input::new(&self.fields[8]).id("subscription-url"),
+                c,
+            ))
+            .child(row().flex_wrap().child(subtitle(hint, c)).when(
+                replacing && self.clash_link.original.is_some(),
+                |d| {
+                    d.child(btn(
+                        cx,
+                        c,
+                        "clash-restore-link",
+                        "",
+                        "用回已保存的链接",
+                        Style::Link,
+                        |s, w, cx| {
+                            s.restore_clash_link(w, cx);
+                            s.field_error = None;
+                            s.review_identity = None;
+                            s.error = None;
+                            cx.notify();
+                        },
+                    ))
+                },
+            ))
+    }
+
+    #[cfg(all(feature = "visual-check", debug_assertions))]
+    pub(crate) fn preview_mihomo_editor(&mut self, w: &mut Window, cx: &mut Ui) {
+        self.select_protocol(Protocol::Mihomo, w, cx);
+        self.fields[8].update(cx, |s, cx| {
+            s.set_value("https://subscription.example.test/clash.yaml", w, cx)
+        });
+    }
+
     pub(super) fn protocol_fields(&self, c: Colors, cx: &mut Ui) -> Div {
         let field = |index: usize, label: &str| self.input(label, &self.fields[index], c);
         let block = col().gap(px(10.));
         let pair = || row().items_start().gap(px(18.));
         match self.protocol {
+            Protocol::Mihomo => self.mihomo_fields(c, cx),
             Protocol::Tailscale => {
                 let mut services = row().gap(px(6.)).child(title("控制服务",13.,c.ink).mr(px(6.)));
                 for (custom,label) in [(false,"Tailscale 官方"),(true,"Headscale 自建")] {

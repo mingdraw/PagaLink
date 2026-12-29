@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod envelope;
 mod network;
 #[cfg(target_os = "macos")]
 mod sealed;

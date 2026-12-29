@@ -87,6 +87,7 @@ impl Engine {
             profiles,
             sessions,
             idle_targets,
+            router,
             ..
         } = &mut *state;
         let (Some(idle), Some(profile), Some(slot)) = (
@@ -122,6 +123,7 @@ impl Engine {
             revision,
             self.certificate_prompts,
             TcpPurpose::IdleCheck,
+            router.clash_binding(id.profile, target),
         ) {
             Ok(flow) => slot.idle.pending = Some((flow, time + LIMIT)),
             Err(error) => slot.idle.last = Some((now(), Err(error))),

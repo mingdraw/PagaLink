@@ -299,6 +299,14 @@ fn packet_reply(
     let mut response = vec![];
     assert_eq!(bytes[12..16], CLIENT);
     match SlicedPacket::from_ip(bytes).unwrap().transport.unwrap() {
+        TransportSlice::Udp(udp) if udp.destination_port() == 5432 => {
+            assert_eq!(bytes[16..20], HOST);
+            assert!(udp.payload().iter().all(|&b| b == mark), "UDP crossed VPNs");
+            PacketBuilder::ipv4(HOST, CLIENT, 64)
+                .udp(5432, udp.source_port())
+                .write(&mut response, udp.payload())
+                .unwrap();
+        }
         TransportSlice::Udp(udp) => {
             assert_eq!(bytes[16..20], DNS);
             assert_eq!(udp.destination_port(), 53);
@@ -529,12 +537,102 @@ async fn simultaneous_cstp_and_ppp_authenticate_then_resolve_and_dial_the_same_s
         let (mut any_flow, mut forti_flow) =
             tokio::join!(open(&engine, a.id, &target), open(&engine, f.id, &target));
         tokio::join!(echo(&mut any_flow, b"AAA"), echo(&mut forti_flow, b"FFF"));
+        assert!(matches!(
+            engine.transparent_udp(target.clone()).await,
+            Err(Fault::RouteAmbiguous)
+        ));
+        let diagnose = |scope| engine.diagnose_for(scope, &target, Transport::Udp);
+        assert_eq!(diagnose(None).authorization, Err(Fault::RouteAmbiguous));
+        for session in [&any, &forti] {
+            let scope = Some(session.id.profile);
+            let revision = diagnose(scope).authorization.unwrap();
+            let probe = engine
+                .verify_path_for(scope, session.id, revision, target.clone(), Transport::Udp)
+                .await;
+            assert!(probe.result.is_ok());
+            assert!(probe.clash.is_none() && diagnose(scope).recent_udp.is_none());
+        }
+        let prefer = |profile| {
+            engine
+                .configure(&Settings {
+                    profiles: vec![a.clone(), f.clone()],
+                    rules: vec![Rule {
+                        id: Uuid::new_v4(),
+                        profile,
+                        pattern: Pattern::Exact(target.host.clone()),
+                        port: Some(target.port),
+                        kind: RuleKind::Preferred { last: target.port },
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        prefer(a.id);
+        assert_eq!(diagnose(None).decision.owner(), Ok(a.id));
+        let mut first = engine
+            .transparent_udp(target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let before = diagnose(None);
+        assert_eq!(before.recent_udp.unwrap().result, Ok(()));
+        prefer(f.id);
+        assert_eq!(diagnose(None).decision.owner(), Ok(f.id));
+        assert!(diagnose(None).recent_udp.is_none());
+        let stale = engine
+            .verify_path_for(
+                None,
+                any.id,
+                before.authorization.unwrap(),
+                target.clone(),
+                Transport::Udp,
+            )
+            .await;
+        assert_eq!(stale.result, Err(Fault::Stale));
+        let mut second = engine
+            .transparent_udp(target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let (send_a, mut recv_a) = first.split();
+        let (send_f, mut recv_f) = second.split();
+        for len in [3, 1200, 1] {
+            send_a.send(vec![b'A'; len]).await.unwrap();
+            send_f.send(vec![b'F'; len]).await.unwrap();
+            assert_eq!(&*recv_a.recv().await.unwrap(), vec![b'A'; len]);
+            assert_eq!(&*recv_f.recv().await.unwrap(), vec![b'F'; len]);
+        }
         engine.refresh(forti.id).unwrap();
         let refreshed = status(&engine, forti.id, |s| {
             s.snapshot.as_ref().is_some_and(|v| v.refresh_epoch > 0)
         })
         .await;
         assert!(!refreshed.snapshot.unwrap().allows(&address));
+        // Only the IP grant was withdrawn. The split DNS rule still owns
+        // the name, so an active check must fail on Forti, never try Any.
+        assert_eq!(
+            engine
+                .diagnose_for(None, &address, Transport::Udp)
+                .decision
+                .owner(),
+            Ok(a.id)
+        );
+        let restricted = diagnose(None);
+        assert_eq!(restricted.decision.owner(), Ok(f.id));
+        let check = engine
+            .verify_path_for(
+                None,
+                forti.id,
+                restricted.authorization.unwrap(),
+                target.clone(),
+                Transport::Udp,
+            )
+            .await;
+        assert!(check.result.is_err());
+        assert!(recv_f.recv().await.is_err());
+        assert!(send_f.send(vec![b'F']).await.is_err());
+        send_a.send(vec![b'A'; 4]).await.unwrap();
+        assert_eq!(&*recv_a.recv().await.unwrap(), b"AAAA");
         assert!(
             timeout(WAIT, forti_flow.read(&mut [0]))
                 .await
@@ -542,6 +640,8 @@ async fn simultaneous_cstp_and_ppp_authenticate_then_resolve_and_dial_the_same_s
                 .is_ok_and(|n| n == 0)
         );
         engine.disconnect(f.id).await;
+        assert_eq!(diagnose(None).decision.owner(), Ok(a.id));
+        assert_eq!(diagnose(None).recent_udp, before.recent_udp);
         echo(&mut any_flow, b"AAAA").await;
         engine.shutdown().await;
         any_task.await.unwrap();

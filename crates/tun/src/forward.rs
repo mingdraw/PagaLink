@@ -1,8 +1,11 @@
 use crate::dns::{self, Names, Policy, RESOLVER, virtual_ip};
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream, UdpSocket as VirtualUdp};
-use pagalink_contracts::Target;
-use pagalink_core::Engine;
+use pagalink_contracts::{Fault, Target};
+use pagalink_core::{
+    Engine,
+    connections::{ConnectionRoute, DialPath, Recording, Transport},
+};
 use socket2::SockRef;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -27,8 +30,13 @@ const MTU: usize = 1400;
 const CONNECT: Duration = Duration::from_secs(15);
 const MAX_TCP: usize = 512;
 const MAX_UDP: usize = 512;
-type Reply = (Vec<u8>, SocketAddr, SocketAddr);
+type Reply = (UdpKey, tokio::task::Id, Vec<u8>);
 type FlowKey = (SocketAddr, SocketAddr);
+type UdpKey = (SocketAddr, SocketAddr, Option<Upstream>);
+struct UdpPeer {
+    queue: mpsc::Sender<Vec<u8>>,
+    task: tokio::task::AbortHandle,
+}
 
 // The userspace stack allocates a stream (including its buffers) for every
 // SYN before TcpListener yields it. Bound the number of pending and live
@@ -257,13 +265,54 @@ fn target(dst: SocketAddr) -> Option<Target> {
 }
 
 impl Router {
-    fn direct_allowed(&self, link: &Link, dst: SocketAddr) -> bool {
+    // The engine logs VPN decisions itself. Only log a physical exit here,
+    // after the final bypass check and actual socket attempt. Exclude control
+    // traffic and DNS payloads from the application connection list.
+    fn record_local(
+        &self,
+        start: Recording,
+        dst: SocketAddr,
+        transport: Transport,
+        route: ConnectionRoute,
+        result: pagalink_contracts::Result<()>,
+    ) {
+        if dst.port() == 53
+            || (transport == Transport::Tcp && self.link.borrow().bypass.contains(&dst))
+        {
+            return;
+        }
+        let target = self
+            .names
+            .name(dst.ip())
+            .map_or_else(|| dst.to_string(), |name| format!("{name}:{}", dst.port()));
+        self.engine.connections().record(
+            start,
+            target,
+            transport,
+            DialPath { route, clash: None },
+            result,
+        );
+    }
+
+    fn original_route(&self, dst: SocketAddr) -> ConnectionRoute {
+        if let IpAddr::V4(ip) = dst.ip()
+            && self.rules.borrow().local.contains(ip)
+        {
+            ConnectionRoute::Local
+        } else {
+            ConnectionRoute::Original
+        }
+    }
+
+    fn direct_allowed(&self, link: &Link, dst: SocketAddr, transport: Transport) -> bool {
         if link.parked() || virtual_ip(dst.ip()) {
             return false;
         }
-        link.bypass.contains(&dst)
-            || dst.is_ipv6()
-            || target(dst).is_some_and(|t| self.engine.unclaimed(&t))
+        // A gateway's HTTPS bootstrap exception never grants a business
+        // datagram permission to bypass the VPN at the same port.
+        (transport == Transport::Tcp && link.bypass.contains(&dst))
+            || (!self.rules.borrow().clash
+                && target(dst).is_some_and(|t| self.engine.unclaimed(&t)))
     }
 
     // Retain the transfer future (including partially written buffers) while
@@ -276,15 +325,16 @@ impl Router {
         transfer: impl Future<Output = io::Result<(u64, u64)>>,
     ) -> io::Result<()> {
         let mut links = self.link.clone();
+        let mut rules = self.rules.clone();
         let mut transfer = std::pin::pin!(transfer);
         loop {
             let link = links.borrow_and_update().clone();
-            if !link.parked() && !Arc::ptr_eq(original, &link) {
-                let interface = Upstream::ordinary(route.addr, &self.rules.borrow())
+            if !link.parked() {
+                let interface = Upstream::ordinary(route.addr, &rules.borrow_and_update())
                     .and_then(|upstream| link.interface(upstream));
                 if interface.is_none()
                     || interface != original.interface(route)
-                    || !self.direct_allowed(&link, route.addr)
+                    || !self.direct_allowed(&link, route.addr, Transport::Tcp)
                 {
                     return Err(io::ErrorKind::NetworkUnreachable.into());
                 }
@@ -292,6 +342,7 @@ impl Router {
             tokio::select! {
                 biased;
                 changed = links.changed() => changed.map_err(io::Error::other)?,
+                changed = rules.changed(), if !link.parked() => changed.map_err(io::Error::other)?,
                 done = &mut transfer, if !link.parked() => return done.map(|_| ()),
             }
         }
@@ -299,7 +350,10 @@ impl Router {
 
     async fn connect(&self, mut local: TcpStream, dst: SocketAddr) -> io::Result<()> {
         let link = self.link.borrow().clone();
+        let start = self.engine.connections().begin();
+        let record = |route, result| self.record_local(start, dst, Transport::Tcp, route, result);
         if link.parked() {
+            record(ConnectionRoute::Blocked, Err(Fault::Network));
             return Ok(());
         }
         if dst.port() == 53 && (dst.ip() == RESOLVER || !virtual_ip(dst.ip())) {
@@ -309,12 +363,15 @@ impl Router {
             // Do not reconnect a cached virtual IP to an unrelated public
             // address when the route or session has since been withdrawn.
             let Some(name) = self.names.name(dst.ip()) else {
+                record(ConnectionRoute::ExpiredAddress, Err(Fault::NoRoute));
                 return Ok(());
             };
-            if !self.rules.borrow().matches(&name) {
+            if !self.names.managed(&self.rules.borrow(), &name) {
+                record(ConnectionRoute::ExpiredAddress, Err(Fault::NoRoute));
                 return Ok(());
             }
             let Ok(t) = Target::new(&name, dst.port()) else {
+                record(ConnectionRoute::Blocked, Err(Fault::InvalidTarget));
                 return Ok(());
             };
             // Flow::opened already enforces the VPN dial deadline. A shorter
@@ -336,9 +393,26 @@ impl Router {
                 Err(_) => return Ok(()),
             }
         }
-        let upstream = Upstream::ordinary(dst, &self.rules.borrow())
-            .ok_or(io::ErrorKind::NetworkUnreachable)?;
+        if !self.direct_allowed(&link, dst, Transport::Tcp) {
+            record(ConnectionRoute::Blocked, Err(Fault::AccessDenied));
+            return Ok(());
+        }
+        let route = self.original_route(dst);
+        let Some(upstream) = Upstream::ordinary(dst, &self.rules.borrow()) else {
+            record(route, Err(Fault::Network));
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        };
         let direct = link.tcp(upstream).await;
+        record(
+            route,
+            direct.as_ref().map(|_| ()).map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    Fault::Timeout
+                } else {
+                    Fault::Network
+                }
+            }),
+        );
         if self.rules.borrow().all_traffic && !link.bypass.contains(&dst) {
             let reached = direct.is_ok()
                 || direct
@@ -367,7 +441,7 @@ impl Router {
             }
         }
         // Port 53 cannot be a direct fallback for an owned DNS server IP.
-        self.direct_allowed(&link, dst)
+        self.direct_allowed(&link, dst, Transport::Udp)
             .then(|| Upstream::ordinary(dst, &self.rules.borrow()))
             .flatten()
     }
@@ -436,18 +510,171 @@ impl Router {
         }
     }
 
+    /// A virtual address is meaningful only while its original name is still
+    /// managed. Never use the synthetic IP as a destination on any socket.
+    fn udp_target(&self, dst: SocketAddr) -> Option<Target> {
+        if !virtual_ip(dst.ip()) {
+            return target(dst);
+        }
+        let name = self.names.name(dst.ip())?;
+        if !self.names.managed(&self.rules.borrow(), &name) {
+            return None;
+        }
+        Target::new(&name, dst.port()).ok()
+    }
+
+    fn udp_direct_allowed(&self, dst: SocketAddr, route: Upstream) -> bool {
+        let link = self.link.borrow();
+        !link.parked()
+            && (route.system_dns
+                || (self.direct_allowed(&link, dst, Transport::Udp)
+                    && Upstream::ordinary(dst, &self.rules.borrow()) == Some(route)))
+    }
+
+    // An unrelated VPN changing its ACLs or gateway addresses must not
+    // terminate a live association. Session IPC revalidates its own grants.
+    fn keep_udp(&self, (_, dst, upstream): UdpKey, original: &Link) -> bool {
+        let link = self.link.borrow();
+        if dst.port() == 53
+            || link.parked()
+            || link.tunnel != original.tunnel
+            || link.router != original.router
+            || link.v4 != original.v4
+            || link.v6 != original.v6
+        {
+            return false;
+        }
+        drop(link);
+        match upstream {
+            Some(route) => self.udp_direct_allowed(dst, route),
+            None => self
+                .udp_target(dst)
+                .is_some_and(|t| !self.engine.unclaimed(&t)),
+        }
+    }
+
+    async fn udp_peer(
+        &self,
+        key @ (_, dst, upstream): UdpKey,
+        start: Recording,
+        mut incoming: mpsc::Receiver<Vec<u8>>,
+        replies: mpsc::Sender<Reply>,
+    ) -> bool {
+        let record = |route, result| self.record_local(start, dst, Transport::Udp, route, result);
+        let id = tokio::task::id();
+        let reply = |bytes: &[u8]| {
+            if bytes.len() <= udp_payload_limit(dst) {
+                let _ = replies.try_send((key, id, bytes.to_vec()));
+            } else if dst.port() == 53
+                && let Some(truncated) = dns::truncated_reply(bytes)
+            {
+                let _ = replies.try_send((key, id, truncated));
+            }
+        };
+        let idle = Duration::from_secs(if dst.port() == 53 { 10 } else { 60 });
+        let link = self.link.borrow().clone();
+        if link.parked() {
+            return false;
+        }
+        if let Some(route) = upstream {
+            if !self.udp_direct_allowed(dst, route) {
+                record(ConnectionRoute::Blocked, Err(Fault::AccessDenied));
+                return false;
+            }
+            let opened = link.udp(route).await;
+            record(
+                self.original_route(dst),
+                opened.as_ref().map(|_| ()).map_err(|_| Fault::Network),
+            );
+            let Ok(socket) = opened else { return false };
+            let mut response = vec![0u8; MTU + 64];
+            loop {
+                tokio::select! {
+                    msg = incoming.recv() => {
+                        let Some(msg) = msg else { break };
+                        if !self.udp_direct_allowed(dst, route) || socket.send(&msg).await.is_err() { break; }
+                    }
+                    result = socket.recv(&mut response) => match result {
+                        Ok(n) => reply(&response[..n]),
+                        Err(_) => break,
+                    },
+                    _ = sleep(idle) => break,
+                }
+            }
+        } else {
+            let Some(t) = self.udp_target(dst) else {
+                record(ConnectionRoute::ExpiredAddress, Err(Fault::NoRoute));
+                return false;
+            };
+            let mut flow = match self.engine.transparent_udp(t).await {
+                Ok(Some(flow)) => flow,
+                Ok(None) => {
+                    record(ConnectionRoute::Unmatched, Err(Fault::NoRoute));
+                    return false;
+                }
+                Err(_) => return false, // the engine recorded the exact refusal
+            };
+            let (send, mut receive) = flow.split();
+            // A full upload window must not block consuming replies (and
+            // vice versa). Activity in either direction keeps the peer alive.
+            let active = tokio::sync::Notify::new();
+            let upload = async {
+                while let Some(msg) = incoming.recv().await {
+                    if send.send(msg).await.is_err() {
+                        break;
+                    }
+                    active.notify_one();
+                }
+            };
+            let download = async {
+                while let Ok(data) = receive.recv().await {
+                    reply(&data);
+                    active.notify_one();
+                }
+            };
+            let expired = async { while timeout(idle, active.notified()).await.is_ok() {} };
+            tokio::select! {
+                _ = upload => {},
+                _ = download => {},
+                _ = expired => {},
+            }
+        }
+        true
+    }
+
     async fn udp_loop(&self, socket: VirtualUdp) -> io::Result<()> {
         let (mut input, mut output) = socket.split();
         let (reply, mut rx) = mpsc::channel::<Reply>(256);
         let mut tasks = JoinSet::new();
-        let mut peers = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();
+        let mut peers = HashMap::<UdpKey, UdpPeer>::new();
+        // QUIC retries may send many datagrams for one refused association.
+        let mut denied = HashMap::<FlowKey, (Recording, Instant)>::new();
         let mut links = self.link.clone();
+        let mut rules = self.rules.clone();
+        let mut original = links.borrow_and_update().clone();
         loop {
             tokio::select! {
+                changed = async { tokio::select! {
+                    update = rules.changed() => update,
+                    update = links.changed() => update,
+                }} => {
+                    changed.map_err(io::Error::other)?;
+                    let next = links.borrow_and_update().clone();
+                    rules.mark_unchanged();
+                    peers.retain(|key, peer| {
+                        if self.keep_udp(*key, &original) { return true; }
+                        peer.task.abort();
+                        false
+                    });
+                    original = next;
+                    denied.clear();
+                }
                 request=input.next()=>{
                     let Some((buf,src,dst))=request else {return Err(io::ErrorKind::BrokenPipe.into())};
-                    if links.has_changed().unwrap_or(true) {continue;}
-                    if dst.port()==53 {
+                    if links.has_changed().unwrap_or(true) || rules.has_changed().unwrap_or(true) {continue;}
+                    if self.link.borrow().parked() {continue;}
+                    let resolver = dst.port() == 53 && (dst.ip() == RESOLVER || !virtual_ip(dst.ip()));
+                    if resolver {
                         let local = self.names.answer(&self.rules.borrow(),&buf);
                         if let Some(answer)=local {
                             output.send((answer,dst,src)).await?;
@@ -455,51 +682,57 @@ impl Router {
                         }
                         if dns::question(&buf).is_none() {continue;}
                     }
-                    let Some(upstream)=self.upstream(dst,&buf) else {continue;};
-                    let key=(src,dst,upstream);
-                    if let Some(tx)=peers.get(&key) {
-                        let _=tx.try_send(buf);
+                    let upstream = self.upstream(dst,&buf);
+                    if resolver && upstream.is_none() && (dst.ip() == RESOLVER ||
+                        dns::question(&buf).is_some_and(|(name,_,_)| self.rules.borrow().is_gateway(&name))) {
                         continue;
                     }
-                    if tasks.len() >= MAX_UDP {continue;}
-                    let (tx,mut incoming)=mpsc::channel(16);
+                    let key=(src,dst,upstream);
+                    if let Some(peer)=peers.get(&key) {
+                        let _=peer.queue.try_send(buf);
+                        continue;
+                    }
+                    let start = self.engine.connections().begin();
+                    if upstream.is_none() && denied.get(&(src, dst)).is_some_and(|(period, at)|
+                        *period == start && at.elapsed() < Duration::from_secs(2)) {
+                        continue;
+                    }
+                    if tasks.len() >= MAX_UDP {
+                        self.record_local(start, dst, Transport::Udp, ConnectionRoute::Blocked, Err(Fault::Busy));
+                        continue;
+                    }
+                    let (tx,incoming)=mpsc::channel(16);
                     let _=tx.try_send(buf);
-                    peers.insert(key,tx);
                     let replies=reply.clone();
-                    let link = self.link.borrow().clone();
-                    tasks.spawn(async move {
-                        if let Ok(socket)=link.udp(upstream).await {
-                            let mut response=vec![0u8;MTU + 64];
-                            loop {
-                                tokio::select! {
-                                    Some(msg)=incoming.recv()=>if socket.send(&msg).await.is_err(){break;},
-                                    result=socket.recv(&mut response)=>{
-                                        let Ok(n)=result else {break;};
-                                        if n>0 && n<=udp_payload_limit(dst) {
-                                            let _=replies.try_send((response[..n].to_vec(),dst,src));
-                                        } else if dst.port()==53 && let Some(reply)=dns::truncated_reply(&response[..n]) {
-                                            let _=replies.try_send((reply,dst,src));
-                                        }
-                                    }
-                                    _=sleep(Duration::from_secs(if dst.port()==53 {10} else {60}))=>break,
-                                }
-                            }
-                        }
-                        key
+                    let router = self.clone();
+                    let task = tasks.spawn(async move {
+                        let opened = router.udp_peer(key, start, incoming, replies).await;
+                        (key, start, opened)
                     });
+                    peers.insert(key, UdpPeer { queue: tx, task });
                 },
-                Some(msg)=rx.recv()=>{
-                    if !links.has_changed().unwrap_or(true) {output.send(msg).await?;}
-                },
-                changed=links.changed()=>{
-                    changed.map_err(io::Error::other)?;
-                    peers.clear();
-                    tasks.shutdown().await;
-                    while rx.try_recv().is_ok() {}
+                Some((key @ (src, dst, upstream), id, bytes))=rx.recv()=>{
+                    // Discard late replies from retired peers, even after
+                    // the same address tuple has been reused.
+                    if !links.has_changed().unwrap_or(true) && !rules.has_changed().unwrap_or(true)
+                        && peers.get(&key).is_some_and(|peer| peer.task.id() == id)
+                        && upstream.is_none_or(|route| self.udp_direct_allowed(dst, route))
+                    {
+                        output.send((bytes,dst,src)).await?;
+                    }
                 }
-                Some(result)=tasks.join_next()=>{
-                    let key=result.map_err(io::Error::other)?;
+                Some(result)=tasks.join_next_with_id()=>{
+                    let (id, (key, start, opened)) = match result {
+                        Ok(value) => value,
+                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) => return Err(io::Error::other(e)),
+                    };
+                    if !peers.get(&key).is_some_and(|peer| peer.task.id() == id) {continue;}
                     peers.remove(&key);
+                    if !opened && key.2.is_none() {
+                        if denied.len() >= MAX_UDP { denied.clear(); }
+                        denied.insert((key.0, key.1), (start, Instant::now()));
+                    }
                 }
             }
         }

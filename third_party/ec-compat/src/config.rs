@@ -48,7 +48,8 @@ pub struct DnsRule {
 pub struct GatewayConfiguration {
     pub l3_dns: Vec<String>,
     pub dns_rules: Vec<DnsRule>,
-    pub l3_routes: Vec<(String, String)>,
+    // PagaLink: preserve the protocol as well as the destination and ports.
+    pub l3_routes: Vec<(String, String, String)>,
     pub l3_restricted: bool,
     pub vpn_lines: Vec<Endpoint>,
     pub web_vpn: Option<Endpoint>,
@@ -322,7 +323,7 @@ pub fn parse_gateway_configuration(data: &[u8]) -> Result<GatewayConfiguration> 
         });
         for key in ["iptunRoute", "iptunRoutes", "routes"] {
             if let Some(value) = node.attribute(key) {
-                l3_routes.push((value.to_owned(), String::new()));
+                l3_routes.push((value.to_owned(), String::new(), String::new()));
             }
         }
         for child in node.descendants().filter(|n| n.has_tag_name("Route")) {
@@ -334,7 +335,10 @@ pub fn parse_gateway_configuration(data: &[u8]) -> Result<GatewayConfiguration> 
                     child.attribute("type"),
                     None | Some("include" | "ip" | "l3")
                 )
-                || !matches!(child.attribute("proto"), None | Some("tcp" | "6" | "all"))
+                || !matches!(
+                    child.attribute("proto"),
+                    None | Some("" | "tcp" | "6" | "udp" | "17" | "all")
+                )
                 || l3_restricted
             {
                 continue;
@@ -359,6 +363,7 @@ pub fn parse_gateway_configuration(data: &[u8]) -> Result<GatewayConfiguration> 
             l3_routes.push((
                 prefix,
                 child.attribute("port").unwrap_or_default().to_owned(),
+                child.attribute("proto").unwrap_or_default().to_owned(),
             ));
         }
         for name in ["iptunDns", "iptunDnsBak"] {

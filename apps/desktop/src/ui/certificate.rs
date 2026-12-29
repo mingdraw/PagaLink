@@ -66,7 +66,7 @@ pub(super) fn node_note(fault: Fault) -> Option<String> {
     ))
 }
 
-fn details(cert: &GatewayCertificate, c: Colors, cx: &mut Ui) -> Div {
+pub(super) fn details(cert: &GatewayCertificate, c: Colors, cx: &mut Ui) -> Div {
     let expires = i64::try_from(cert.not_after)
         .ok()
         .and_then(|value| time::OffsetDateTime::from_unix_timestamp(value).ok())

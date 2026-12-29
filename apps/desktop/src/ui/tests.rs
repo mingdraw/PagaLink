@@ -1,10 +1,14 @@
 //! Component tests use GPUI's in-memory platform. No desktop events or live credentials.
 use super::{Dashboard, Protocol, Settings};
-use crate::backend::{Action, Client, PluginInventory, empty_status, ready_status};
+use crate::backend::{
+    Action, Client, PluginInventory, clash::DraftEvent, empty_status, ready_status,
+};
 use async_channel::Receiver;
 use pagalink_contracts::{Entry, Pattern, Phase, Profile, Rule, RuleKind, Uuid, wire::*};
 use pagalink_core::ProfileStatus;
 use std::sync::Arc;
+
+mod clash;
 
 #[test]
 fn tcp_node_dates_distinguish_expired_future_and_missing_timestamps() {
@@ -70,6 +74,7 @@ fn shipping_assets_include_every_navigation_and_action_icon() {
         "info",
         "key-round",
         "layout-dashboard",
+        "list",
         "lock",
         "network",
         "pencil",
@@ -968,7 +973,7 @@ fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut Tes
             w.click("first", cx);
             let name = w.find("VPN 名称").bounds();
             let first = w.find("aTrust").bounds();
-            let last = w.find("PagaGateway").bounds();
+            let last = w.find(Protocol::Mihomo.label()).bounds();
             assert!(name.bottom() < first.top());
             assert!((first.left() - name.left()).abs() < px(4.));
             assert!((last.right() - name.right()).abs() < px(4.));
@@ -978,19 +983,485 @@ fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut Tes
                 let picker = w.find(protocol.label());
                 assert!(picker.visible());
                 let bounds = picker.bounds();
-                assert_eq!(bounds.top(), if i < 3 { first.top() } else { last.top() });
-                assert!(bounds.size.width >= px(120.));
+                assert_eq!(bounds.top(), if i < 4 { first.top() } else { last.top() });
+                assert!(bounds.size.width >= px(112.));
                 w.click(protocol.label(), cx);
+                if *protocol == Protocol::PagaGateway {
+                    assert!(w.find("Client ID").visible());
+                }
                 let bottom = w.find("save-edit").bounds().bottom();
                 assert!(
                     bottom <= px(height),
                     "{protocol:?} save button ends at {bottom:?}"
                 );
             }
-            assert!(w.find("Client ID").visible());
+            assert!(w.find("subscription-url").visible());
             assert!(rx.is_empty());
         });
     }
+}
+
+fn editable_policy() -> ClashState {
+    let group = |name: &str| ClashGroup {
+        name: name.into(),
+        selected: Some(0),
+        members: vec!["Alpha".into(), "Beta".into()],
+    };
+    let route = |index, name: &str| ClashRoute {
+        target: name.into(),
+        hit: ClashHit {
+            table: String::new(),
+            index,
+            text: format!("DOMAIN,app{index}.test,{name}"),
+        },
+    };
+    ClashState {
+        mode: ClashMode::Rule,
+        nodes: 2,
+        rules: 3,
+        limited: false,
+        warning: None,
+        groups: vec![group("Media"), group("Work")],
+        catalog: Some(Arc::new(ClashCatalog {
+            routes: vec![route(1, "Media"), route(2, "Work"), route(3, "DIRECT")],
+            ..Default::default()
+        })),
+    }
+}
+
+fn return_editor_link(rx: &Receiver<Action>, profile: Uuid, url: &str) {
+    let Action::ReadClashLink { id, reply, .. } = rx.try_recv().unwrap() else {
+        panic!("expected a private link request from the editor")
+    };
+    assert_eq!(id, profile);
+    assert!(
+        reply
+            .try_send(Ok(pagalink_contracts::Secret::new(url)))
+            .is_ok()
+    );
+}
+
+fn return_clash_policy(rx: &Receiver<Action>, local: bool, state: ClashState) {
+    let Action::PreviewClash {
+        version,
+        draft,
+        source,
+        saved,
+        reply,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected editor snapshot request")
+    };
+    assert_eq!(saved, local);
+    assert!(!local || source.is_none());
+    let result =
+        crate::backend::clash::ClashDraft::sample(version, &draft, source.as_ref(), saved, state);
+    assert!(reply.try_send(Ok(DraftEvent::Loaded(result))).is_ok());
+}
+
+#[gpui_kit::test]
+fn mihomo_preview_isolated_choices_and_rule_filters_survive_only_the_same_source(
+    cx: &mut TestAppContext,
+) {
+    mount(
+        cx,
+        1080.,
+        1250.,
+        Settings::default(),
+        |w, client, rx, cx| {
+            w.click("first", cx);
+            w.click(Protocol::Mihomo.label(), cx);
+            w.click("subscription-url", cx);
+            w.input("https://subscription.test/first", cx);
+            w.click("clash-preview", cx);
+            let Action::PreviewClash { reply: old, .. } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            w.click("subscription-url", cx);
+            select_all(w, cx);
+            w.input("https://subscription.test/second", cx);
+            w.render_frame(cx);
+            assert!(old.is_closed());
+            w.click("clash-preview", cx);
+            let Action::PreviewClash {
+                reply,
+                source: Some(link),
+                draft,
+                version,
+                saved: false,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            draft.validate_login().unwrap();
+            assert!(link.matches(b"https://subscription.test/second"));
+            assert!(client.view().config.profiles.is_empty());
+            let state = ClashState {
+                mode: ClashMode::Rule,
+                rules: 6,
+                nodes: 2,
+                warning: None,
+                limited: false,
+                groups: vec![
+                    ClashGroup {
+                        name: "Media".into(),
+                        selected: Some(0),
+                        members: vec!["Alpha".into(), "Beta".into()],
+                    },
+                    ClashGroup {
+                        name: "GLOBAL".into(),
+                        selected: Some(0),
+                        members: vec!["Media".into(), "DIRECT".into()],
+                    },
+                ],
+                catalog: Some(Arc::new(ClashCatalog {
+                    automatic: vec![ClashAutomatic {
+                        name: "Automatic".into(),
+                        kind: "url-test".into(),
+                        members: vec!["Beta".into()],
+                        total: 1,
+                    }],
+                    routes: (1..=6)
+                        .map(|n| ClashRoute {
+                            target: "Media".into(),
+                            hit: ClashHit {
+                                index: n,
+                                table: String::new(),
+                                text: format!("DOMAIN,app{n}.test,Media"),
+                            },
+                        })
+                        .collect(),
+                    truncated: false,
+                })),
+            };
+            let loaded = crate::backend::clash::ClashDraft::sample(
+                version,
+                &draft,
+                Some(&link),
+                false,
+                state.clone(),
+            );
+            assert!(reply.try_send(Ok(DraftEvent::Loaded(loaded))).is_ok());
+            w.render_frame(cx);
+            assert!(w.find("clash-rule-next").visible());
+            w.click("clash-rule-next", cx);
+            w.click("clash-rule-target-1", cx);
+            assert!(w.find("clash-rule-prev").visible());
+            w.click("clash-rule-search", cx);
+            w.input("app1", cx);
+            assert!(w.try_find("clash-rule-next").is_none());
+            w.click("clash-rule-target-0", cx);
+            assert_eq!(w.find("clash-rule-search").value(), Some("app1"));
+            w.click("clash-group-2", cx);
+            assert!(w.try_find("clash-member-0").is_none());
+            w.click("clash-show-rules", cx);
+            assert!(w.find("clash-rule-next").visible());
+            w.click("clash-group-0", cx);
+            w.click("clash-member-1", cx);
+            w.click("clash-global", cx);
+            assert!(rx.is_empty());
+            w.click("VPN 名称", cx);
+            w.input("分流", cx);
+            w.click("save-edit", cx);
+            let Action::SaveMihomo(version, config, id, edit) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            crate::backend::clash::validate_edit(
+                &client.view(),
+                &config,
+                Some(&(
+                    id,
+                    crate::backend::clash::ClashEdit {
+                        link: Some(link),
+                        draft: edit.draft.clone(),
+                    },
+                )),
+            )
+            .unwrap();
+            let secret = edit.link.unwrap();
+            assert!(secret.matches(b"https://subscription.test/second"));
+            let defaults = &config.clash_defaults[&id];
+            assert_eq!(defaults.mode, Some(ClashMode::Global));
+            assert_eq!(defaults.choices.len(), 1);
+            assert!(defaults.valid());
+            let persisted = serde_json::to_string(&config).unwrap();
+            for value in ["Beta", "Media", "app1.test", "second"] {
+                assert!(!persisted.contains(value));
+            }
+            client.apply_test_save(version, config);
+            client.test_saved_link(id);
+            w.render_frame(cx);
+            w.click("edit", cx);
+            return_clash_policy(&rx, true, state);
+            return_editor_link(&rx, id, "https://subscription.test/second");
+            w.render_frame(cx);
+            assert!(w.find("clash-reset").visible());
+            assert!(w.try_find("clash-show-rules").is_none());
+            w.click("clash-reset", cx);
+            assert!(w.find("clash-show-rules").visible());
+            w.click("save-edit", cx);
+            let Action::SaveMihomo(v, cfg, _, edit) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(edit.link.is_none() && edit.draft.saved());
+            client.apply_test_save(v, cfg);
+            assert!(client.view().config.clash_defaults.is_empty());
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn diagnostic_urls_strip_paths_and_ipv6_bindings_keep_network_and_port(cx: &mut TestAppContext) {
+    let p = Profile {
+        protocol: Protocol::Mihomo,
+        gateway: "https://subscription.test".into(),
+        options: pagalink_contracts::ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    mount(
+        cx,
+        1080.,
+        800.,
+        Settings {
+            profiles: vec![p],
+            ..Default::default()
+        },
+        |w, client, rx, cx| {
+            w.click("activity", cx);
+            for (address, expected) in [
+                ("http://example.test/foo?fixture=1", "example.test:80"),
+                ("https://[2001:db8::1]/path", "[2001:db8::1]:443"),
+                ("2001:db8::5", "[2001:db8::5]:443"),
+                ("[fd00::1]:8443", "[fd00::1]:8443"),
+            ] {
+                w.click("目标地址", cx);
+                select_all(w, cx);
+                w.input(address, cx);
+                w.click("diagnose", cx);
+                assert_eq!(w.find("目标地址").value(), Some(expected));
+                assert!(w.find("configure").visible());
+                w.click("diagnose-udp", cx);
+                assert_eq!(w.find("目标地址").value(), Some(expected));
+                assert!(w.find("configure").visible());
+                assert!(w.try_find("check-path-udp").is_none());
+                w.click("diagnose-tcp", cx);
+                assert!(w.try_find("check-path-tcp").is_none());
+                assert_eq!(w.find("目标地址").value(), Some(expected));
+            }
+            assert!(rx.is_empty());
+            w.click("layout-dashboard", cx);
+            client.test_saved_link(id);
+            w.click(SharedString::from(format!("go{id}")), cx);
+            w.click(SharedString::from(format!("add-rule{id}")), cx);
+            return_clash_policy(&rx, true, editable_policy());
+            w.render_frame(cx);
+            w.click("域名、IP 地址或网段", cx);
+            w.input("2001:db8:1::9/64", cx);
+            w.click("限定端口（可选）", cx);
+            w.input("8443", cx);
+            w.click("save-rule", cx);
+            assert!(rx.is_empty());
+            w.click("clash-group-1", cx);
+            w.click("save-rule", cx);
+            apply(client, &rx, w, cx);
+            let view = client.view();
+            assert_eq!(
+                view.config.rules[0].kind,
+                RuleKind::ClashGroup(ClashGroupKey::new(
+                    view.profile(id).unwrap().clash_source().unwrap(),
+                    "Work"
+                ))
+            );
+            let routes = client.view().config.manual_routes(id);
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].pattern.to_string(), "2001:db8:1::/64");
+            assert_eq!((routes[0].first, routes[0].last), (8443, 8443));
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
+    cx: &mut TestAppContext,
+) {
+    mount(
+        cx,
+        1080.,
+        1350.,
+        Settings::default(),
+        |w, client, rx, cx| {
+            w.click("first", cx);
+            w.click("VPN 名称", cx);
+            w.input("测试订阅", cx);
+            w.click(Protocol::Mihomo.label(), cx);
+            w.click("subscription-url", cx);
+            w.input("http://example.test/plain", cx);
+            w.click("clash-preview", cx);
+            assert!(w.find("field-error").visible());
+            assert!(rx.is_empty());
+            w.click("aTrust", cx);
+            assert_eq!(w.find("网关地址").value(), Some(""));
+            w.click(Protocol::Mihomo.label(), cx);
+            let url = "https://subscription.example.test/private?key=fixture";
+            w.click("subscription-url", cx);
+            w.input(url, cx);
+            assert_eq!(w.find("subscription-url").value(), Some(url));
+            w.click("save-edit", cx);
+            assert!(rx.is_empty());
+            w.click("clash-preview", cx);
+            return_clash_policy(&rx, false, editable_policy());
+            w.render_frame(cx);
+            w.click("save-edit", cx);
+            let Action::SaveMihomo(version, config, id, edit) = rx.try_recv().unwrap() else {
+                panic!("subscription must be saved separately")
+            };
+            let secret = edit.link.unwrap();
+            let profile = &config.profiles[0];
+            assert!(secret.matches(url.as_bytes()));
+            assert!(!profile.gateway.contains("private"));
+            assert!(profile.username.is_empty());
+            profile.validate_login().unwrap();
+            let original = profile.clone();
+            client.apply_test_save(version, config);
+            client.test_saved_link(id);
+            w.render_frame(cx);
+            w.click("edit-clash-policy", cx);
+            return_clash_policy(&rx, true, editable_policy());
+            return_editor_link(&rx, id, url);
+            w.render_frame(cx);
+            assert_eq!(w.find("subscription-url").value(), Some(url));
+            assert!(w.find("clash-rule-target-0").visible());
+            w.click("save-edit", cx);
+            let Action::SaveMihomo(v, cfg, _, edit) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(edit.link.is_none() && edit.draft.saved());
+            client.apply_test_save(v, cfg);
+            w.render_frame(cx);
+            assert!(original.same_login(client.view().profile(id).unwrap()));
+            let Action::PreviewClash {
+                saved: true,
+                source: None,
+                reply: pending,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected the saved policy without pulling the subscription")
+            };
+            w.click("connect", cx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Start { profile, password:None, .. }) if profile == id)
+            );
+            let mut status = ready_status(id, 17, vec![]);
+            let session = status.id;
+            status.clash = Some(Arc::new(ClashState {
+                catalog: None,
+                mode: ClashMode::Rule,
+                nodes: 7,
+                rules: 3,
+                warning: None,
+                limited: false,
+                groups: vec![ClashGroup {
+                    name: "测速".into(),
+                    selected: Some(0),
+                    members: (0..7).map(|i| format!("测试 {i}")).collect(),
+                }],
+            }));
+            client.test_status(status);
+            w.render_frame(cx);
+            assert!(pending.is_closed());
+            assert_eq!(w.find("clash-group-0").label(), Some("测速 · 测试 0"));
+            w.click("clash-next", cx);
+            w.click("clash-member-6", cx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Clash(s, 17, ClashChoice::Select {group:0,member:6})) if s == session)
+            );
+            w.click("clash-search", cx);
+            w.input("测试 4", cx);
+            assert!(w.try_find("clash-member-6").is_none());
+            w.click("clash-member-4", cx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Clash(s, 17, ClashChoice::Select {group:0,member:4})) if s == session)
+            );
+            w.click("clash-global", cx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Clash(s, 17, ClashChoice::Mode(ClashMode::Global))) if s == session)
+            );
+            w.click("refresh", cx);
+            assert!(matches!(rx.try_recv(),Ok(Action::Refresh(s)) if s == session));
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn clash_editor_requires_an_https_subscription_even_in_a_small_window(cx: &mut TestAppContext) {
+    mount(cx, 860., 600., Settings::default(), |w, _, rx, cx| {
+        w.click("first", cx);
+        w.click("VPN 名称", cx);
+        w.input("订阅", cx);
+        w.click("Clash(Mihomo)", cx);
+        assert!(w.find("subscription-url").visible());
+        assert_eq!(w.find("clash-preview").label(), Some("拉取订阅"));
+        assert!(w.find("save-edit").bounds().bottom() <= px(600.));
+        w.click("subscription-url", cx);
+        w.input("socks5://example.test:1080#test", cx);
+        w.click("clash-preview", cx);
+        assert!(w.find("field-error").visible());
+        w.click("save-edit", cx);
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn mihomo_missing_link_resumes_batch_only_after_its_own_save(cx: &mut TestAppContext) {
+    let p = Profile {
+        protocol: Protocol::Mihomo,
+        alias: "订阅".into(),
+        gateway: "https://subscription.example.test".into(),
+        options: pagalink_contracts::ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let other = Profile {
+        id: Uuid::new_v4(),
+        protocol: Protocol::AnyConnect,
+        alias: "工作".into(),
+        gateway: "https://office.example.test".into(),
+        ..Profile::demo(true)
+    };
+    let config = Settings {
+        profiles: vec![p, other],
+        ..Default::default()
+    };
+    mount(cx, 1080., 1350., config, |w, client, rx, cx| {
+        w.click("all-on", cx);
+        w.click("confirm-batch", cx);
+        w.click("subscription-url", cx);
+        w.input("https://new.example.test/policy", cx);
+        w.click("save-edit", cx);
+        assert!(rx.is_empty());
+        w.click("clash-preview", cx);
+        return_clash_policy(&rx, false, editable_policy());
+        w.render_frame(cx);
+        w.click("save-edit", cx);
+        let Action::SaveMihomo(version, config, id, _) = rx.try_recv().unwrap() else {
+            panic!("missing subscription save")
+        };
+        assert_eq!(config.profiles[0].gateway, "https://new.example.test");
+        assert!(rx.is_empty());
+        client.apply_test_save(version, config);
+        client.test_saved_link(id);
+        w.render_frame(cx);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::Start { profile, password:None, .. }) if profile == id)
+        );
+        assert!(w.find("登录账号").visible());
+        assert!(rx.is_empty());
+    });
 }
 
 #[gpui_kit::test]
@@ -1634,14 +2105,14 @@ fn online_conflicts_are_selectable_and_empty_routes_can_be_maintained(cx: &mut T
         w.click("layout-dashboard", cx);
         w.click(SharedString::from(format!("go{a}")), cx);
         w.click(SharedString::from(format!("add-rule{a}")), cx);
-        w.click("手动 IP 路由", cx);
-        w.click("IPv4 地址或网段", cx);
+        assert!(w.try_find("手动 IP 路由").is_none());
+        w.click("域名、IP 地址或网段", cx);
         w.input("10.1.2.0/24", cx);
         w.click("save-rule", cx);
         apply(client, &rx, w, cx);
         assert_eq!(client.view().config.manual_routes(a).len(), 1);
         w.click(SharedString::from(format!("add-rule{a}")), cx);
-        w.click("域名、子域名或 IPv4 网段", cx);
+        w.click("域名、IP 地址或网段", cx);
         w.input("*.office.test", cx);
         w.click("save-rule", cx);
         apply(client, &rx, w, cx);
@@ -1771,6 +2242,59 @@ fn conflict_pages_search_the_exact_overlap_and_preserve_the_selected_scope(
         assert!(w.find("route-1-23").label().unwrap().contains("备用"));
         assert!(w.try_find("route-0-0").is_none());
         assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn connection_log_filters_actual_paths_and_keeps_history_stable(cx: &mut TestAppContext) {
+    mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
+        let seed = || super::connections::seed(&client.engine);
+        seed();
+        w.click("connection-log", cx);
+        let udp = w.find("log-5");
+        let label = udp.label().unwrap();
+        assert!(label.contains("UDP") && label.contains("已关联"));
+        assert!(
+            w.find("log-5")
+                .label()
+                .unwrap()
+                .contains("自动选择 → 香港 01")
+        );
+        assert!(w.find("log-3").label().unwrap().contains("未命中 VPN"));
+        w.click("log-miss", cx);
+        assert!(w.find("log-3").visible() && w.try_find("log-2").is_none());
+        w.click("log-direct", cx);
+        assert!(w.find("log-3").visible() && w.find("log-2").visible());
+        assert!(w.try_find("log-5").is_none());
+        w.click("log-failed", cx);
+        assert!(w.find("log-1").label().unwrap().contains("REJECT"));
+        assert!(w.try_find("log-3").is_none());
+        w.click("log-all", cx);
+        seed();
+        seed();
+        w.render_frame(cx);
+        w.click("log-next", cx);
+        assert!(w.find("log-5").visible());
+        seed();
+        w.render_frame(cx);
+        assert!(w.find("log-5").visible() && w.try_find("log-10").is_none());
+        w.click("log-latest", cx);
+        assert!(w.find("log-20").visible());
+        w.click("log-search", cx);
+        w.input("香港 domain-suffix", cx);
+        assert!(w.find("log-5").visible() && w.try_find("log-4").is_none());
+        w.click("log-20", cx);
+        seed();
+        w.render_frame(cx);
+        assert!(w.try_find("log-25").is_none());
+        w.click("log-clear", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ClearConnections)));
+        client.engine.connections().clear();
+        w.render_frame(cx);
+        assert!(w.try_find("log-20").is_none());
+        seed();
+        w.render_frame(cx);
+        assert!(w.find("log-30").visible());
     });
 }
 
@@ -1928,7 +2452,7 @@ fn minimum_window_selection_diagnosis_and_preferences(cx: &mut TestAppContext) {
             w,
             cx,
             "目标地址",
-            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432",
+            "请输入 HTTP(S) 链接、域名或 IP 地址，IPv6 指定端口请用 [地址]:端口",
         );
         w.click("目标地址", cx);
         w.input("db.corp.test:5432", cx);
@@ -2168,11 +2692,8 @@ fn saved_routes_are_editable_and_removable_on_the_offline_vpn_only(cx: &mut Test
         );
         assert!(w.try_find("forward").is_none());
         w.click(edit.clone(), cx);
-        assert_eq!(
-            w.find("域名、子域名或 IPv4 网段").value(),
-            Some("*.office.test")
-        );
-        w.click("限定 TCP 端口（可选）", cx);
+        assert_eq!(w.find("域名、IP 地址或网段").value(), Some("*.office.test"));
+        w.click("限定端口（可选）", cx);
         w.input("443", cx);
         w.click("save-rule", cx);
         apply(client, &rx, w, cx);
@@ -3458,7 +3979,7 @@ fn details_filter_updates_immediately_enter_submits_forms_and_error_dismisses(
             w,
             cx,
             "目标地址",
-            "请输入域名或 IPv4 和端口，例如 db.corp.test:5432",
+            "请输入 HTTP(S) 链接、域名或 IP 地址，IPv6 指定端口请用 [地址]:端口",
         );
         w.input("db.corp.test:5432", cx);
         w.press("enter", cx);

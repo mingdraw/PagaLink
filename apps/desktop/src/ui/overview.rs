@@ -620,7 +620,7 @@ impl Dashboard {
                     card(c)
                         .gap(px(10.))
                         .child(title("支持的连接协议", 14., c.ink))
-                        .children(Protocol::SUPPORTED.chunks(3).map(|group| {
+                        .children(Protocol::SUPPORTED.chunks(4).map(|group| {
                             row().gap(px(10.)).children(group.iter().map(|&protocol| {
                                 row()
                                     .min_w_0()
@@ -1587,9 +1587,9 @@ impl Dashboard {
             )
             .child(subtitle(
                 if cfg!(target_os = "macos") {
-                    "各 VPN 的密码、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
+                    "各 VPN 的密码、订阅链接、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
                 } else {
-                    "按登录时的选择保存密码、访问令牌或会话。Tailscale 登录后自动保存设备身份。不会保存验证码或预授权密钥。"
+                    "按登录时的选择保存密码、访问令牌或会话。订阅链接和 Tailscale 设备身份自动保存。不会保存验证码或预授权密钥。"
                 },
                 c,
             ));
@@ -1611,7 +1611,11 @@ impl Dashboard {
                         c,
                         format!("forget{id}"),
                         "trash",
-                        "移除登录凭据",
+                        if p.protocol == Protocol::Mihomo {
+                            "断开并移除订阅链接"
+                        } else {
+                            "移除登录凭据"
+                        },
                         Style::Danger,
                         move |s, _, _| s.send(Action::Forget(id)),
                     ))

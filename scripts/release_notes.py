@@ -14,7 +14,8 @@ REPO = "https://github.com/mingdraw/PagaLink"
 NUMBER = r"(?:0|[1-9][0-9]*)"
 TAG = re.compile(rf"(?:plugin-([a-z0-9]+)-)?v({NUMBER}\.{NUMBER}\.{NUMBER})")
 LABELS = {"atrust": "aTrust", "easyconnect": "EasyConnect", "anyconnect": "AnyConnect",
-          "forticlient": "FortiClient", "tailscale": "Tailscale", "pagagateway": "PagaGateway"}
+          "forticlient": "FortiClient", "tailscale": "Tailscale", "pagagateway": "PagaGateway",
+          "mihomo": "Clash(Mihomo)"}
 VENDOR = {"atrust": "libreatrust-core", "easyconnect": "ec-compat", "tailscale": "tailscale-rs"}
 GROUPS = {"feat": "新增功能", "perf": "体验与性能优化", "fix": "问题修复", "revert": "问题修复"}
 INTERNAL = ("chore", "ci", "build", "docs", "test", "style", "refactor")

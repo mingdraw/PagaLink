@@ -146,6 +146,19 @@ async fn original(policy: &Policy, before_setup: bool) -> Result<Link, &'static 
             .collect(),
         ..Default::default()
     };
+    // Some macOS versions expose the former default resolver only in
+    // the interface-scoped section after a supplemental root is installed.
+    if policy.clash
+        && policy.all_traffic
+        && !link.dns.iter().any(|r| r.matches(""))
+        && let Some((_, scoped)) = dns.split_once("DNS configuration (for scoped queries)")
+    {
+        link.dns.extend(resolvers(scoped).into_iter().filter(|r| {
+            r.matches("")
+                && r.interface.is_some()
+                && r.interface == if r.server.is_ipv4() { v4 } else { v6 }
+        }));
+    }
     let mut lookups = tokio::task::JoinSet::new();
     for (host, port) in policy.endpoints.iter().cloned() {
         let control = policy.controls.contains(&(host.clone(), port));
@@ -284,6 +297,7 @@ async fn original_exits(link: &Link, tunnel: &str) -> bool {
 // this channel on *any* failure also removes stale DNS and IP policy.
 struct Installed {
     name: String,
+    names: Arc<dns::Names>,
     plan: Plan,
     domains: Option<String>,
     fallback: bool,
@@ -303,20 +317,25 @@ impl Installed {
             self.fallback = false;
         }
         let split = Plan::new(policy, link, false)?;
-        let domains = policy.domains();
         if policy.all_traffic && !self.fallback {
             if (self.plan.full || original_exits(link, &self.name).await)
+                && (!policy.clash || link.dns.iter().any(|r| r.matches("")))
                 && let Ok(all) = Plan::new(policy, link, true)
             {
-                match self.apply(stream, all, &domains, recheck).await {
+                match self
+                    .apply(stream, all, &policy.full_domains(), recheck)
+                    .await
+                {
                     Ok(()) if original_exits(link, &self.name).await => return Ok(Status::Full),
                     Ok(()) | Err(ROUTES) => (),
+                    Err(DNS) if policy.clash => (),
                     Err(err) => return Err(err),
                 }
             }
             self.fallback = true;
         }
-        self.apply(stream, split, &domains, recheck).await?;
+        self.apply(stream, split, &policy.domains(), recheck)
+            .await?;
         Ok(if self.fallback {
             Status::Fallback(FALLBACK)
         } else {
@@ -331,8 +350,20 @@ impl Installed {
         recheck: bool,
     ) -> Result<(), &'static str> {
         let changed = self.domains.as_deref() != Some(domains);
-        if changed {
+        let root = domains.starts_with('.');
+        if root && !plan.full {
+            return Err(DNS);
+        }
+        // Bootstrap the synthetic pool and the split suffixes first. Never
+        // request root DNS before the helper acknowledges full capture.
+        if root && self.domains.is_none() {
+            let split = domains.strip_prefix(".\n").unwrap_or_default();
+            update(stream, split).await?;
+            self.domains = Some(split.to_owned());
+        }
+        if changed && !root {
             update(stream, domains).await?;
+            self.names.set_full(false);
             self.domains = Some(domains.to_owned());
         }
         if plan != self.plan {
@@ -343,6 +374,12 @@ impl Installed {
         // Record what the helper accepted before checking the kernel. A
         // failed full-mode check must still withdraw those exact prefixes.
         let previous = std::mem::replace(&mut self.plan, plan);
+        if changed && root {
+            self.names.set_full(true);
+            // Keep the attempted state so fallback always withdraws root DNS.
+            self.domains = Some(domains.to_owned());
+            update(stream, domains).await?;
+        }
         let mut error = ROUTES;
         timeout(Duration::from_secs(4), async {
             loop {
@@ -568,6 +605,7 @@ async fn run_session(
     link.tunnel = NonZeroU32::new(index);
     let mut installed = Installed {
         name,
+        names: repair.names.clone(),
         plan: Plan::default(),
         domains: None,
         fallback: repair.fallback,
@@ -851,6 +889,8 @@ mod tests {
             ..Link::default()
         };
         // Include a specific grant that begins at a full-mode prefix boundary.
+        policy.ranges6.insert("2001:db8::/64".parse().unwrap());
+        policy.ranges6.insert("fd01::/64".parse().unwrap());
         policy
             .ranges
             .insert(([16, 0, 0, 0].into(), [16, 0, 0, 255].into()));
@@ -892,6 +932,7 @@ mod tests {
         policy.all_traffic = true;
         let mut installed = Installed {
             name: "utun7".into(),
+            names: Arc::default(),
             plan: Plan::default(),
             domains: Some(String::new()),
             fallback: false,

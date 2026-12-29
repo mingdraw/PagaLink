@@ -17,6 +17,7 @@ from bundles import pack as pack_bundle, unpack_base
 from targets import desktop_tag, native
 from notices import TAILSCALE_PATCHES, shipping_packages
 from plugins import PLUGINS
+import mihomo
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -59,6 +60,11 @@ def verify_notices(resources, component_build=False):
         directories = Counter(p.parts[0] for p in inventory(z) if p.parts[1:] != ("PACKAGE.txt",))
         if not component_build:
             for row in rows:
+                if row["name"] == "china-operator-ip":
+                    for name in ("LICENSE-MIT", "README.md"):
+                        member = f"china-operator-ip-{row['version']}/{name}"
+                        require(z.read(member) == (ROOT / "adapters/mihomo/core/geoip" / name).read_bytes(),
+                                f"outdated notice {member}")
                 if row["name"] == "netstack-smoltcp":
                     for name in ("LICENSE-MIT", "LICENSE-APACHE", "PAGALINK.md"):
                         member = f"netstack-smoltcp-{row['version']}/{name}"
@@ -77,6 +83,8 @@ def verify_notices(resources, component_build=False):
                     "netstack-smoltcp": "desktop", "gpui": "desktop"}.get(row["name"])
         if expected:
             require(owners == {expected}, f"unexpected linkage for {ident}")
+        if row["name"] in {"go-stdlib", "china-operator-ip"} or row["name"].startswith("go-github.com_metacubex_"):
+            require(owners == {"mihomo"}, f"unexpected Mihomo linkage for {ident}")
     require(len(rows) == len(directories) and components == {"desktop", *PLUGINS},
             "incomplete component inventory")
     # A staged update intentionally contains *older* dependencies of the
@@ -141,7 +149,16 @@ def verify_source():
     config = PurePosixPath("PagaLink/.cargo/config.toml")
     with zipfile.ZipFile(archive) as z:
         names = inventory(z)
-        project = {n for n in names if n.parts[:2] != ("PagaLink", "vendor")}
+        core = PurePosixPath("PagaLink") / mihomo.VENDOR.as_posix()
+        go_vendor = {n for n in names if n.is_relative_to(core)}
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = Path(tmp) / "vendor"
+            mihomo.vendor_sources(generated)
+            files = {core / p.relative_to(generated).as_posix(): p for p in generated.rglob("*") if p.is_file()}
+            require(go_vendor == set(files), "unexpected Go module files")
+            for name, path in files.items():
+                require(z.read(name.as_posix()) == path.read_bytes(), f"inconsistent Go dependency: {name}")
+        project = {n for n in names - go_vendor if n.parts[:2] != ("PagaLink", "vendor")}
         require(project == set(expected) | {config}, "missing or unexpected project files")
         for name, path in expected.items():
             require(z.read(name.as_posix()) == path.read_bytes(), f"source is out of date: {name}")
@@ -150,7 +167,7 @@ def verify_source():
                 "unexpected Cargo replacement rules")
         for path in ("gpui/src/gpui.rs", "gpui-kit/Cargo.toml"):
             require(PurePosixPath("PagaLink/vendor") / path in names, f"missing vendored {path}")
-        vendor = names - project
+        vendor = names - project - go_vendor
         locked = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))["package"]
         expected_checksums = Counter(p.get("checksum") for p in locked if p.get("source"))
         observed = Counter()

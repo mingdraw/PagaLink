@@ -121,7 +121,12 @@ fn append_selectors(
     let mut ranges: HashMap<_, Vec<(u16, u16)>> =
         rules.iter().map(|r| (&r.pattern, Vec::new())).collect();
     for grant in grants.iter() {
-        if let Some(ports) = ranges.get_mut(&grant.pattern) {
+        // A service for just one transport cannot replace a DNS binding
+        // used by the other. The resolved service still needs its own grant.
+        if grant.channel.supports(Transport::Tcp)
+            && grant.channel.supports(Transport::Udp)
+            && let Some(ports) = ranges.get_mut(&grant.pattern)
+        {
             ports.push((grant.first, grant.last));
         }
     }
@@ -153,7 +158,7 @@ fn append_gateway_names(
     let mut native = HashSet::new();
     if !resource.dns_resource.is_empty() {
         for grant in grants.iter() {
-            if grant.channel == Channel::NativeTcp
+            if matches!(grant.channel, Channel::NativeTcp | Channel::NativeBoth)
                 && let Pattern::Exact(host) = &grant.pattern
             {
                 native.insert(host.as_str());
@@ -191,6 +196,8 @@ fn append_gateway_names(
         }
         if grant.first == 1
             && grant.last == u16::MAX
+            && grant.channel.supports(Transport::Tcp)
+            && grant.channel.supports(Transport::Udp)
             && matches!(grant.pattern, Pattern::Exact(_) | Pattern::Subdomains(_))
         {
             names.remove(&grant.pattern);
@@ -308,7 +315,11 @@ pub async fn destination(
     revision: u64,
     target: Target,
 ) -> Result<(Target, Vec<Target>)> {
-    let native = |t: &Target| grants.allows_if(t, |g| g.channel == Channel::NativeTcp);
+    let native = |t: &Target| {
+        grants.allows_if(t, |g| {
+            matches!(g.channel, Channel::NativeTcp | Channel::NativeBoth)
+        })
+    };
     if native(&target) {
         return Ok((target, vec![]));
     }
@@ -325,6 +336,60 @@ pub async fn destination(
     .await?;
     let ip = Target::new(&result.ip.to_string(), target.port)?;
     if !native(&ip) {
+        return Err(Fault::AccessDenied);
+    }
+    Ok((ip, result.required))
+}
+
+/// The native L3 UDP path needs an IPv4 peer. Never hand a business name to
+/// the underlying library's host resolver. Both the name and the resulting
+/// address must be authorized for UDP, including the published node group.
+pub async fn udp_destination(
+    client: &AtrClient,
+    grants: &Grants,
+    cache: &Mutex<Cache>,
+    revision: u64,
+    target: Target,
+) -> Result<(Target, Vec<Target>)> {
+    let allowed = |t: &Target| grants.allows_for(t, Transport::Udp);
+    let route = |t: &Target| match client.route_udp(&t.host, t.port) {
+        RouteDecision::Managed(hit)
+            if client
+                .resource()
+                .is_some_and(|s| s.best_nodes.contains_key(&hit.node_group_id)) =>
+        {
+            Some(hit.node_group_id)
+        }
+        _ => None,
+    };
+    if !allowed(&target) {
+        return Err(Fault::AccessDenied);
+    }
+    let group = route(&target);
+    if let Ok(ip) = target.host.parse::<Ipv4Addr>() {
+        if group.is_none() || !packet::usable(ip) {
+            return Err(Fault::AccessDenied);
+        }
+        return Ok((target, vec![]));
+    }
+    if group.is_none() && !grants.allows_if(&target, Resource::dns_only) {
+        return Err(Fault::AccessDenied);
+    }
+    let result = Cache::resolve(
+        cache,
+        revision,
+        &target,
+        |t| {
+            allowed(t)
+                && (t.host.parse::<Ipv4Addr>().is_err()
+                    || route(t)
+                        .is_some_and(|g| group.as_ref().is_none_or(|expected| expected == &g)))
+        },
+        lookup(client, &target.host),
+    )
+    .await?;
+    let ip = Target::new(&result.ip.to_string(), target.port)?;
+    if !packet::usable(result.ip) || !allowed(&ip) || route(&ip).is_none() {
         return Err(Fault::AccessDenied);
     }
     Ok((ip, result.required))

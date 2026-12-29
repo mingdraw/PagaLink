@@ -142,6 +142,53 @@ pub enum SessionEnd {
 // Preserve the public name and the six original discriminants for IPC 20/21.
 pub use SessionEnd as EasySessionEnd;
 
+/// The subscription URL, redirect target and HTTP response can all contain
+/// secrets. Only fixed categories and numeric status codes leave the plugin.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscriptionFailure {
+    #[error("订阅站点返回 HTTP {0}，{hint}", hint = Self::hint(*.0))]
+    Http(u16),
+    #[error("订阅跳转已停止（HTTP {0}），请使用同一站点和端口的 HTTPS 直达链接")]
+    Redirect(u16),
+    #[error("订阅站点未返回完整的 HTTP 响应头，请稍后重试或更换订阅入口")]
+    NoResponse,
+    #[error("订阅内容传输中断，请检查网络后重新拉取")]
+    Interrupted,
+    #[error("订阅内容超过 8 MiB，请使用精简配置")]
+    TooLarge,
+    #[error("订阅站点返回了空内容，请核对订阅入口和访问权限")]
+    Empty,
+    #[error("订阅站点返回了网页，请复制 Clash 订阅链接并检查站点是否要求登录或验证")]
+    WebPage,
+    #[error("订阅压缩格式不受支持或内容损坏，请使用未压缩或 gzip 格式的订阅")]
+    Encoding,
+}
+
+impl SubscriptionFailure {
+    fn hint(status: u16) -> &'static str {
+        match status {
+            401 | 403 => "请核对订阅权限、订阅开关和客户端类型",
+            404 | 410 => "请在订阅中心核对 Clash 订阅链接是否有效",
+            406 | 415 => "请确认站点支持 Clash 客户端和配置格式",
+            429 => "请求过于频繁，请稍后再试",
+            500..=599 => "订阅服务暂时不可用，请稍后重试或更换订阅入口",
+            _ => "请核对 Clash 订阅入口和访问权限",
+        }
+    }
+
+    pub fn denied(self) -> bool {
+        matches!(self, Self::Http(401 | 403 | 410))
+    }
+
+    fn valid(self) -> bool {
+        match self {
+            Self::Http(status) => (100..=999).contains(&status) && status != 200,
+            Self::Redirect(status) => (300..400).contains(&status),
+            _ => true,
+        }
+    }
+}
+
 /// Contains no upstream error strings, hostnames or authentication data.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Fault {
@@ -161,7 +208,7 @@ pub enum Fault {
     NoResources,
     #[error("该登录方式、资源类型或设备要求暂不支持")]
     Unsupported,
-    #[error("仅支持 IPv4 和域名的 TCP 连接")]
+    #[error("当前连接不支持该地址类型，IPv6 TCP 请使用支持该能力的 Clash(Mihomo) 插件")]
     UnsupportedAddress,
     #[error("此会话或资源版本已失效")]
     Stale,
@@ -347,6 +394,26 @@ pub enum Fault {
     /// IPC 22. Older plugins retain the EasyConnect-specific variant above.
     #[error("{0}")]
     SessionEnded(SessionEnd),
+    #[error("订阅下载失败，请检查 HTTPS 链接、订阅有效期和网络")]
+    SubscriptionDownload,
+    #[error("无法加载 Clash 配置，请检查节点、策略组、规则和引用的资源")]
+    SubscriptionInvalid,
+    #[error("Clash 已按分流规则拒绝此连接")]
+    ClashRejected,
+    #[error("已读取 Clash 配置，但加载引用的规则集、代理集合或地理数据失败")]
+    ClashProvider,
+    #[error("已保存的策略组或节点已更改，请编辑 Clash 配置，重新拉取并选择节点")]
+    ClashChoiceMissing,
+    /// IPC 28. Older peers receive the original subscription failure codes.
+    #[error("{0}")]
+    Subscription(#[from] SubscriptionFailure),
+    /// IPC 29. A route was explicitly pinned to a group that no longer exists.
+    #[error("手动绑定的策略组已失效，请在「资源与路由」中重新选择策略组")]
+    ClashGroupMissing,
+    #[error("缺少可用的节点缓存，请在「编辑分流」中拉取订阅并保存一次")]
+    ClashCacheMissing,
+    #[error("当前 VPN 插件、网关或所选节点不支持 UDP 转发")]
+    UdpUnsupported,
     // Local negotiation errors. Never add these to the frozen v20 fault table.
     #[serde(skip)]
     #[error("主程序与该 VPN 插件没有共同的通信版本，请更换兼容的插件")]

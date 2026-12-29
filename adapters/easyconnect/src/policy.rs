@@ -1,4 +1,4 @@
-//! Translate only resource shapes with known TCP semantics. DNS records never grant a port.
+//! Keep application and L3 protocol scopes. DNS records never grant a port.
 use ec_compat::{
     config::{PortPolicy, parse_port_policy},
     xml::parse_xml,
@@ -17,13 +17,16 @@ pub struct Policy {
     pub hosts: HashMap<String, Ipv4Addr>,
     pub(super) dns_names: HashSet<Pattern>,
     pub(super) scoped_servers: HashMap<Pattern, Vec<Ipv4Addr>>,
-    // When a gateway publishes only named TCP services, its L3 ranges
+    // When a gateway publishes only named services, its L3 ranges
     // constrain DNS answers without making those addresses directly routable.
     pub(super) dns_bounds: Grants,
 }
 pub use pagalink_transport::dns::packet::usable;
 
 fn pattern(text: &str) -> Option<Pattern> {
+    if text.contains(':') {
+        return None;
+    }
     if let Some((a, b)) = text.split_once(['~', '-'])
         && let (Ok(a), Ok(b)) = (a.trim().parse::<Ipv4Addr>(), b.trim().parse::<Ipv4Addr>())
     {
@@ -74,22 +77,41 @@ impl Policy {
             .map_or(self.servers.as_slice(), |(_, servers)| servers.as_slice())
     }
     /// L3 entries supply only destination prefixes. They never supersede an
-    /// explicit TCP policy or turn resolver/portal endpoints into resources.
-    pub fn add_l3(&mut self, entries: &[(String, String)]) -> Result<()> {
-        if self.restricted
-            || self
-                .grants
-                .iter()
-                .any(|r| r.channel == Channel::Userspace && r.pattern.interval().is_some())
-        {
+    /// explicit policy or turn resolver/portal endpoints into resources.
+    pub fn add_l3(&mut self, entries: &[(String, String, String)]) -> Result<()> {
+        if self.restricted {
             return Ok(());
         }
-        let destination = if self.grants.iter().any(|r| r.channel == Channel::Userspace) {
-            &mut self.dns_bounds
-        } else {
-            &mut self.grants
+        // A named service may use the network to check the resolved IP. An
+        // explicit IP ACL for that protocol already supplies its own limit.
+        let scope = |transport| {
+            // A later configuration document cannot widen a DNS bound
+            // already supplied for this protocol by the resources document.
+            if self
+                .dns_bounds
+                .iter()
+                .any(|r| r.channel.supports(transport))
+            {
+                return None;
+            }
+            let mut named = false;
+            for r in self.grants.iter().filter(|r| r.channel.supports(transport)) {
+                if r.pattern.is_ip() {
+                    return None;
+                }
+                named = true;
+            }
+            Some(named)
         };
-        for (hosts, ports) in entries {
+        let tcp = scope(Transport::Tcp);
+        let udp = scope(Transport::Udp);
+        for (hosts, ports, proto) in entries {
+            let (tcp, udp) = match proto.as_str() {
+                "tcp" | "6" => (tcp, None),
+                "udp" | "17" => (None, udp),
+                "" | "all" => (tcp, udp),
+                _ => continue,
+            };
             let Ok(ports) = parse_port_policy(ports) else {
                 continue;
             };
@@ -102,19 +124,38 @@ impl Policy {
                 }) {
                     continue;
                 }
-                add_ports(destination, pattern, &ports, Channel::GatewayRoute)?;
+                for (bound, destination) in
+                    [(false, &mut self.grants), (true, &mut self.dns_bounds)]
+                {
+                    let channel = match (tcp == Some(bound), udp == Some(bound)) {
+                        (true, true) => Channel::GatewayRoute,
+                        (true, false) => Channel::GatewayTcp,
+                        (false, true) => Channel::GatewayUdp,
+                        (false, false) => continue,
+                    };
+                    add_ports(destination, pattern.clone(), &ports, channel)?;
+                }
             }
         }
         Ok(())
     }
     pub fn with_manual(&mut self, routes: &[Resource]) -> Result<()> {
         let grants = self.grants.edit();
-        if grants.is_empty() && !self.restricted {
+        if !self.restricted && !grants.iter().any(|r| r.channel.supports(Transport::Tcp)) {
+            // An existing UDP ACL does not revoke the legacy TCP fallback,
+            // but a manual TCP supplement cannot widen the published UDP ACL.
+            let tcp_only = !grants.is_empty();
             grants.extend(
                 routes
                     .iter()
                     .filter(|r| r.channel == Channel::Manual && r.manual())
-                    .cloned(),
+                    .cloned()
+                    .map(|mut r| {
+                        if tcp_only {
+                            r.channel = Channel::ManualTcp;
+                        }
+                        r
+                    }),
             );
         }
         // A DNS selector permits only the name lookup. Cache::insert and
@@ -141,11 +182,12 @@ impl Policy {
         grants.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
         Ok(())
     }
+    #[cfg(test)]
     pub fn allows(&self, t: &Target) -> bool {
         self.grants.allows(t)
     }
-    pub fn allows_resolution(&self, t: &Target) -> bool {
-        self.allows(t) || self.dns_bounds.allows(t)
+    pub fn allows_resolution(&self, t: &Target, transport: Transport) -> bool {
+        self.grants.allows_for(t, transport) || self.dns_bounds.allows_for(t, transport)
     }
     pub fn from_gateway(
         xml: &[u8],
@@ -162,14 +204,14 @@ impl Policy {
         }
         if config.l3_restricted {
             policy.restricted = true;
-            policy
-                .grants
-                .edit()
-                .retain(|r| r.channel != Channel::GatewayRoute);
+            policy.grants.edit().retain(|r| {
+                !matches!(
+                    r.channel,
+                    Channel::GatewayRoute | Channel::GatewayTcp | Channel::GatewayUdp
+                )
+            });
             policy.dns_bounds.edit().clear();
-        } else if !policy.grants.iter().any(|r| r.pattern.interval().is_some())
-            && policy.dns_bounds.is_empty()
-        {
+        } else if !config.l3_routes.is_empty() {
             policy.add_l3(&config.l3_routes)?;
         }
         Ok(policy)
@@ -261,7 +303,7 @@ impl Policy {
             }
             match node.tag_name().name() {
                 "Route"
-                    if matches!(attr("proto"), "" | "all" | "tcp" | "6")
+                    if matches!(attr("proto"), "" | "all" | "tcp" | "6" | "udp" | "17")
                         && matches!(attr("type"), "" | "include" | "ip" | "l3")
                         && matches!(attr("action"), "" | "include" | "allow") =>
                 {
@@ -282,24 +324,29 @@ impl Policy {
                             format!("{host}/{mask}")
                         },
                         attr("port").to_owned(),
+                        attr("proto").to_owned(),
                     ));
                 }
                 "Rc" => {
                     let proto = attr("proto").to_ascii_lowercase();
                     let kind = attr("type").to_ascii_lowercase();
                     if matches!(kind.as_str(), "l3" | "ip")
-                        && matches!(proto.as_str(), "" | "tcp" | "6" | "all")
+                        && matches!(proto.as_str(), "" | "tcp" | "6" | "udp" | "17" | "all")
                         && (attr("port").is_empty() || proto.is_empty())
                     {
-                        networks.push((attr("host").into(), attr("port").into()));
+                        networks.push((attr("host").into(), attr("port").into(), proto));
                         continue;
                     }
-                    if !matches!(kind.as_str(), "tcp" | "l3" | "1" | "" | "ip")
-                        || !(matches!(proto.as_str(), "tcp" | "6" | "all")
-                            || (proto.is_empty() && kind == "tcp"))
-                    {
+                    if !matches!(kind.as_str(), "tcp" | "udp" | "l3" | "1" | "" | "ip") {
                         continue;
                     }
+                    let channel = match (kind.as_str(), proto.as_str()) {
+                        ("tcp", "udp" | "17") | ("udp", "tcp" | "6") => continue,
+                        ("tcp", "" | "all") | (_, "tcp" | "6") => Channel::UserspaceTcp,
+                        ("udp", "" | "all") | (_, "udp" | "17") => Channel::UserspaceUdp,
+                        (_, "all") => Channel::Userspace,
+                        _ => continue,
+                    };
                     if attr("port").is_empty() {
                         continue;
                     }
@@ -308,7 +355,7 @@ impl Policy {
                         let Some(pattern) = pattern(host) else {
                             continue;
                         };
-                        add_ports(&mut policy.grants, pattern, &ports, Channel::Userspace)?;
+                        add_ports(&mut policy.grants, pattern, &ports, channel)?;
                     }
                 }
                 "Dns" => policy.add_dns(attr("filter"), attr("dnsserver"), attr("data"))?,
@@ -338,18 +385,24 @@ mod tests {
             "<Resource><Rc proto='udp' port='53' host='10.4.0.1'/></Resource>",
         ] {
             let mut p = Policy::parse(doc.as_bytes(), vec![]).unwrap();
-            assert!(p.grants.is_empty());
+            assert!(!p.grants.iter().any(|r| r.channel.supports(Transport::Tcp)));
+            let has_udp = !p.grants.is_empty();
             p.with_manual(std::slice::from_ref(&manual)).unwrap();
             assert!(p.allows(&dst));
+            assert_eq!(p.grants.allows_for(&dst, Transport::Udp), !has_udp);
             assert!(!p.allows(&Target::new("10.1.2.3", 23).unwrap()));
         }
         for doc in [
             "<Resource><Exclude><Route network='10.1.0.0/16'/></Exclude></Resource>",
             "<Resource><Rc action='deny' proto='tcp' port='22' host='10.1.2.3'/></Resource>",
+            "<Resource><Rc action='deny' proto='udp' port='22' host='10.1.2.3'/></Resource>",
+            "<Resource><Rc enabled='0' proto='udp' port='22' host='10.1.2.3'/></Resource>",
+            "<Resource><Route action='deny' network='10.1.0.0/16'/></Resource>",
         ] {
             let mut p = Policy::parse(doc.as_bytes(), vec![]).unwrap();
             p.with_manual(std::slice::from_ref(&manual)).unwrap();
             assert!(!p.allows(&dst));
+            assert!(!p.grants.allows_for(&dst, Transport::Udp));
         }
         let mut p = Policy::parse(
             br#"<Resource><Route network="10.2.3.0" mask="255.255.255.0" port="443"/></Resource>"#,
@@ -361,9 +414,48 @@ mod tests {
         assert!(!p.allows(&Target::new("10.2.3.1", 80).unwrap()));
         assert!(!p.allows(&dst));
         let mut p = Policy::parse(br#"<Resource><Route network="10.2.0.0/16"/><Rc type="ip" proto="tcp" host="10.1.2.3" port="22"/></Resource>"#,vec![]).unwrap();
-        p.add_l3(&[("10.8.0.0/16".into(), "".into())]).unwrap();
-        assert_eq!(p.grants.len(), 1);
+        p.add_l3(&[("10.8.0.0/16".into(), "".into(), "tcp".into())])
+            .unwrap();
+        assert_eq!(
+            p.grants
+                .iter()
+                .filter(|r| r.channel.supports(Transport::Tcp))
+                .count(),
+            1
+        );
         assert!(p.allows(&dst));
+    }
+
+    #[test]
+    fn udp_and_tcp_service_ports_and_dns_bounds_stay_separate() {
+        let mut p = Policy::parse(
+            br#"<Resource>
+            <Rc proto="17" port="443" host="video.test"/>
+            <Rc proto="tcp" port="8443" host="10.1.2.3"/>
+            <Rc type="udp" proto="tcp" port="53" host="other.test"/>
+            <Route network="10.1.0.0/16" proto="udp" port="443"/>
+        </Resource>"#,
+            vec![],
+        )
+        .unwrap();
+        p.add_l3(&[("10.2.0.0/16".into(), "".into(), "all".into())])
+            .unwrap();
+        let udp = Transport::Udp;
+        let named = Target::new("video.test", 443).unwrap();
+        let ip = Target::new("10.1.2.3", 443).unwrap();
+        let tcp = Target::new("10.1.2.3", 8443).unwrap();
+        assert!(p.grants.allows_for(&named, udp));
+        assert!(!p.allows(&named));
+        assert!(!p.grants.allows_for(&ip, udp));
+        assert!(p.allows_resolution(&ip, udp));
+        assert!(!p.allows_resolution(&Target::new("10.2.2.3", 443).unwrap(), udp));
+        assert!(!p.allows_resolution(&ip, Transport::Tcp));
+        assert!(p.allows(&tcp));
+        assert!(!p.allows_resolution(&tcp, udp));
+        assert!(
+            !p.grants
+                .allows_if(&Target::new("other.test", 53).unwrap(), |_| true)
+        );
     }
 
     #[test]
@@ -374,9 +466,9 @@ mod tests {
         let addr = Target::new("10.1.2.3", 5432).unwrap();
         assert!(p.allows(&Target::new("db.test", 5432).unwrap()));
         assert!(!p.allows(&addr));
-        assert!(p.allows_resolution(&addr));
-        assert!(!p.allows_resolution(&Target::new("10.1.3.3", 5432).unwrap()));
-        assert!(!p.allows_resolution(&Target::new("10.1.2.3", 22).unwrap()));
+        assert!(p.allows_resolution(&addr, Transport::Tcp));
+        assert!(!p.allows_resolution(&Target::new("10.1.3.3", 5432).unwrap(), Transport::Tcp));
+        assert!(!p.allows_resolution(&Target::new("10.1.2.3", 22).unwrap(), Transport::Tcp));
         assert_eq!(p.servers, [Ipv4Addr::new(10, 1, 2, 53)]);
         let cfg = ec_compat::config::parse_gateway_configuration(br#"<Conf><L3VPN iptunRoute="10.1.2.0/24"><Exclude><Routes><Route ip="10.1.2.3"/></Routes></Exclude></L3VPN></Conf>"#).unwrap();
         let mut restricted = Policy::from_gateway(b"<Resource/>", cfg).unwrap();
@@ -388,7 +480,7 @@ mod tests {
                 channel: Channel::Manual,
             }])
             .unwrap();
-        assert!(!restricted.allows_resolution(&addr));
+        assert!(!restricted.allows_resolution(&addr, Transport::Tcp));
     }
 
     #[test]
@@ -427,7 +519,7 @@ mod tests {
             assert_eq!(p.grants.len(), 1);
             assert_eq!(p.grants[0].channel, channel);
             assert!(p.allows(&Target::new("db.office.test", 443).unwrap()));
-            assert!(!p.allows_resolution(&Target::new("10.1.0.1", 443).unwrap()));
+            assert!(!p.allows_resolution(&Target::new("10.1.0.1", 443).unwrap(), Transport::Tcp));
         }
     }
 

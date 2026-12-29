@@ -1,0 +1,23 @@
+[package]
+name = "pagalink-mihomo"
+version = "0.1.7"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagalink-contracts.workspace = true
+pagalink-transport.workspace = true
+pagalink-vpn-net.workspace = true
+pagalink-gateway-tls.workspace = true
+async-trait.workspace = true
+flate2 = "1"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"

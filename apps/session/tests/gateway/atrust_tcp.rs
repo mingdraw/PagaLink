@@ -4,6 +4,8 @@ use super::*;
 use tokio::{io::AsyncReadExt, net::TcpStream};
 use tokio_rustls::server::TlsStream;
 
+#[path = "atrust_udp.rs"]
+mod datagrams;
 #[path = "atrust_nodes.rs"]
 mod node_review;
 

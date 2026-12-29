@@ -9,8 +9,7 @@ int main(void) {
     if (!read_all(STDIN_FILENO, header, sizeof header)) return 1;
     uint32_t op = ntohl(header[0]), n4 = ntohl(header[1]), n6 = ntohl(header[2]);
     bool full = op == UINT32_MAX - 2;
-    if ((!full && op != UINT32_MAX - 1) || n4 > MAX_ROUTES || n6 > MAX_ROUTES6
-        || (!full && n6)) return 1;
+    if ((!full && op != UINT32_MAX - 1) || n4 > MAX_ROUTES || n6 > MAX_ROUTES6) return 1;
     uint8_t data[MAX_ROUTES * PREFIX_SIZE + MAX_ROUTES6 * PREFIX6_SIZE], extra;
     if (!read_all(STDIN_FILENO, data, n4 * PREFIX_SIZE + n6 * PREFIX6_SIZE)
         || read(STDIN_FILENO, &extra, 1) != 0) return 1;

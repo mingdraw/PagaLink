@@ -1,4 +1,6 @@
 use crate::{Passwords, SystemVault, Vault};
+mod clash;
+use clash::StagedSubscription;
 use pagalink_contracts::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -17,6 +19,11 @@ pub(crate) const TERMINAL_VERSION: i64 = 6;
 const NODE_POLICY_VERSION: i64 = 7;
 const IDLE_TARGET_VERSION: i64 = 8;
 const PLUGIN_OPTIONS_VERSION: i64 = 9;
+const MIHOMO_VERSION: i64 = 10;
+const BINDINGS_VERSION: i64 = 12;
+const POLICY_VERSION: i64 = 13;
+const EXTENDED_POLICY_VERSION: i64 = 14;
+const CLASH_CACHE_VERSION: i64 = 15;
 
 // Keep the target in the profile's existing row, outside of the login
 // profile sent to the session process. Older rows have no opt-in.
@@ -26,6 +33,8 @@ struct StoredProfile {
     profile: Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_target: Option<IdleTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clash_defaults: Option<wire::ClashDefaults>,
 }
 
 pub fn data_directory() -> Result<PathBuf> {
@@ -211,6 +220,7 @@ impl Store {
             let credential = Uuid::parse_str(&key).map_err(|_| Fault::Storage)?;
             if self.password_key(profile) == Some(credential)
                 || Self::session_key(&self.db, profile)? == Some(credential)
+                || Self::policy_key(&self.db, profile)? == Some(credential)
             {
                 return Err(Fault::Storage);
             }
@@ -271,7 +281,17 @@ impl Store {
     fn read_settings(db: &Connection) -> Result<Settings> {
         let mut profiles = Vec::new();
         let mut idle_targets = HashMap::new();
+        let mut clash_defaults = HashMap::new();
         for row in rows::<StoredProfile>(db, "SELECT value FROM profiles ORDER BY position")? {
+            if let Some(defaults) = row.clash_defaults {
+                if row.profile.protocol != Protocol::Mihomo
+                    || !defaults.valid()
+                    || defaults.is_empty()
+                {
+                    return Err(Fault::Storage);
+                }
+                clash_defaults.insert(row.profile.id, defaults);
+            }
             if let Some(idle) = row.idle_target {
                 if !idle.target.valid_idle_target(&row.profile) {
                     return Err(Fault::Storage);
@@ -294,6 +314,7 @@ impl Store {
         Ok(Settings {
             profiles,
             idle_targets,
+            clash_defaults,
             entries,
             rules,
             appearance,
@@ -358,16 +379,27 @@ impl Store {
     }
     /// Trust changes also require the user to provide the password again.
     pub fn save(&mut self, next: &Settings) -> Result<()> {
-        self.save_settings(next, None, Weak::new())
+        self.save_settings(next, None, Weak::new(), None)
     }
     /// Share a successfully committed snapshot while the desktop holds it.
     pub fn save_shared(&mut self, next: &Arc<Settings>) -> Result<()> {
-        self.save_settings(next, None, Arc::downgrade(next))
+        self.save_settings(next, None, Arc::downgrade(next), None)
+    }
+    /// Journal a fresh vault slot before writing a subscription. The
+    /// settings transaction publishes it and retires the previous slot together.
+    /// On error or process exit cleanup can only delete the unpublished slot.
+    pub fn save_subscription(
+        &mut self,
+        next: &Arc<Settings>,
+        id: Uuid,
+        link: &Secret,
+    ) -> Result<()> {
+        self.write_mihomo(next, id, Some(link), None, None)
     }
     /// Only the certificate approved in the current login may retain its
     /// password. Ordinary profile edits and pin changes still revoke it.
     pub fn save_confirmed_certificate(&mut self, next: &Settings, id: Uuid) -> Result<()> {
-        self.save_settings(next, Some(id), Weak::new())
+        self.save_settings(next, Some(id), Weak::new(), None)
     }
     fn insert_rule(tx: &rusqlite::Transaction<'_>, rule: &Rule) -> Result<()> {
         tx.execute(
@@ -387,6 +419,7 @@ impl Store {
     ) -> Result<bool> {
         if old.profiles != next.profiles
             || old.idle_targets != next.idle_targets
+            || old.clash_defaults != next.clash_defaults
             || old.entries != next.entries
         {
             return Ok(false);
@@ -419,8 +452,10 @@ impl Store {
         next: &Settings,
         confirmed: Option<Uuid>,
         shared: Weak<Settings>,
+        staged: Option<StagedSubscription>,
     ) -> Result<()> {
         next.validate_idle_targets()?;
+        next.validate_clash_defaults()?;
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -428,11 +463,10 @@ impl Store {
         let data_version: i64 = tx
             .pragma_query_value(None, "data_version", |r| r.get(0))
             .map_err(store_error)?;
-        if tx
+        let current_version = tx
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-            .map_err(store_error)?
-            > PLUGIN_OPTIONS_VERSION
-        {
+            .map_err(store_error)?;
+        if current_version > CLASH_CACHE_VERSION {
             return Err(Fault::NewerDatabase);
         }
         // total_changes covers writes through this connection; data_version
@@ -447,6 +481,15 @@ impl Store {
         } else {
             Arc::new(Self::read_settings(&tx)?)
         };
+        let subscription = staged.as_ref().and_then(|s| s.link.map(|key| (s.id, key)));
+        if let Some((id, _)) = subscription
+            && previous
+                .profiles
+                .iter()
+                .any(|old| old.id == id && next.profiles.iter().any(|p| p.same_identity(old)))
+        {
+            return Err(Fault::Stale);
+        }
         if let Some(id) = confirmed {
             let old = previous
                 .profiles
@@ -485,8 +528,68 @@ impl Store {
                 expired.push((old.id, retire_password));
             }
         }
+        for &id in &retired {
+            Self::retire_policy(&tx, id)?;
+        }
+        let extended = staged.as_ref().is_some_and(|s| s.extended);
+        if let Some(StagedSubscription {
+            id,
+            link,
+            policy: Some(policy),
+            ..
+        }) = staged
+        {
+            if link.is_none()
+                && (retired.contains(&id)
+                    || !passwords.contains_key(&id)
+                    || !previous
+                        .profiles
+                        .iter()
+                        .any(|old| old.id == id && next.profiles.iter().any(|p| p.same_login(old))))
+            {
+                return Err(Fault::Stale);
+            }
+            Self::publish_policy(&tx, id, policy)?;
+        }
         // Prevent older versions from silently dropping security-sensitive options.
-        let version = if next.profiles.iter().any(|p| {
+        let version = if tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM clash_runtime)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(store_error)?
+        {
+            CLASH_CACHE_VERSION
+        } else if extended
+            || next
+                .rules
+                .iter()
+                .any(|r| matches!(r.kind, RuleKind::ClashGroup(_)))
+        {
+            EXTENDED_POLICY_VERSION
+        } else if tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM clash_policies)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(store_error)?
+        {
+            // Policies are encrypted. Keep the extended format guard while
+            // any remain, without reading the user's vault on ordinary saves.
+            current_version.max(POLICY_VERSION)
+        } else if !next.clash_defaults.is_empty()
+            || next
+                .entries
+                .iter()
+                .any(|e| matches!(&e.kind, EntryKind::Forward {target, ..} if target.is_ipv6()))
+            || next.rules.iter().any(|r| {
+                r.kind == RuleKind::SupplementalBinding
+                    || matches!(r.pattern, Pattern::Network6(_))
+                    || (r.kind == RuleKind::Explicit && r.pattern.is_ip())
+            })
+        {
+            BINDINGS_VERSION
+        } else if next.profiles.iter().any(|p| p.protocol == Protocol::Mihomo) {
+            MIHOMO_VERSION
+        } else if next.profiles.iter().any(|p| {
             !p.protocol.is_demo() && !matches!(p.protocol, Protocol::ATrust | Protocol::EasyConnect)
         }) {
             PLUGIN_OPTIONS_VERSION
@@ -534,6 +637,7 @@ impl Store {
                         json(&StoredProfile {
                             profile: p.clone(),
                             idle_target: next.idle_targets.get(&p.id).cloned(),
+                            clash_defaults: next.clash_defaults.get(&p.id).cloned(),
                         })?,
                         passwords
                             .get(&p.id)
@@ -575,6 +679,20 @@ impl Store {
                 Self::retire(&tx, id, key)?;
             }
         }
+        if let Some((id, key)) = subscription {
+            let params = params![id.to_string(), key.to_string()];
+            if tx
+                .execute(
+                    "UPDATE profiles SET credential=?2 WHERE id=?1 AND credential IS NULL",
+                    params,
+                )
+                .map_err(store_error)?
+                != 1
+            {
+                return Err(Fault::Storage);
+            }
+            Self::unretire(&tx, id, key)?;
+        }
         drop(passwords);
         {
             let mut refs = self.passwords.refs.write().unwrap();
@@ -585,6 +703,9 @@ impl Store {
             }
             for id in retired {
                 refs.remove(&id);
+            }
+            if let Some((id, key)) = subscription {
+                refs.insert(id, key);
             }
         }
         self.retry_cleanup();
@@ -597,11 +718,11 @@ impl Store {
     }
     pub fn remember(&mut self, id: Uuid, password: &Secret) -> Result<()> {
         if password.expose().is_empty()
-            || !self
-                .load()?
-                .profiles
-                .iter()
-                .any(|p| p.id == id && !p.protocol.is_demo() && p.protocol != Protocol::Tailscale)
+            || !self.load()?.profiles.iter().any(|p| {
+                p.id == id
+                    && !p.protocol.is_demo()
+                    && !matches!(p.protocol, Protocol::Tailscale | Protocol::Mihomo)
+            })
         {
             return Err(Fault::InvalidProfile);
         }
@@ -754,6 +875,7 @@ impl Store {
         }
         if let Some(key) = key {
             Self::retire(&tx, id, key)?;
+            Self::retire_policy(&tx, id)?;
             if tx
                 .execute(
                     "UPDATE profiles SET credential=NULL WHERE id=?1 AND credential=?2",
@@ -785,12 +907,14 @@ fn migrate(db: &mut Connection) -> Result<()> {
     let version = db
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .map_err(store_error)?;
-    if version > PLUGIN_OPTIONS_VERSION {
+    if version > CLASH_CACHE_VERSION {
         return Err(Fault::NewerDatabase);
     }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")
         .map_err(store_error)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS saved_sessions(id TEXT PRIMARY KEY,credential TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS clash_policies(id TEXT PRIMARY KEY,credential TEXT NOT NULL UNIQUE,payload BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS clash_runtime(id TEXT PRIMARY KEY REFERENCES clash_policies(id) ON DELETE CASCADE,payload BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS terminal_only(
             id TEXT PRIMARY KEY REFERENCES saved_sessions(id) ON DELETE CASCADE);")
         .map_err(store_error)?;
@@ -819,6 +943,23 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 "ALTER TABLE preferences ADD COLUMN check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1));"
             ).map_err(store_error)?;
         }
+        if version < BINDINGS_VERSION {
+            // Keep IDs, port limits and row order. Imported bindings continue
+            // to supply missing routes without winning cross-VPN conflicts.
+            let tx = db.transaction().map_err(store_error)?;
+            let changed = tx
+                .execute(
+                    "UPDATE rules SET value=json_set(value, '$.kind', 'SupplementalBinding')
+                 WHERE json_extract(value, '$.kind') = 'Manual'",
+                    [],
+                )
+                .map_err(store_error)?;
+            if changed != 0 {
+                tx.pragma_update(None, "user_version", BINDINGS_VERSION)
+                    .map_err(store_error)?;
+            }
+            tx.commit().map_err(store_error)?;
+        }
         return Ok(());
     }
     let tx = db.transaction().map_err(store_error)?;
@@ -840,6 +981,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod policy;
     #[derive(Default)]
     struct Memory(RwLock<HashMap<(Uuid, Uuid), String>>, RwLock<Option<Uuid>>);
     impl Vault for Memory {
@@ -866,6 +1008,81 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn subscription_replacement_is_atomic_and_only_the_vault_sees_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Memory::default());
+        let mut store = Store::with_vault(dir.path(), vault.clone()).unwrap();
+        let profile = Profile {
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..Profile::demo(false)
+        };
+        let id = profile.id;
+        let mut config = Arc::new(Settings {
+            profiles: vec![profile],
+            ..Default::default()
+        });
+        let first = Secret::new("https://subscription.test/private?key=first");
+        let second = Secret::new("https://subscription.test/private?key=second");
+        store.save_subscription(&config, id, &first).unwrap();
+        let old = store.password_key(id);
+        let version: i64 = store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIHOMO_VERSION);
+        let persisted: String = store
+            .db
+            .query_row("SELECT value FROM profiles", [], |r| r.get(0))
+            .unwrap();
+        assert!(!persisted.contains("private") && !persisted.contains("first"));
+        assert_eq!(
+            store.save_subscription(&config, id, &second),
+            Err(Fault::Stale)
+        );
+        Arc::make_mut(&mut config).profiles[0].alias = "Renamed".to_string();
+        store.save_shared(&config).unwrap();
+        assert_eq!(store.password_key(id), old);
+        let previous = config.clone();
+        Arc::make_mut(&mut config).profiles[0].options = ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        };
+        store.db.execute_batch("CREATE TRIGGER fail_save BEFORE INSERT ON profiles BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        assert_eq!(
+            store.save_subscription(&config, id, &second),
+            Err(Fault::Storage)
+        );
+        assert_eq!(store.load().unwrap(), *previous);
+        assert_eq!(store.password_key(id), old);
+        assert!(
+            store
+                .passwords()
+                .get(id)
+                .unwrap()
+                .matches(first.expose().as_bytes())
+        );
+        assert_eq!(vault.0.read().unwrap().len(), 1);
+        store.db.execute_batch("DROP TRIGGER fail_save;").unwrap();
+        store.save_subscription(&config, id, &second).unwrap();
+        assert_ne!(store.password_key(id), old);
+        assert_eq!(vault.0.read().unwrap().len(), 1);
+        drop(store);
+        let mut store = Store::with_vault(dir.path(), vault.clone()).unwrap();
+        assert!(
+            store
+                .passwords()
+                .get(id)
+                .unwrap()
+                .matches(second.expose().as_bytes())
+        );
+        store.forget(id).unwrap();
+        assert!(vault.0.read().unwrap().is_empty());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn old_atrust_credentials_and_terminal_survive_shared_vault_upgrade_and_reopen() {
@@ -1121,7 +1338,7 @@ mod tests {
         assert_eq!(db.save_shared(&cfg), Err(Fault::Stale));
         assert!(db.load().unwrap().rules.is_empty());
         other
-            .pragma_update(None, "user_version", PLUGIN_OPTIONS_VERSION + 1)
+            .pragma_update(None, "user_version", CLASH_CACHE_VERSION + 1)
             .unwrap();
         assert_eq!(db.save_shared(&cfg), Err(Fault::NewerDatabase));
     }
@@ -2007,6 +2224,206 @@ mod tests {
         assert_eq!(vault.0.read().unwrap().len(), 1);
         db.forget(b).unwrap();
         assert!(vault.0.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mihomo_choices_prefixes_and_mappings_reopen_without_exposing_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Memory::default());
+        let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
+        let mut store = open();
+        let profile = Profile {
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..Profile::demo(false)
+        };
+        let id = profile.id;
+        let mut cfg = Settings {
+            profiles: vec![profile],
+            clash_defaults: [(
+                id,
+                wire::ClashDefaults {
+                    mode: Some(wire::ClashMode::Global),
+                    choices: [("a".repeat(64), "b".repeat(64))].into(),
+                },
+            )]
+            .into(),
+            rules: vec![Rule {
+                id: Uuid::new_v4(),
+                profile: id,
+                kind: RuleKind::Explicit,
+                pattern: Pattern::parse("fd02:1234::1/64").unwrap(),
+                port: Some(8443),
+            }],
+            entries: vec![Entry::forward(
+                id,
+                22001,
+                Target::mapping("[2001:db8::1]:443").unwrap(),
+            )],
+            ..Default::default()
+        };
+        cfg.entries[0].enabled = true;
+        let link = Secret::new("https://subscription.test/private?source=fixture");
+        store
+            .save_subscription(&Arc::new(cfg.clone()), id, &link)
+            .unwrap();
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            BINDINGS_VERSION
+        );
+        let row: String = store
+            .db
+            .query_row("SELECT value FROM profiles", [], |r| r.get(0))
+            .unwrap();
+        assert!(!row.contains("private") && row.contains(&"b".repeat(64)));
+        let mut invalid = cfg.clone();
+        invalid
+            .clash_defaults
+            .get_mut(&id)
+            .unwrap()
+            .choices
+            .insert("Group".into(), "Node".into());
+        assert_eq!(store.save(&invalid), Err(Fault::InvalidProfile));
+        drop(store);
+        let store = open();
+        let saved = store.load().unwrap();
+        assert_eq!(saved, cfg);
+        let routes = saved.manual_routes(id);
+        assert_eq!(routes.len(), 2);
+        assert!(routes[0].allows(&Target::new("fd02:1234::42", 8443).unwrap()));
+        assert!(!routes[0].allows(&Target::new("fd02:1234::42", 80).unwrap()));
+        assert!(routes[1].allows(&Target::new("2001:db8::1", 443).unwrap()));
+        assert!(!routes[1].allows(&Target::new("2001:db8::2", 443).unwrap()));
+        assert!(
+            store
+                .passwords()
+                .get(id)
+                .unwrap()
+                .matches(link.expose().as_bytes())
+        );
+    }
+
+    #[test]
+    fn group_binding_round_trip_is_source_scoped_and_versioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let mut db = open();
+        let source = Uuid::new_v4();
+        let p = Profile {
+            protocol: Protocol::Mihomo,
+            options: ConnectionOptions::Mihomo {
+                subscription: source,
+            },
+            gateway: "https://subscription.test".into(),
+            ..Profile::demo(false)
+        };
+        let key = wire::ClashGroupKey::new(source, "PrivateGroup");
+        assert_ne!(
+            key,
+            wire::ClashGroupKey::new(Uuid::new_v4(), "PrivateGroup")
+        );
+        let mut settings = Settings {
+            rules: vec![Rule {
+                id: Uuid::new_v4(),
+                profile: p.id,
+                kind: RuleKind::ClashGroup(key),
+                pattern: Pattern::parse("*.example.test").unwrap(),
+                port: Some(8443),
+            }],
+            profiles: vec![p],
+            ..Default::default()
+        };
+        db.save(&settings).unwrap();
+        let version = |db: &Store| {
+            db.db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version(&db), EXTENDED_POLICY_VERSION);
+        let row: String = db
+            .db
+            .query_row("SELECT value FROM rules", [], |r| r.get(0))
+            .unwrap();
+        assert!(!row.contains("PrivateGroup"));
+        drop(db);
+        let mut db = open();
+        assert_eq!(db.load().unwrap(), settings);
+        let mut invalid = settings.clone();
+        invalid.profiles[0] = Profile {
+            id: settings.profiles[0].id,
+            ..Profile::demo(true)
+        };
+        assert_eq!(db.save(&invalid), Err(Fault::InvalidProfile));
+        assert_eq!(db.load().unwrap(), settings);
+        settings.rules.clear();
+        db.save(&settings).unwrap();
+        assert_eq!(version(&db), MIHOMO_VERSION);
+    }
+
+    #[test]
+    fn old_ip_bindings_migrate_atomically_and_retain_port_order_and_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default()));
+        let mut store = open().unwrap();
+        let mut cfg = Settings::default();
+        for _ in 0..2 {
+            let mut p = Profile::demo(false);
+            p.gateway = "https://vpn.test".into();
+            p.protocol = Protocol::EasyConnect;
+            cfg.rules.push(Rule {
+                id: Uuid::new_v4(),
+                profile: p.id,
+                kind: RuleKind::SupplementalBinding,
+                port: Some(8443),
+                pattern: Pattern::parse("10.1.2.0/24").unwrap(),
+            });
+            cfg.profiles.push(p);
+        }
+        store.save(&cfg).unwrap();
+        store
+            .db
+            .execute_batch(
+                "UPDATE rules SET value=json_set(value, '$.kind', 'Manual');
+            PRAGMA user_version=3;
+            CREATE TRIGGER fail_migrate BEFORE UPDATE ON rules WHEN old.rowid = 2
+            BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )
+            .unwrap();
+        drop(store);
+        assert!(matches!(open(), Err(Fault::Storage)));
+        let db = Connection::open(dir.path().join("config.sqlite")).unwrap();
+        let count = || {
+            db.query_row(
+                "SELECT count(*) FROM rules WHERE json_extract(value, '$.kind')='Manual'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let version = || {
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!((count(), version()), (2, 3));
+        db.execute_batch("DROP TRIGGER fail_migrate").unwrap();
+        for _ in 0..2 {
+            let store = open().unwrap();
+            let got = store.load().unwrap();
+            assert_eq!((count(), version()), (0, BINDINGS_VERSION));
+            assert_eq!(got, cfg);
+            for r in &got.rules {
+                assert!(r.kind.is_binding());
+                let routes = got.manual_routes(r.profile);
+                assert_eq!(routes.len(), 1);
+                assert_eq!((routes[0].first, routes[0].last), (8443, 8443));
+            }
+        }
     }
 
     #[test]

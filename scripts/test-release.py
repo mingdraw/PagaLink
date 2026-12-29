@@ -225,7 +225,8 @@ class Releases(unittest.TestCase):
         for target in TARGETS:
             with patch.object(archives, "RESOURCES", ()):
                 base = expected_files(target)
-            self.assertEqual(len(base), {"macos": 29, "linux": 26, "windows": 25}[target.os])
+            self.assertEqual(len(base), {"macos": 30, "linux": 27, "windows": 26}[target.os])
+            self.assertIn(("Contents/MacOS/" if target.mac else "") + "pagalink-session-mihomo" + target.suffix, base)
             with patch.object(archives, "RESOURCES", (name,)):
                 prefix = "Contents/Resources/" if target.mac else "Resources/"
                 self.assertEqual(expected_files(target), base | {prefix + name})

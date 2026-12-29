@@ -16,3 +16,4 @@ postcard.workspace = true
 tokio.workspace = true
 subtle.workspace = true
 semver = "1"
+sha2 = "0.10"

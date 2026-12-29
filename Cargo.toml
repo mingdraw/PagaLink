@@ -27,6 +27,7 @@ pagalink-forticlient = { path = "adapters/forticlient" }
 pagalink-anyconnect = { path = "adapters/anyconnect" }
 pagalink-tailscale = { path = "adapters/tailscale" }
 pagalink-pagagateway = { path = "adapters/pagagateway" }
+pagalink-mihomo = { path = "adapters/mihomo" }
 pagalink-fixtures = { path = "tests/fixtures" }
 pagalink-core = { path = "crates/core" }
 pagalink-underlay = { path = "crates/underlay" }

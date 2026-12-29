@@ -9,7 +9,10 @@ pub use pagalink_transport::egress::{Resolver, resolvers, virtual_ip};
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 2);
@@ -17,6 +20,7 @@ pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 2);
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     pub all_traffic: bool,
+    pub clash: bool,
     exact: BTreeSet<String>,
     suffix: BTreeSet<String>,
     gateways: BTreeSet<String>,
@@ -24,6 +28,7 @@ pub struct Policy {
     pub controls: BTreeSet<(String, u16)>,
     pub local: LocalNetworks,
     pub ranges: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
+    pub ranges6: BTreeSet<ipnet::Ipv6Net>,
     pub collision: bool,
 }
 
@@ -43,7 +48,12 @@ impl Policy {
             {
                 policy.local = local.clone();
             }
-            if let Ok(address) = p.endpoint() {
+            // The subscriber and Mihomo bind their own outbound sockets.
+            // Never make a subscription URL a machine-wide bypass for another
+            // VPN's hostname or IP, even if the TCP port also matches.
+            if p.protocol != Protocol::Mihomo
+                && let Ok(address) = p.endpoint()
+            {
                 policy.gateways.insert(address.host.clone());
                 if sessions.get(&p.id).is_some_and(|s| s.phase.active()) {
                     if let Ok(ip) = address.host.parse() {
@@ -62,11 +72,12 @@ impl Policy {
                     policy.endpoints.insert(endpoint);
                 }
             }
-            if let Some(snapshot) = sessions
+            if let Some(session) = sessions
                 .get(&p.id)
                 .filter(|s| matches!(s.phase, Phase::Ready | Phase::Preparing))
-                .and_then(|s| s.snapshot.as_ref())
+                && let Some(snapshot) = &session.snapshot
             {
+                policy.clash |= p.protocol == Protocol::Mihomo && session.clash.is_some();
                 for resource in snapshot.resources.iter() {
                     policy.add_resource(p.protocol, &resource.pattern);
                 }
@@ -76,7 +87,7 @@ impl Policy {
         // preference alone never claims an IP; manual IP grants come from
         // the live session snapshot, including active fixed mappings.
         for rule in &settings.rules {
-            if matches!(rule.kind, RuleKind::Explicit | RuleKind::Confirmed) {
+            if rule.kind.is_explicit() || rule.kind == RuleKind::Confirmed {
                 policy.add(&rule.pattern);
             }
         }
@@ -110,6 +121,9 @@ impl Policy {
             return;
         }
         match rule {
+            Pattern::Network6(net) => {
+                self.ranges6.insert(*net);
+            }
             Pattern::Exact(name) if name.parse::<IpAddr>().is_err() => {
                 self.exact.insert(name.clone());
             }
@@ -129,6 +143,16 @@ impl Policy {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    /// The helper only accepts this marker after acknowledging a full plan.
+    /// Explicit domains stay installed alongside it, including enterprise DNS.
+    pub fn full_domains(&self) -> String {
+        let mut domains = self.domains();
+        if self.all_traffic && self.clash {
+            let prefix = if domains.is_empty() { "." } else { ".\n" };
+            domains.insert_str(0, prefix);
+        }
+        domains
+    }
     fn suffix_match(&self, name: &str) -> bool {
         name.match_indices('.')
             .any(|(n, _)| self.suffix.contains(&name[n + 1..]))
@@ -141,17 +165,19 @@ impl Policy {
     }
 }
 
-/// Check only our supplemental resolver. The system may have other VPNs
-/// using the same suffix. A resolver without a match domain is never ours.
+/// A default resolver is permitted only for the requested full Clash plan.
+/// Never accept a mixed resolver containing another DNS server.
 pub fn installed(config: &str, domains: &str) -> bool {
     let mut expected = domains.lines().collect::<BTreeSet<_>>();
     let global = config
         .split("DNS configuration (for scoped queries)")
         .next()
         .unwrap_or_default();
+    let mut saw_default = false;
     for block in global.split("resolver #").skip(1) {
         let mut domain = None;
         let mut ours = false;
+        let mut other = false;
         for line in block.lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -159,13 +185,20 @@ pub fn installed(config: &str, domains: &str) -> bool {
             let key = key.trim();
             if key == "domain" {
                 domain = Some(value.trim().trim_end_matches('.'));
-            } else if key.starts_with("nameserver[") && value.trim() == "198.19.0.2" {
-                ours = true;
+            } else if key.starts_with("nameserver[") {
+                ours |= value.trim() == "198.19.0.2";
+                other |= value.trim() != "198.19.0.2";
             }
         }
-        if ours && !domain.is_some_and(|d| !d.is_empty() && expected.remove(d)) {
+        let root = domain.unwrap_or_default().is_empty();
+        if ours
+            && (other
+                || (root && saw_default)
+                || !expected.remove(if root { "." } else { domain.unwrap() }))
+        {
             return false;
         }
+        saw_default |= root && (ours || other);
     }
     expected.is_empty()
 }
@@ -192,10 +225,30 @@ struct Index {
 }
 
 #[derive(Default)]
-pub struct Names(Mutex<Index>);
+pub struct Names {
+    index: Mutex<Index>,
+    // The user's preference is not proof that the full plan was installed.
+    // A failed check or a split fallback must also retire cached default names.
+    full: AtomicBool,
+}
 impl Names {
+    pub fn set_full(&self, enabled: bool) {
+        self.full.store(enabled, Ordering::Release);
+    }
+    pub fn managed(&self, policy: &Policy, name: &str) -> bool {
+        policy.matches(name)
+            || (policy.all_traffic
+                && policy.clash
+                && self.full.load(Ordering::Acquire)
+                && name.contains('.')
+                && !name.contains('_')
+                && ![".local", ".localhost", ".arpa"]
+                    .iter()
+                    .any(|s| name.ends_with(s))
+                && !policy.is_gateway(name))
+    }
     fn assign(&self, name: &str) -> Option<Ipv4Addr> {
-        let mut index = self.0.lock().ok()?;
+        let mut index = self.index.lock().ok()?;
         if let Some(ip) = index.by_name.get(name) {
             return Some(*ip);
         }
@@ -222,14 +275,16 @@ impl Names {
         let IpAddr::V4(a) = ip else {
             return None;
         };
-        self.0.lock().ok()?.by_address.get(&a).cloned()
+        self.index.lock().ok()?.by_address.get(&a).cloned()
     }
 
     /// Answer managed questions received on the tunnel. Supplemental DNS
     /// can also deliver non-matching names that require the original server.
     pub fn answer(&self, policy: &Policy, query: &[u8]) -> Option<Vec<u8>> {
         let (name, kind, end) = question(query)?;
-        if !policy.matches(&name) {
+        if !self.managed(policy, &name)
+            || (!matches!(kind, 1 | 28 | 64 | 65) && !policy.matches(&name))
+        {
             return None;
         }
         let mut reply = query[..end].to_vec();
@@ -327,6 +382,64 @@ mod tests {
     }
 
     #[test]
+    fn clash_default_dns_only_captures_after_full_mode_and_retires_on_fallback() {
+        let mut p = Policy {
+            clash: true,
+            ..Default::default()
+        };
+        p.add(&Pattern::parse("*.corp.test").unwrap());
+        p.gateways.insert("vpn.example.test".into());
+        let names = Names::default();
+        let ordinary = query("web.example.test", 1);
+        assert_eq!(p.full_domains(), "corp.test");
+        assert!(names.answer(&p, &ordinary).is_none());
+        p.all_traffic = true;
+        assert_eq!(p.full_domains(), ".\ncorp.test");
+        assert!(names.answer(&p, &ordinary).is_none());
+        names.set_full(true);
+        let reply = names.answer(&p, &ordinary).unwrap();
+        let ip = IpAddr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap());
+        let name = names.name(ip).unwrap();
+        assert!(names.managed(&p, &name));
+        assert_eq!(name, "web.example.test");
+        for excluded in [
+            "vpn.example.test",
+            "router",
+            "device.local",
+            "home.localhost",
+            "_smtp._tcp.test",
+            "1.in-addr.arpa",
+        ] {
+            assert!(names.answer(&p, &query(excluded, 1)).is_none());
+        }
+        assert!(names.answer(&p, &query(&name, 16)).is_none());
+        assert_eq!(names.answer(&p, &query(&name, 28)).unwrap()[7], 0);
+        names.set_full(false);
+        assert!(!names.managed(&p, &name));
+        assert!(names.managed(&p, "private.corp.test"));
+        names.set_full(true);
+        p.clash = false;
+        assert!(!names.managed(&p, &name));
+        assert_eq!(p.full_domains(), "corp.test");
+    }
+    #[test]
+    fn root_verification_requires_a_dedicated_first_default_resolver() {
+        let native = "resolver #1\n nameserver[0] : 192.0.2.1\n";
+        let root = "resolver #2\n nameserver[0] : 198.19.0.2\n";
+        let suffix = "resolver #3\n domain : test.example\n nameserver[0] : 198.19.0.2\n";
+        assert!(installed(
+            &format!("{root}{native}{suffix}"),
+            ".\ntest.example"
+        ));
+        assert!(!installed(&format!("{native}{root}"), "."));
+        assert!(!installed(
+            &format!("{root} nameserver[1] : 192.0.2.2\n"),
+            "."
+        ));
+        assert!(!installed(&format!("{root}{suffix}"), "test.example"));
+        assert!(!installed(&format!("{root}{native}"), ".\ntest.example"));
+    }
+    #[test]
     fn refreshed_and_disconnected_sessions_retire_only_their_own_routes() {
         let profiles = vec![Profile::demo(false), Profile::demo(true)];
         let (a, b) = (profiles[0].id, profiles[1].id);
@@ -365,6 +478,7 @@ mod tests {
             },
             phase: Phase::Ready,
             error: None,
+            clash: None,
             synced_at: Some(1),
             snapshot: Some(std::sync::Arc::new(Snapshot {
                 revision: 1,

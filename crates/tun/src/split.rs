@@ -131,10 +131,15 @@ impl Plan {
                 return Err(TOO_MANY);
             }
         }
-        if full && link.v6.is_some() {
+        let capture_all6 = full && link.v6.is_some();
+        if capture_all6 || !policy.ranges6.is_empty() {
             let exceptions: BTreeSet<_> = link
                 .exempt()
-                .chain(link.controls.iter().copied())
+                // Headscale binds its own sockets to the original interface.
+                // As in IPv4, only unclaimed control IPs can be excluded.
+                .chain(link.controls.iter().copied().filter(|ip| {
+                    matches!(ip, IpAddr::V6(addr) if !policy.ranges6.iter().any(|net| net.contains(addr)))
+                }))
                 .filter_map(|ip| match ip {
                     IpAddr::V6(addr) => Some(addr.to_bits()),
                     _ => None,
@@ -142,10 +147,32 @@ impl Plan {
                 .collect();
             // Global unicast and unique local unicast. Leave multicast,
             // link-local, loopback and the OS resolver/outer nodes native.
-            for (first, last) in [
-                (0x2000_u128 << 112, (0x4000_u128 << 112) - 1),
-                (0xfc00_u128 << 112, (0xfe00_u128 << 112) - 1),
-            ] {
+            let mut ranges = Vec::new();
+            if capture_all6 {
+                ranges.extend([
+                    (0x2000_u128 << 112, (0x4000_u128 << 112) - 1),
+                    (0xfc00_u128 << 112, (0xfe00_u128 << 112) - 1),
+                ]);
+            } else {
+                // A proxy over IPv4 can still carry an IPv6 destination. No
+                // native IPv6 default is required for these concrete routes.
+                let mut budgets = [1u128 << 124, 1u128 << 120];
+                for &net in &policy.ranges6 {
+                    if !pagalink_contracts::Pattern::Network6(net).split_ipv6() {
+                        return Err(TOO_BROAD);
+                    }
+                    let first = net.network().to_bits();
+                    let last = net.broadcast().to_bits();
+                    // Ordered prefixes can only be disjoint or nested.
+                    if ranges.last().is_some_and(|&(_, end)| first <= end) {
+                        continue;
+                    }
+                    let budget = &mut budgets[usize::from(net.network().is_unique_local())];
+                    *budget = budget.checked_sub(last - first + 1).ok_or(TOO_BROAD)?;
+                    ranges.push((first, last));
+                }
+            }
+            for (first, last) in ranges {
                 let mut start = first;
                 for &addr in exceptions
                     .range(first..=last)
@@ -356,6 +383,71 @@ mod tests {
         }
         let new = plan(&p, &Link::default()).unwrap();
         assert!(covers(&new, "10.0.0.53"));
+    }
+
+    #[test]
+    fn split_ipv6_keeps_exceptions_and_requires_specific_non_overlapping_prefixes() {
+        let link = Link {
+            native_dns: ["2001:db8::53".parse().unwrap()].into(),
+            bypass: ["[fd01::1]:443".parse().unwrap()].into(),
+            controls: ["2001:db8::7".parse().unwrap(), "fd03::5".parse().unwrap()].into(),
+            ..Link::default()
+        };
+        let mut p = Policy::default();
+        for cidr in [
+            "2001:db8::/64",
+            "2001:db8::/96",
+            "fd01::/64",
+            "2001:db8:1::8",
+        ] {
+            p.add_resource(
+                pagalink_contracts::Protocol::Mihomo,
+                &pagalink_contracts::Pattern::parse(cidr).unwrap(),
+            );
+        }
+        let split = Plan::new(&p, &link, false).unwrap();
+        let contains = |ip: &str| {
+            split
+                .v6
+                .iter()
+                .filter(|n| n.contains(&ip.parse::<Ipv6Addr>().unwrap()))
+                .count()
+        };
+        for ip in ["2001:db8::1", "2001:db8::7", "fd01::2", "2001:db8:1::8"] {
+            assert_eq!(contains(ip), 1, "{ip}");
+        }
+        for ip in ["2001:db8::53", "fd01::1", "2001:db8:1::9", "fe80::1"] {
+            assert_eq!(contains(ip), 0, "{ip}");
+        }
+        let full = Plan::new(
+            &p,
+            &Link {
+                v6: std::num::NonZeroU32::new(4),
+                ..link.clone()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            full.v6
+                .iter()
+                .any(|net| net.contains(&"2001:db8::7".parse::<Ipv6Addr>().unwrap()))
+        );
+        assert!(
+            !full
+                .v6
+                .iter()
+                .any(|net| net.contains(&"fd03::5".parse::<Ipv6Addr>().unwrap()))
+        );
+        for cidrs in [
+            ["fd7a:7061:6761:6c69::1/128", "fd00::/8"],
+            ["::/0", "fd00::/8"],
+            ["fc00::/8", "fd00::/8"],
+            ["2000::/4", "3000::/4"],
+        ] {
+            p.ranges6 = cidrs.map(|n| n.parse().unwrap()).into();
+            assert_eq!(Plan::new(&p, &link, false), Err(TOO_BROAD));
+        }
     }
 
     #[test]

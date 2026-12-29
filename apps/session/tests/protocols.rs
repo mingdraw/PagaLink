@@ -4,6 +4,8 @@
 mod derp;
 #[path = "protocols/headscale.rs"]
 mod headscale;
+#[path = "protocols/mihomo.rs"]
+mod mihomo;
 #[path = "protocols/relay.rs"]
 mod relay;
 #[path = "protocols/ssl.rs"]

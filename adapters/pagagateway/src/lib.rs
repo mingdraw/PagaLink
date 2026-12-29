@@ -2,10 +2,10 @@
 
 use async_trait::async_trait;
 use pagalink_contracts::{
-    wire::{MAX_RESOURCES, SessionId},
+    wire::{MAX_DATAGRAM, MAX_RESOURCES, SessionId},
     *,
 };
-use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel};
+use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel, Udp};
 use pagalink_vpn_net::{Connection, Gateway};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,10 +43,12 @@ struct Reply {
 }
 
 impl Reply {
-    fn verify(self) -> Result<()> {
+    fn verify(self, transport: Transport) -> Result<()> {
         match (self.version, self.kind.as_str(), self.error.as_str()) {
-            (1, "ready", "") => Ok(()),
+            (1, "ready", "") if transport == Transport::Tcp => Ok(()),
+            (1, "readyUdp", "") if transport == Transport::Udp => Ok(()),
             (1, "error", code) => Err(match code {
+                "udpUnavailable" if transport == Transport::Udp => Fault::UdpUnsupported,
                 "unauthorized" => Fault::RelayAuth,
                 "clientOffline" | "workUnavailable" => Fault::RelayOffline,
                 "clientBusy" | "gatewayBusy" => Fault::Busy,
@@ -73,12 +75,16 @@ struct Relay {
 impl Relay {
     // Page v1 sends the hostname to the remote Client unchanged. Never look
     // it up here: that would leak private DNS and change its ACL semantics.
-    async fn open(&self, target: &Target) -> Result<(Connection, Duration)> {
+    async fn open(&self, target: &Target, transport: Transport) -> Result<(Connection, Duration)> {
         timeout(Duration::from_secs(12), async {
             let mut socket = self.gateway.relay().await?;
             let message = Open {
                 version: 1,
-                kind: "open",
+                kind: if transport == Transport::Udp {
+                    "openUdp"
+                } else {
+                    "open"
+                },
                 client_id: &self.client,
                 token: self.token.expose(),
                 host: &target.host,
@@ -102,7 +108,7 @@ impl Relay {
             socket.read_exact(&mut data).await?;
             serde_json::from_slice::<Reply>(&data)
                 .map_err(|_| Fault::Protocol)?
-                .verify()?;
+                .verify(transport)?;
             let ready = Instant::now();
             *self.verified.lock().unwrap() = ready;
             Ok((socket, ready - start))
@@ -148,7 +154,7 @@ impl Adapter for PagaGateway {
         };
         // No authentication-only method exists. Verify one user-selected service
         // and close without an application payload. No wildcard is inferred.
-        let (mut probe, _) = relay.open(&relay.check).await?;
+        let (mut probe, _) = relay.open(&relay.check, Transport::Tcp).await?;
         let _ = probe.shutdown().await;
         relay.set_manual_routes(vec![])?;
         Ok(Arc::new(relay))
@@ -167,7 +173,9 @@ impl Tunnel for Relay {
             pattern: Pattern::Exact(self.check.host.clone()),
             first: self.check.port,
             last: self.check.port,
-            channel: Channel::NativeTcp,
+            // This is only a candidate. The remote Client performs a separate
+            // UDP ACL check on openUdp, even for the TCP login check target.
+            channel: Channel::NativeBoth,
         });
         *self.routes.lock().unwrap() = routes.into();
         Ok(())
@@ -179,7 +187,7 @@ impl Tunnel for Relay {
         if !self.routes.lock().unwrap().allows(&target) {
             return Err(Fault::AccessDenied);
         }
-        let (socket, _setup) = self.open(&target).await?;
+        let (socket, _setup) = self.open(&target, Transport::Tcp).await?;
         if !self.routes.lock().unwrap().allows(&target) {
             return Err(Fault::Stale);
         }
@@ -188,6 +196,48 @@ impl Tunnel for Relay {
         #[cfg(target_os = "macos")]
         let socket = stream::PageStream::new(socket, _setup);
         Ok(Tcp::new(socket, vec![]).with_vectored_writes())
+    }
+    async fn dial_udp(&self, target: Target) -> Result<Udp> {
+        let allowed = || {
+            self.routes
+                .lock()
+                .unwrap()
+                .allows_for(&target, Transport::Udp)
+        };
+        if !allowed() {
+            return Err(Fault::AccessDenied);
+        }
+        let (socket, _) = self.open(&target, Transport::Udp).await?;
+        if !allowed() {
+            return Err(Fault::Stale);
+        }
+        // Page v1 datagrams are a big-endian u16 length and payload. Keep the
+        // two loops alive independently so a partial frame cannot be cancelled
+        // by traffic in the opposite direction.
+        Ok(Udp::new(vec![], move |mut link| async move {
+            let (tx, mut rx) = link.split();
+            let (mut read, mut write) = tokio::io::split(socket);
+            let upload = async {
+                loop {
+                    let packet = rx.recv().await?;
+                    write.write_u16(packet.len() as u16).await?;
+                    write.write_all(&packet).await?;
+                    write.flush().await?;
+                }
+            };
+            let download = async {
+                loop {
+                    let n = usize::from(read.read_u16().await?);
+                    if n > MAX_DATAGRAM {
+                        return Err(Fault::Protocol);
+                    }
+                    let mut packet = vec![0; n];
+                    read.read_exact(&mut packet).await?;
+                    tx.send(packet).await?;
+                }
+            };
+            tokio::select! { result = upload => result, result = download => result }
+        }))
     }
     async fn health(&self) -> Result<()> {
         if self.verified.lock().unwrap().elapsed() >= Duration::from_secs(20) {
@@ -222,7 +272,23 @@ mod tests {
                     kind: kind.to_owned(),
                     error: code.to_owned()
                 }
-                .verify(),
+                .verify(Transport::Tcp),
+                expected
+            );
+        }
+        for (kind, error, expected) in [
+            ("readyUdp", "", Ok(())),
+            ("ready", "", Err(Fault::Protocol)),
+            ("error", "udpUnavailable", Err(Fault::UdpUnsupported)),
+            ("error", "targetDenied", Err(Fault::AccessDenied)),
+        ] {
+            assert_eq!(
+                Reply {
+                    version: 1,
+                    kind: kind.into(),
+                    error: error.into()
+                }
+                .verify(Transport::Udp),
                 expected
             );
         }

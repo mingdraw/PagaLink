@@ -1,8 +1,8 @@
 use crate::{Fault, Result, Uuid};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,7 @@ pub enum Protocol {
     AnyConnect,
     Tailscale,
     PagaGateway,
+    Mihomo,
 }
 impl Protocol {
     pub fn label(self) -> &'static str {
@@ -25,6 +26,7 @@ impl Protocol {
             Self::AnyConnect => "AnyConnect",
             Self::Tailscale => "Tailscale",
             Self::PagaGateway => "PagaGateway",
+            Self::Mihomo => "Clash(Mihomo)",
             Self::DemoA => "模拟 VPN A",
             Self::DemoB => "模拟 VPN B",
         }
@@ -36,12 +38,13 @@ impl Protocol {
         matches!(self, Self::ATrust | Self::AnyConnect | Self::FortiClient)
     }
     pub fn uses_key(self) -> bool {
-        matches!(self, Self::Tailscale | Self::PagaGateway)
+        matches!(self, Self::Tailscale | Self::PagaGateway | Self::Mihomo)
     }
     pub fn secret_label(self) -> &'static str {
         match self {
             Self::Tailscale => "预授权密钥",
             Self::PagaGateway => "访问令牌",
+            Self::Mihomo => "订阅链接",
             _ => "密码",
         }
     }
@@ -64,6 +67,32 @@ pub enum ConnectionOptions {
         /// The relay has no login endpoint. Verify a single explicit grant.
         check: Target,
     },
+    /// Random identity rotated even if the replacement URL has the same origin.
+    /// Never contains any part of the subscription path or token.
+    Mihomo { subscription: Uuid },
+}
+
+/// Extract only the public HTTPS origin. Keep the complete URL in a Secret.
+pub fn subscription_origin(link: &str) -> Result<GatewayAddress> {
+    let invalid = Fault::InvalidGateway;
+    if link.len() > 4096
+        || link.contains(['#', '\\'])
+        || !link.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(invalid);
+    }
+    let (scheme, rest) = link.split_once("://").ok_or(invalid)?;
+    let host = rest.split(['/', '?']).next().ok_or(invalid)?;
+    if !scheme.eq_ignore_ascii_case("https")
+        || host.is_empty()
+        || host.split(':').next().is_some_and(|s| s.ends_with('.'))
+    {
+        return Err(invalid);
+    }
+    Ok(GatewayAddress {
+        scheme: Scheme::Https,
+        target: Target::parse(host, Some(443)).map_err(|_| invalid)?,
+    })
 }
 
 pub fn relay_fingerprint(input: &str) -> Result<[u8; 32]> {
@@ -262,6 +291,13 @@ pub enum ProfileField {
 }
 
 impl Profile {
+    pub fn clash_source(&self) -> Option<Uuid> {
+        match self.options {
+            ConnectionOptions::Mihomo { subscription } => Some(subscription),
+            _ => None,
+        }
+    }
+
     /// A Tailscale plugin can inspect a self-hosted HTTPS endpoint. The
     /// official control service always uses the component's public trust.
     pub fn gateway_probe(&self) -> crate::GatewayProbe {
@@ -301,6 +337,10 @@ impl Profile {
                     ConnectionOptions::Relay { fingerprint: b, .. },
                 ) => a == b,
                 (ConnectionOptions::Standard, ConnectionOptions::Standard) => true,
+                (
+                    ConnectionOptions::Mihomo { subscription: a },
+                    ConnectionOptions::Mihomo { subscription: b },
+                ) => a == b,
                 _ => false,
             }
             && self.terminal_id() == other.terminal_id()
@@ -358,7 +398,10 @@ impl Profile {
     /// A gateway can be saved and inspected before the first login.
     pub fn validate_login(&self) -> Result<()> {
         self.validate()?;
-        if !self.protocol.is_demo() && Self::username_error(&self.username).is_some() {
+        if !self.protocol.is_demo()
+            && self.protocol != Protocol::Mihomo
+            && Self::username_error(&self.username).is_some()
+        {
             return Err(Fault::Authentication);
         }
         Ok(())
@@ -402,6 +445,11 @@ impl Profile {
             return Some((Gateway, "该服务仅支持 TLS，请填写主机和端口或 HTTPS 地址"));
         }
         match (self.protocol, &self.options) {
+            (Protocol::Mihomo, ConnectionOptions::Mihomo { subscription }) => {
+                if subscription.is_nil() || !self.username.is_empty() {
+                    return Some((Gateway, "请重新填写 HTTPS 订阅链接"));
+                }
+            }
             (Protocol::Tailscale, ConnectionOptions::Tailnet { headscale, .. }) => {
                 let official = self
                     .address()
@@ -438,6 +486,7 @@ impl Profile {
                 // This is evaluated on the relay client. An explicitly approved
                 // loopback service there is not a listener on the desktop.
                 if !check.valid()
+                    || check.is_ipv6()
                     || self.https_endpoint().as_ref() == Ok(check)
                     || check.host.parse::<Ipv4Addr>().is_ok_and(|ip| {
                         ip.is_unspecified()
@@ -548,6 +597,10 @@ impl Profile {
     }
 }
 
+/// Local address of the macOS utun. A TCP flow to it could be delivered
+/// locally instead of reaching a remote node.
+pub const TUNNEL_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x7061, 0x6761, 0x6c69, 0, 0, 0, 1);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target {
     pub host: String,
@@ -588,13 +641,74 @@ impl Target {
         if port == 0 {
             return Err(Fault::InvalidTarget);
         }
-        Ok(Self {
-            host: normalize(host)?,
-            port,
-        })
+        let host = if host.contains(':') {
+            Self::ipv6(host)?.to_string()
+        } else {
+            normalize(host)?
+        };
+        Ok(Self { host, port })
+    }
+    fn ipv6(host: &str) -> Result<Ipv6Addr> {
+        host.parse::<Ipv6Addr>()
+            .ok()
+            .filter(|ip| ip.to_ipv4_mapped().is_none())
+            .ok_or(Fault::InvalidTarget)
+    }
+    pub fn is_ipv6(&self) -> bool {
+        self.host.contains(':')
+    }
+    /// Extract a TCP authority only. Never retain URL credentials, paths or query strings.
+    pub fn diagnostic(input: &str) -> Result<Self> {
+        let input = input.trim();
+        if input.contains('\\') || input.chars().any(char::is_control) {
+            return Err(Fault::InvalidTarget);
+        }
+        let (authority, default) = match input.split_once("://") {
+            Some((scheme, rest)) => {
+                let default = if scheme.eq_ignore_ascii_case("https") {
+                    443
+                } else if scheme.eq_ignore_ascii_case("http") {
+                    80
+                } else {
+                    return Err(Fault::InvalidTarget);
+                };
+                (
+                    rest.split(['/', '?', '#']).next().unwrap_or_default(),
+                    default,
+                )
+            }
+            None if input.parse::<Ipv6Addr>().is_ok() => return Self::new(input, 443),
+            None => (input, 443),
+        };
+        if let Some(rest) = authority.strip_prefix('[') {
+            let (host, suffix) = rest.split_once(']').ok_or(Fault::InvalidTarget)?;
+            let port = if suffix.is_empty() {
+                default
+            } else {
+                parse_port(suffix.strip_prefix(':').ok_or(Fault::InvalidTarget)?)?
+            };
+            if !host.contains(':') {
+                return Err(Fault::InvalidTarget);
+            }
+            return Self::new(host, port);
+        }
+        Self::parse(authority, Some(default))
+    }
+    /// A fixed mapping always specifies its TCP port. Keep gateway and
+    /// background-check parsing separate from the desktop's IPv6 inputs.
+    pub fn mapping(input: &str) -> Result<Self> {
+        if let Some(rest) = input.strip_prefix('[') {
+            let (host, port) = rest.split_once("]:").ok_or(Fault::InvalidTarget)?;
+            return Ok(Self {
+                host: Self::ipv6(host)?.to_string(),
+                port: parse_port(port)?,
+            });
+        }
+        Self::parse(input, None)
     }
     pub fn parse(addr: &str, default: Option<u16>) -> Result<Self> {
         let (host, port) = match addr.rsplit_once(':') {
+            Some((host, _)) if host.contains(':') => return Err(Fault::UnsupportedAddress),
             Some((host, port)) => (host, parse_port(port)?),
             None => (addr, default.ok_or(Fault::InvalidTarget)?),
         };
@@ -603,11 +717,18 @@ impl Target {
     pub fn valid(&self) -> bool {
         self.checked_ip().is_ok()
     }
-    pub(crate) fn checked_ip(&self) -> Result<Option<Ipv4Addr>> {
+    pub(crate) fn checked_ip(&self) -> Result<Option<IpAddr>> {
         if self.port == 0 {
             return Err(Fault::InvalidTarget);
         }
-        normalized_ip(&self.host)
+        if self.is_ipv6() {
+            let ip = Self::ipv6(&self.host)?;
+            if ip.to_string() != self.host {
+                return Err(Fault::InvalidTarget);
+            }
+            return Ok(Some(ip.into()));
+        }
+        Ok(normalized_ip(&self.host)?.map(IpAddr::V4))
     }
     /// Background checks require one explicit TCP service, never a local
     /// listener, a broadcast address or the login endpoint itself.
@@ -619,6 +740,7 @@ impl Target {
             && self.host != "localhost"
             && !self.host.ends_with(".localhost")
             && ip.is_none_or(|ip| {
+                let IpAddr::V4(ip) = ip else { return false };
                 !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
@@ -630,7 +752,11 @@ impl Target {
 }
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.port)
+        if self.is_ipv6() {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -664,6 +790,8 @@ pub enum Pattern {
     Network(Ipv4Net),
     /// Inclusive server-published range, never accepted as a user wildcard.
     Range(Ipv4Addr, Ipv4Addr),
+    /// Always a canonical prefix, including /128 for a single address.
+    Network6(Ipv6Net),
 }
 impl Pattern {
     /// A bare gateway DNS suffix includes its apex. A leading dot or "*."
@@ -691,10 +819,39 @@ impl Pattern {
             Self::Exact(s) => s.parse().ok().map(|ip| (ip, ip)),
             Self::Network(net) => Some((net.network(), net.broadcast())),
             Self::Range(a, b) => Some((*a, *b)),
-            Self::Subdomains(_) => None,
+            Self::Subdomains(_) | Self::Network6(_) => None,
         }
     }
+    pub fn ip_bounds(&self) -> Option<(IpAddr, IpAddr)> {
+        if let Self::Network6(net) = self {
+            Some((net.network().into(), net.broadcast().into()))
+        } else {
+            self.interval().map(|(a, b)| (a.into(), b.into()))
+        }
+    }
+    pub fn is_ip(&self) -> bool {
+        matches!(self, Self::Network6(_)) || self.interval().is_some()
+    }
+    /// Only specific unicast prefixes may be installed in split mode.
+    pub fn split_ipv6(&self) -> bool {
+        let Self::Network6(net) = self else {
+            return false;
+        };
+        if net.prefix_len() == 128 && net.network() == TUNNEL_IPV6 {
+            return false;
+        }
+        let first = net.network().octets()[0];
+        (first & 0xe0 == 0x20 && net.prefix_len() > 3)
+            || (first & 0xfe == 0xfc && net.prefix_len() > 7)
+    }
     pub fn intersection(&self, other: &Self) -> Option<Self> {
+        if matches!(self, Self::Network6(_)) || matches!(other, Self::Network6(_)) {
+            return if self.covers(other) {
+                Some(other.clone())
+            } else {
+                other.covers(self).then(|| self.clone())
+            };
+        }
         if let (Some((a, b)), Some((c, d))) = (self.interval(), other.interval()) {
             let (low, high) = (a.max(c), b.min(d));
             return (low <= high).then_some(Self::Range(low, high));
@@ -718,6 +875,19 @@ impl Pattern {
             }
             return Ok(Self::Subdomains(suffix));
         }
+        if s.contains(':') {
+            let net = if s.contains('/') {
+                s.parse::<Ipv6Net>()
+                    .map_err(|_| Fault::InvalidTarget)?
+                    .trunc()
+            } else {
+                Ipv6Net::from(Target::ipv6(s)?)
+            };
+            if net.addr().to_ipv4_mapped().is_some() {
+                return Err(Fault::InvalidTarget);
+            }
+            return Ok(Self::Network6(net));
+        }
         if s.contains('/') {
             let net: Ipv4Net = s.parse().map_err(|_| Fault::InvalidTarget)?;
             return Ok(Self::Network(net.trunc()));
@@ -726,23 +896,24 @@ impl Pattern {
     }
     pub fn matches(&self, host: &str) -> bool {
         let ip = match self {
-            Self::Network(_) | Self::Range(_, _) => host.parse::<Ipv4Addr>().ok(),
+            Self::Network(_) | Self::Network6(_) | Self::Range(_, _) => host.parse().ok(),
             Self::Exact(_) | Self::Subdomains(_) => None,
         };
         self.matches_with_ip(host, ip)
     }
-    pub fn matches_with_ip(&self, host: &str, ip: Option<Ipv4Addr>) -> bool {
+    pub fn matches_with_ip(&self, host: &str, ip: Option<IpAddr>) -> bool {
         match self {
             Self::Exact(s) => host == s,
             Self::Subdomains(s) => host
                 .strip_suffix(s.as_str())
                 .is_some_and(|p| p.ends_with('.')),
-            Self::Network(net) => ip.is_some_and(|ip| net.contains(&ip)),
-            Self::Range(a, b) => ip.is_some_and(|ip| (*a..=*b).contains(&ip)),
+            Self::Network(net) => matches!(ip, Some(IpAddr::V4(ip)) if net.contains(&ip)),
+            Self::Network6(net) => matches!(ip, Some(IpAddr::V6(ip)) if net.contains(&ip)),
+            Self::Range(a, b) => matches!(ip, Some(IpAddr::V4(ip)) if (*a..=*b).contains(&ip)),
         }
     }
     pub fn overlaps(&self, other: &Self) -> bool {
-        if let (Some((a, b)), Some((c, d))) = (self.interval(), other.interval()) {
+        if let (Some((a, b)), Some((c, d))) = (self.ip_bounds(), other.ip_bounds()) {
             return a <= d && c <= b;
         }
         match (self, other) {
@@ -759,7 +930,7 @@ impl Pattern {
         }
     }
     pub fn covers(&self, other: &Self) -> bool {
-        if let (Some((a, b)), Some((x, y))) = (self.interval(), other.interval()) {
+        if let (Some((a, b)), Some((x, y))) = (self.ip_bounds(), other.ip_bounds()) {
             return a <= x && y <= b;
         }
         match (self, other) {
@@ -776,6 +947,7 @@ impl Pattern {
             Self::Exact(_) => u16::MAX,
             Self::Subdomains(s) => s.len() as u16,
             Self::Network(net) => net.prefix_len() as u16,
+            Self::Network6(net) => net.prefix_len() as u16,
             Self::Range(_, _) => 0,
         }
     }
@@ -784,6 +956,9 @@ impl Pattern {
             Self::Exact(s) => normalized_ip(s).is_ok(),
             Self::Subdomains(s) => matches!(normalized_ip(s), Ok(None)),
             Self::Network(net) => net.addr() == net.network(),
+            Self::Network6(net) => {
+                net.addr() == net.network() && net.addr().to_ipv4_mapped().is_none()
+            }
             Self::Range(a, b) => a <= b,
         }
     }
@@ -794,8 +969,25 @@ impl fmt::Display for Pattern {
             Self::Exact(s) => f.write_str(s),
             Self::Subdomains(s) => write!(f, "*.{s}"),
             Self::Network(net) => net.fmt(f),
+            Self::Network6(net) if net.prefix_len() == 128 => net.addr().fmt(f),
+            Self::Network6(net) => net.fmt(f),
             Self::Range(a, b) if a == b => a.fmt(f),
             Self::Range(a, b) => write!(f, "{a}-{b}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
         }
     }
 }
@@ -807,9 +999,39 @@ pub enum Channel {
     Simulated,
     GatewayRoute,
     Manual,
-    /// Select a VPN for name resolution. The resulting IP still needs a TCP route.
+    /// Select a VPN for name resolution. The IP still needs a grant for this transport.
     GatewayDns,
     ManualDns,
+    // IPC 31. Native applications, service ACLs and L3 routes may each have
+    // different port ranges for TCP and UDP. Keep old discriminants frozen.
+    NativeUdp,
+    NativeBoth,
+    UserspaceTcp,
+    UserspaceUdp,
+    GatewayTcp,
+    GatewayUdp,
+    ManualTcp,
+}
+impl Channel {
+    pub fn supports(self, transport: Transport) -> bool {
+        match self {
+            Self::NativeTcp | Self::UserspaceTcp | Self::GatewayTcp | Self::ManualTcp => {
+                transport == Transport::Tcp
+            }
+            Self::NativeUdp | Self::UserspaceUdp | Self::GatewayUdp => transport == Transport::Udp,
+            _ => true,
+        }
+    }
+    pub fn legacy(self) -> Option<Self> {
+        match self {
+            Self::NativeUdp | Self::UserspaceUdp | Self::GatewayUdp => None,
+            Self::NativeBoth => Some(Self::NativeTcp),
+            Self::UserspaceTcp => Some(Self::Userspace),
+            Self::GatewayTcp => Some(Self::GatewayRoute),
+            Self::ManualTcp => Some(Self::Manual),
+            _ => Some(self),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -822,13 +1044,14 @@ pub struct Resource {
 impl Resource {
     pub fn manual(&self) -> bool {
         (self.channel == Channel::ManualDns && self.valid())
-            || (self.channel == Channel::Manual
+            || (matches!(self.channel, Channel::Manual | Channel::ManualTcp)
                 && self.valid()
-                && self.pattern.interval().is_some_and(|(a, b)| {
-                    a.octets()[0] > 0
-                        && b.octets()[0] < 224
-                        && !(a.octets()[0] <= 127 && b.octets()[0] >= 127)
-                }))
+                && (self.pattern.split_ipv6()
+                    || self.pattern.interval().is_some_and(|(a, b)| {
+                        a.octets()[0] > 0
+                            && b.octets()[0] < 224
+                            && !(a.octets()[0] <= 127 && b.octets()[0] >= 127)
+                    })))
     }
     pub fn dns_only(&self) -> bool {
         matches!(self.channel, Channel::GatewayDns | Channel::ManualDns)
@@ -837,10 +1060,15 @@ impl Resource {
         self.first > 0
             && self.first <= self.last
             && self.pattern.valid()
-            && (!self.dns_only() || self.pattern.interval().is_none())
+            && (!self.dns_only() || !self.pattern.is_ip())
     }
     pub fn allows(&self, t: &Target) -> bool {
-        (self.first..=self.last).contains(&t.port) && self.pattern.matches(&t.host)
+        self.allows_for(t, Transport::Tcp)
+    }
+    pub fn allows_for(&self, t: &Target, transport: Transport) -> bool {
+        self.channel.supports(transport)
+            && (self.first..=self.last).contains(&t.port)
+            && self.pattern.matches(&t.host)
     }
     pub fn ports(&self) -> String {
         match (self.first, self.last) {
@@ -856,12 +1084,24 @@ impl Resource {
 pub enum RuleKind {
     Explicit,
     Confirmed,
-    /// An administrator-provided destination for an otherwise empty L3 tunnel.
-    Manual,
+    /// An imported IP binding supplies a route without acquiring priority
+    /// over another VPN's live grants.
+    #[serde(alias = "Manual")]
+    SupplementalBinding,
     /// A preference for this intersection, never an access grant.
     Preferred {
         last: u16,
     },
+    /// An explicit VPN assignment with a rule-mode exit in that profile.
+    ClashGroup(crate::wire::ClashGroupKey),
+}
+impl RuleKind {
+    pub fn is_explicit(self) -> bool {
+        matches!(self, Self::Explicit | Self::ClashGroup(_))
+    }
+    pub fn is_binding(self) -> bool {
+        self.is_explicit() || self == Self::SupplementalBinding
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
@@ -874,8 +1114,9 @@ pub struct Rule {
 impl Rule {
     pub fn manual_resource(&self) -> Option<Resource> {
         let channel = match self.kind {
-            RuleKind::Manual => Channel::Manual,
-            RuleKind::Explicit if self.pattern.interval().is_none() => Channel::ManualDns,
+            RuleKind::SupplementalBinding => Channel::Manual,
+            kind if kind.is_explicit() && self.pattern.is_ip() => Channel::Manual,
+            kind if kind.is_explicit() => Channel::ManualDns,
             _ => return None,
         };
         Some(Resource {
@@ -962,21 +1203,28 @@ impl Entry {
         let EntryKind::Forward { profile, target } = &self.kind else {
             return None;
         };
-        self.enabled.then(|| {
-            (
-                *profile,
-                Resource {
-                    pattern: Pattern::Exact(target.host.clone()),
-                    first: target.port,
-                    last: target.port,
-                    channel: if target.host.parse::<Ipv4Addr>().is_ok() {
-                        Channel::Manual
-                    } else {
-                        Channel::ManualDns
-                    },
-                },
-            )
-        })
+        if !self.enabled {
+            return None;
+        }
+        let pattern = if target.is_ipv6() {
+            Pattern::Network6(Ipv6Net::from(target.host.parse::<Ipv6Addr>().ok()?))
+        } else {
+            Pattern::Exact(target.host.clone())
+        };
+        let channel = if pattern.is_ip() {
+            Channel::Manual
+        } else {
+            Channel::ManualDns
+        };
+        Some((
+            *profile,
+            Resource {
+                pattern,
+                first: target.port,
+                last: target.port,
+                channel,
+            },
+        ))
     }
 }
 /// One local opt-in per VPN. The interval is never part of the login profile.
@@ -1045,6 +1293,8 @@ pub struct Settings {
     /// Local-only opt-in. A check target is never a route or a grant.
     #[serde(default)]
     pub idle_targets: std::collections::HashMap<Uuid, IdleTarget>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub clash_defaults: std::collections::HashMap<Uuid, crate::wire::ClashDefaults>,
     pub entries: Vec<Entry>,
     pub rules: Vec<Rule>,
     #[serde(default)]
@@ -1058,6 +1308,38 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn has_clash_bindings(&self, id: Uuid) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.profile == id && matches!(r.kind, RuleKind::ClashGroup(_)))
+    }
+
+    pub fn validate_clash_defaults(&self) -> Result<()> {
+        for rule in self
+            .rules
+            .iter()
+            .filter(|r| matches!(r.kind, RuleKind::ClashGroup(_)))
+        {
+            if !self.profiles.iter().any(|p| {
+                p.id == rule.profile && p.protocol == Protocol::Mihomo && p.clash_source().is_some()
+            }) {
+                return Err(Fault::InvalidProfile);
+            }
+        }
+        for (id, defaults) in &self.clash_defaults {
+            if !defaults.valid()
+                || defaults.is_empty()
+                || !self
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == *id && p.protocol == Protocol::Mihomo)
+            {
+                return Err(Fault::InvalidProfile);
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_idle_targets(&self) -> Result<()> {
         for (id, idle) in &self.idle_targets {
             let profile = self
@@ -1186,6 +1468,29 @@ mod tests {
     }
 
     #[test]
+    fn subscription_credentials_never_form_an_ordinary_gateway_address() {
+        let link = "https://Subscription.Example.Test:8443/fixture/a?client=unit";
+        let site = subscription_origin(link).unwrap();
+        assert_eq!(site.to_string(), "https://subscription.example.test:8443");
+        assert!(GatewayAddress::parse(link).is_err());
+        for invalid in [
+            "https://name:secret@example.test/policy",
+            "http://example.test/secret",
+            "https://a.example./",
+            "https://example.test/policy#user",
+            "https://example.test/\r\nnext",
+            "https://example.test\\path",
+            "https://example.test:0/sub",
+            "https://127.1/",
+            "file:///sub",
+        ] {
+            assert!(subscription_origin(invalid).is_err());
+        }
+        assert!(
+            subscription_origin(&format!("https://example.test/{}", "a".repeat(4096))).is_err()
+        );
+    }
+    #[test]
     fn validate_inputs_without_parsing_urls_as_hosts() {
         assert_eq!(
             Target::parse("Db.corp.Test.:5432", None).unwrap().host,
@@ -1294,6 +1599,78 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_extracts_authorities_and_preserves_unambiguous_ipv6_ports() {
+        for (input, expected) in [
+            ("HTTP://Example.Test./a?q=fixture#here", "example.test:80"),
+            ("https://db.corp.test/path", "db.corp.test:443"),
+            ("http://192.0.2.1:8080/?q=1", "192.0.2.1:8080"),
+            ("db.corp.test:5432", "db.corp.test:5432"),
+            ("db.corp.test", "db.corp.test:443"),
+            ("2001:0DB8::80", "[2001:db8::80]:443"),
+            ("[fd00::1]:8443", "[fd00::1]:8443"),
+            ("https://[2001:db8::5]#demo", "[2001:db8::5]:443"),
+            ("http://[2001:db8::5]/index", "[2001:db8::5]:80"),
+            ("https://[2001:db8::5]:8443?x=y", "[2001:db8::5]:8443"),
+        ] {
+            let target = Target::diagnostic(input).unwrap();
+            assert_eq!(target.to_string(), expected);
+            assert_eq!(Target::diagnostic(expected), Ok(target));
+        }
+        for input in [
+            "",
+            "https://",
+            "ftp://host.test",
+            "http://user@host.test",
+            "http://a:0",
+            "a:65536",
+            "https://[::1]x",
+            "https://2001:db8::1",
+            "[example.com]",
+            "[::ffff:192.0.2.1]",
+            "http://x:",
+            ":::/64",
+        ] {
+            assert!(Target::diagnostic(input).is_err(), "{input}");
+        }
+        assert!(Target::parse("2001:db8::1:443", None).is_err());
+        assert!(Target::diagnostic("::1").is_ok_and(|t| !t.clash_destination()));
+    }
+
+    #[test]
+    fn ipv6_prefixes_are_indexed_by_family_and_port() {
+        let net = Pattern::parse("2001:db8:1::9/64").unwrap();
+        let host = Pattern::parse("2001:db8:1::9").unwrap();
+        assert_eq!(net.to_string(), "2001:db8:1::/64");
+        assert_eq!(host, Pattern::parse("2001:db8:1::9/128").unwrap());
+        assert_eq!(host.intersection(&net), Some(host.clone()));
+        assert!(net.covers(&host) && !host.covers(&net));
+        assert!(!net.overlaps(&Pattern::parse("0.0.0.0/0").unwrap()));
+        let rule = Resource {
+            pattern: net,
+            first: 8443,
+            last: 8443,
+            channel: Channel::Manual,
+        };
+        assert!(Protocol::Mihomo.plugin().accepts_route(&rule));
+        assert!(!Protocol::EasyConnect.plugin().accepts_route(&rule));
+        let mut indexed: crate::Grants = vec![rule; 64].into();
+        indexed.edit().push(Resource {
+            pattern: Pattern::parse("192.0.2.0/24").unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::Manual,
+        });
+        for (ip, port, ok) in [
+            ("2001:db8:1::1", 8443, true),
+            ("2001:db8:1::1", 443, false),
+            ("2001:db8:2::1", 8443, false),
+            ("192.0.2.1", 443, true),
+        ] {
+            assert_eq!(indexed.allows(&Target::new(ip, port).unwrap()), ok);
+        }
+    }
+
+    #[test]
     fn zero_alloc_validation_and_pattern_matching_match_legacy_semantics() {
         for host in [
             "db.corp.test",
@@ -1360,7 +1737,7 @@ mod tests {
             "10.0.0.5",
             "10.0.0.200",
         ] {
-            let ip = host.parse::<Ipv4Addr>().ok();
+            let ip = host.parse::<IpAddr>().ok();
             for p in &valid_patterns {
                 assert_eq!(p.matches_with_ip(host, ip), p.matches(host));
             }

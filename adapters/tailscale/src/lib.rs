@@ -6,7 +6,7 @@ use pagalink_contracts::{
     wire::{DerpFailure, DerpRetry, GatewayInfo, MAX_RESOURCES, SessionId},
     *,
 };
-use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel};
+use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel, Udp};
 use pagalink_vpn_net::Gateway;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -525,6 +525,55 @@ impl Tunnel for Tailnet {
             }]
         };
         Ok(Tcp::new(socket, required))
+    }
+    async fn dial_udp(&self, target: Target) -> Result<Udp> {
+        let lock = self.device.read().await;
+        let device = lock.as_ref().ok_or(Fault::ProfileOffline)?;
+        let ip = current(device, self.accept_routes)
+            .await?
+            .resolve(&target)?;
+        // Pass the already validated IP. Never re-resolve a tailnet name via
+        // the host or enable forwarding on an inbound port.
+        let peer = std::net::SocketAddr::from((ip, target.port));
+        let (local, _) = device.tailscale_ips().await.map_err(|_| Fault::Network)?;
+        let socket = device
+            .udp_bind((local, 0).into())
+            .await
+            .map_err(|_| Fault::Network)?;
+        if current(device, self.accept_routes)
+            .await?
+            .resolve(&target)?
+            != ip
+        {
+            return Err(Fault::Stale);
+        }
+        let required = if target.host == ip.to_string() {
+            vec![]
+        } else {
+            vec![Target::new(&ip.to_string(), target.port)?]
+        };
+        Ok(Udp::new(required, move |mut link| async move {
+            let (tx, mut rx) = link.split();
+            let upload = async {
+                loop {
+                    let data = rx.recv().await?;
+                    socket
+                        .send_to(peer, &data)
+                        .await
+                        .map_err(|_| Fault::Network)?;
+                }
+            };
+            let download = async {
+                loop {
+                    let (from, data) =
+                        socket.recv_from_bytes().await.map_err(|_| Fault::Network)?;
+                    if from == peer && data.len() <= wire::MAX_DATAGRAM {
+                        tx.send(data.to_vec()).await?;
+                    }
+                }
+            };
+            tokio::select! { result = upload => result, result = download => result }
+        }))
     }
     async fn shutdown(&self) {
         if let Some(device) = self.device.write().await.take() {

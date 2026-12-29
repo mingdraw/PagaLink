@@ -1,4 +1,7 @@
-use crate::route::{Decision, LocalNetworks, Router, Source};
+use crate::{
+    connections::{ConnectionLog, ConnectionRoute, DialPath, Transport},
+    route::{Decision, LocalNetworks, Router, Source},
+};
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::mux::{self, Flow, Mux, Outbox};
 use std::{
@@ -6,7 +9,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -24,6 +27,17 @@ pub use nodes::NodeQuestion;
 
 const CLEANUP: Duration = Duration::from_secs(4);
 const MAX_SESSIONS: usize = 16;
+
+fn approved_manual(r: &Resource, manual: &HashSet<&Resource>) -> bool {
+    match r.channel {
+        Channel::Manual | Channel::ManualDns => manual.contains(r),
+        Channel::ManualTcp => manual.contains(&Resource {
+            channel: Channel::Manual,
+            ..r.clone()
+        }),
+        _ => true,
+    }
+}
 
 fn terminal_phase(error: Fault) -> Phase {
     match error {
@@ -48,16 +62,17 @@ fn terminal_phase(error: Fault) -> Phase {
 }
 /// Only a fresh read from an opted-in credential store can authorize silent re-login.
 pub type PasswordSource = Arc<dyn Fn(Uuid) -> Result<Secret> + Send + Sync>;
+pub type ClashCacheSource = Arc<dyn Fn(&Profile) -> Result<ClashCache> + Send + Sync>;
 
 /// Actual VPN dials only, never inferred from login or the local TUN handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TcpAttempt {
+pub struct PathAttempt {
     pub when: Instant,
     pub elapsed: Duration,
     pub result: Result<()>,
     pub unified: bool,
 }
-impl TcpAttempt {
+impl PathAttempt {
     /// Latency and time are sampled with traffic counters. An entrance or
     /// outcome change also needs an immediate status and journal update.
     pub fn changed_outcome(self, previous: Option<Self>) -> bool {
@@ -65,25 +80,54 @@ impl TcpAttempt {
     }
 }
 
-/// Keep no destination strings or response bodies. A per-session key makes
-/// these tags useful only for looking up an explicitly entered destination.
-#[derive(Default)]
-struct TcpHistory {
-    key: RandomState,
-    recent: VecDeque<(u64, TcpAttempt)>,
+/// A per-session key makes these tags useful only for looking up an explicitly
+/// entered target. Policy labels stay in bounded memory, never in profile logs.
+struct Observation {
+    tag: u64,
+    attempt: PathAttempt,
+    clash: Option<Arc<ClashTrace>>,
+    // A first datagram may fail after association. The callback belongs to
+    // this attempt only, even after a newer association to the same peer.
+    udp_failure: Option<Arc<OnceLock<Fault>>>,
 }
-impl TcpHistory {
-    fn record(&mut self, tag: u64, attempt: TcpAttempt) {
-        self.recent.retain(|(old, _)| *old != tag);
-        self.recent.push_front((tag, attempt));
+impl Observation {
+    fn outcome(&self) -> PathAttempt {
+        let mut attempt = self.attempt;
+        if let Some(reason) = self.udp_failure.as_deref().and_then(OnceLock::get) {
+            attempt.result = Err(*reason);
+        }
+        attempt
+    }
+}
+
+#[derive(Default)]
+struct DialEvidence {
+    path: DialPath,
+    udp_failure: Option<Arc<OnceLock<Fault>>>,
+}
+
+#[derive(Default)]
+struct PathHistory {
+    key: RandomState,
+    recent: VecDeque<Observation>,
+}
+impl PathHistory {
+    fn tag(&self, target: &Target, unified: bool, transport: Transport) -> u64 {
+        self.key.hash_one((target, unified, transport))
+    }
+    fn record(&mut self, tag: u64, attempt: PathAttempt, evidence: &DialEvidence) {
+        self.recent.retain(|old| old.tag != tag);
+        self.recent.push_front(Observation {
+            tag,
+            attempt,
+            clash: evidence.path.clash.clone(),
+            udp_failure: evidence.udp_failure.clone(),
+        });
         self.recent.truncate(64);
     }
-    fn get(&self, target: &Target, unified: bool) -> Option<TcpAttempt> {
-        let tag = self.key.hash_one((target, unified));
-        self.recent
-            .iter()
-            .find(|(key, _)| *key == tag)
-            .map(|(_, a)| *a)
+    fn get(&self, target: &Target, unified: bool, transport: Transport) -> Option<&Observation> {
+        let tag = self.tag(target, unified, transport);
+        self.recent.iter().find(|item| item.tag == tag)
     }
 }
 
@@ -99,6 +143,8 @@ pub struct ProfileStatus {
     pub phase: Phase,
     pub error: Option<Fault>,
     pub snapshot: Option<Arc<Snapshot>>,
+    /// Present only for an atomically validated Mihomo publication.
+    pub clash: Option<Arc<ClashState>>,
     /// Unix seconds when this session's latest valid publication was accepted.
     pub synced_at: Option<u64>,
     pub challenge: Option<Arc<Challenge>>,
@@ -107,7 +153,7 @@ pub struct ProfileStatus {
     pub login_path: Option<LoginPath>,
     pub last_grants: usize,
     pub opened: u64,
-    pub last_tcp: Option<TcpAttempt>,
+    pub last_tcp: Option<PathAttempt>,
     pub derp_retry: Option<DerpRetry>,
     /// Last idle check (Unix seconds, outcome), separate from business traffic.
     pub idle_check: Option<(u64, Result<()>)>,
@@ -124,12 +170,26 @@ pub struct ProfileStatus {
     pub since: Option<Instant>,
 }
 impl ProfileStatus {
+    pub fn permits(&self, target: &Target) -> bool {
+        self.permits_for(target, Transport::Tcp)
+    }
+    fn permits_for(&self, target: &Target, transport: Transport) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            if self.clash.is_some() {
+                target.clash_destination()
+            } else {
+                s.resources.allows_for(target, transport)
+            }
+        })
+    }
+
     fn new(id: SessionId, attempts: u8) -> Self {
         Self {
             id,
             phase: Phase::Starting,
             error: None,
             snapshot: None,
+            clash: None,
             synced_at: None,
             challenge: None,
             authenticated: false,
@@ -157,6 +217,10 @@ pub enum SessionUpdate {
     Active(Secret),
     Expired(Option<Secret>),
 }
+pub enum ClashUpdate {
+    Policy(ClashState, ClashCache),
+    Revoked(Uuid),
+}
 struct Slot {
     lifecycle: Uuid,
     /// Valid for this connection only, unless the controller separately saves it.
@@ -165,6 +229,9 @@ struct Slot {
     routes_dirty: bool,
     pending_resume: Option<Secret>,
     saved_session: Option<SessionUpdate>,
+    clash_update: Option<ClashUpdate>,
+    clash_recheck: bool,
+    datagrams: bool,
     allow_save: bool,
     credentials_revoked: bool,
     status: ProfileStatus,
@@ -172,7 +239,7 @@ struct Slot {
     cancel: CancellationToken,
     finished: watch::Receiver<bool>,
     next_flow: u64,
-    tcp_history: TcpHistory,
+    path_history: PathHistory,
     idle: idle::Timer,
     refresh_epoch: u64,
     refresh_after_login: bool,
@@ -186,6 +253,9 @@ impl Slot {
             routes_dirty: false,
             pending_resume: None,
             saved_session: None,
+            clash_update: None,
+            clash_recheck: false,
+            datagrams: false,
             allow_save: false,
             credentials_revoked: false,
             status: ProfileStatus::new(id, 0),
@@ -193,7 +263,7 @@ impl Slot {
             cancel,
             finished,
             next_flow: 0,
-            tcp_history: TcpHistory::default(),
+            path_history: PathHistory::default(),
             idle: idle::Timer::default(),
             refresh_epoch: 0,
             refresh_after_login: false,
@@ -216,7 +286,7 @@ impl Slot {
     fn revoke(&mut self) {
         self.idle = idle::Timer::default();
         self.status = self.read(None);
-        self.tcp_history = TcpHistory::default();
+        self.path_history = PathHistory::default();
         self.status.last_tcp = None;
         self.status.derp_retry = None;
         self.refresh_epoch = 0;
@@ -224,6 +294,7 @@ impl Slot {
         self.status.challenge = None;
         self.nodes = nodes::Reviews::default();
         self.status.snapshot = None;
+        self.status.clash = None;
         self.status.synced_at = None;
         self.status.since = None;
         self.status.flows = 0;
@@ -246,6 +317,14 @@ impl Slot {
         self.status.error = None;
     }
     fn request_refresh(&mut self, routes: &[Resource], suspended: bool) -> Result<()> {
+        self.refresh_policy(routes, suspended, false)
+    }
+    fn refresh_policy(
+        &mut self,
+        routes: &[Resource],
+        suspended: bool,
+        explicit: bool,
+    ) -> Result<()> {
         self.status.phase = Phase::Preparing;
         self.idle.pause();
         self.nodes.cancel_pending();
@@ -261,17 +340,33 @@ impl Slot {
                     epoch: self.refresh_epoch,
                     routes: routes.to_vec(),
                 }
+            } else if self.clash_recheck && !explicit {
+                Message::RecheckClash(self.refresh_epoch)
             } else {
                 Message::Refresh(self.refresh_epoch)
             },
         )
     }
     fn authorize(&self, t: &Target) -> Result<u64> {
+        self.authorize_for(t, Transport::Tcp)
+    }
+    fn authorize_for(&self, t: &Target, transport: Transport) -> Result<u64> {
         if self.status.phase != Phase::Ready {
             return Err(Fault::ProfileOffline);
         }
         let snapshot = self.status.snapshot.as_ref().ok_or(Fault::ProfileOffline)?;
-        if !snapshot.allows(t) {
+        if t.is_ipv6() {
+            let Some(state) = &self.status.clash else {
+                return Err(Fault::UnsupportedAddress);
+            };
+            if state.catalog.is_none() {
+                return Err(Fault::PluginVersion);
+            }
+        }
+        if transport == Transport::Udp && !self.datagrams {
+            return Err(Fault::UdpUnsupported);
+        }
+        if !self.status.permits_for(t, transport) {
             return Err(Fault::AccessDenied);
         }
         Ok(snapshot.revision)
@@ -283,6 +378,18 @@ impl Slot {
             self.idle = idle::Timer::default();
         }
     }
+    fn register_udp(
+        &mut self,
+        target: &Target,
+        revision: u64,
+        binding: Option<ClashBinding>,
+    ) -> Result<Flow> {
+        let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
+        self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
+        let mut flow = mux.register_for(self.next_flow, target.clone(), Transport::Udp)?;
+        flow.request_udp(revision, target.clone(), binding)?;
+        Ok(flow)
+    }
     fn register_flow(
         &mut self,
         profile: &Profile,
@@ -290,6 +397,7 @@ impl Slot {
         revision: u64,
         prompts: bool,
         purpose: TcpPurpose,
+        binding: Option<ClashBinding>,
     ) -> Result<Flow> {
         let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
         self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
@@ -299,7 +407,20 @@ impl Slot {
         }
         let nodes = (prompts && profile.protocol.plugin().capabilities.node_review)
             .then(|| self.nodes.trust(profile));
-        flow.request(revision, target.clone(), nodes, purpose)?;
+        if let Some(binding) = binding {
+            if profile.protocol != Protocol::Mihomo
+                || self
+                    .status
+                    .plugin_version
+                    .as_ref()
+                    .is_none_or(|p| p.ipc < 29)
+            {
+                return Err(Fault::PluginVersion);
+            }
+            flow.request_clash(revision, target.clone(), binding, purpose)?;
+        } else {
+            flow.request(revision, target.clone(), nodes, purpose)?;
+        }
         Ok(flow)
     }
 }
@@ -310,6 +431,7 @@ struct State {
     local: LocalNetworks,
     profiles: HashMap<Uuid, Profile>,
     idle_targets: HashMap<Uuid, IdleTarget>,
+    clash_defaults: HashMap<Uuid, ClashDefaults>,
     shutting_down: bool,
     suspended: bool,
     controller_tick: Option<SystemTime>,
@@ -334,52 +456,154 @@ impl State {
                 .resources
                 .allows_if(target, |r| !matches!(r.pattern, Pattern::Network(_)))
     }
-    fn candidates(&self, bound: Option<Uuid>, target: &Target) -> (Vec<Uuid>, bool) {
+    fn candidates(
+        &self,
+        bound: Option<Uuid>,
+        target: &Target,
+        transport: Transport,
+    ) -> (Vec<Uuid>, bool) {
         let mut owners = vec![];
+        let mut clash = vec![];
+        let mut matching = vec![];
+        let mut reserved = false;
         let mut skipped = false;
         for (&id, slot) in &self.sessions {
-            let Some(snap) = slot
-                .status
-                .snapshot
-                .as_ref()
-                .filter(|s| slot.status.phase == Phase::Ready && s.allows(target))
-            else {
+            let Some(snap) = &slot.status.snapshot else {
                 continue;
             };
+            if transport == Transport::Udp && !slot.datagrams {
+                // An older plugin may publish a protocol-neutral subnet. It
+                // still owns it, but cannot compete with a usable UDP path.
+                reserved |=
+                    slot.status.clash.is_none() && snap.resources.allows_if(target, |_| true);
+                continue;
+            }
+            if slot.status.clash.is_some() {
+                if slot.status.phase == Phase::Ready && target.clash_destination() {
+                    clash.push(id);
+                    if snap.resources.allows_for(target, transport) {
+                        matching.push(id);
+                    }
+                }
+                continue;
+            }
+            if !snap.resources.allows_for(target, transport) {
+                // A TCP-only ACL must not route the UDP peer into an unrelated
+                // subscription's catch-all or the physical interface.
+                reserved |= snap.resources.allows_if(target, |_| true);
+                continue;
+            }
             if bound.is_none() && self.local_subnet(id, snap, target) {
                 skipped = true;
+            } else if slot.status.phase != Phase::Ready {
+                reserved = true;
             } else {
                 owners.push(id);
+            }
+        }
+        // A subscription's MATCH, DIRECT and even concrete domain hints must
+        // never claim enterprise traffic simply because its VPN is refreshing.
+        // An explicit user selection among concrete live matches is respected.
+        if !clash.is_empty() {
+            if bound.is_some() {
+                owners.extend(clash);
+            } else if !owners.is_empty() && !matching.is_empty() {
+                let mut combined = owners.clone();
+                combined.extend(matching);
+                if !self
+                    .router
+                    .decide_live(None, target, combined.clone())
+                    .rules
+                    .is_empty()
+                {
+                    owners = combined;
+                }
+            } else if owners.is_empty() && !reserved && !skipped {
+                let assigned = self.router.decide(None, target);
+                if assigned.owners.is_empty() {
+                    owners = if matching.is_empty() { clash } else { matching };
+                } else {
+                    owners.extend(clash.into_iter().filter(|id| assigned.owners.contains(id)));
+                }
             }
         }
         (owners, skipped)
     }
 
-    // Ranking can only choose among live candidates. A dial needs no rule
-    // provenance, but an empty set still needs the offline ownership check.
-    fn open_owner(&self, bound: Option<Uuid>, target: &Target) -> Result<Option<Uuid>> {
-        if bound.is_some() {
-            return Ok(bound);
+    // Keep the evidence next to the selection and authorization. An empty
+    // candidate set still needs the offline ownership check.
+    fn open_owner(
+        &self,
+        bound: Option<Uuid>,
+        target: &Target,
+        route: &mut ConnectionRoute,
+        transport: Transport,
+    ) -> Result<Option<Uuid>> {
+        *route = ConnectionRoute::Blocked;
+        let owners = if bound.is_some() {
+            vec![]
+        } else {
+            self.candidates(None, target, transport).0
+        };
+        let (decision, rule) = self.router.live_selection(bound, target, owners);
+        let id = match decision.owner() {
+            Err(Fault::NoRoute) => return Ok(None),
+            other => other?,
+        };
+        if let Some(profile) = self.profiles.get(&id) {
+            *route = ConnectionRoute::Vpn {
+                alias: profile.alias.clone(),
+                protocol: profile.protocol,
+                source: decision.source.unwrap_or(Source::Automatic),
+                pattern: rule.map(|r| r.pattern.clone()),
+            };
         }
-        let (owners, _) = self.candidates(None, target);
-        if let [only] = owners.as_slice() {
-            return Ok(Some(*only));
+        Ok(Some(id))
+    }
+
+    // Diagnostics and live opens must agree on blocked vs unclaimed traffic.
+    fn unowned_fault(&self, target: &Target, transport: Transport) -> Option<Fault> {
+        if transport == Transport::Udp
+            && self.sessions.values().any(|s| {
+                !s.datagrams
+                    && s.status.phase == Phase::Ready
+                    && (s.status.clash.is_some() && target.clash_destination()
+                        || s.status
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snap| snap.resources.allows_if(target, |_| true)))
+            })
+        {
+            return Some(Fault::UdpUnsupported);
         }
-        let decision = self.router.decide_live(None, target, owners);
-        match decision.owner() {
-            Err(Fault::NoRoute) => Ok(None),
-            result => result.map(Some),
+        if self.sessions.values().any(|s| {
+            s.status.phase == Phase::Ready
+                && s.status.snapshot.as_ref().is_some_and(|snap| {
+                    snap.resources
+                        .allows_if(target, |r| !r.channel.supports(transport))
+                })
+        }) {
+            return Some(Fault::AccessDenied);
         }
+        if self.claimed(target)
+            || self.sessions.values().any(|s| {
+                s.status.clash.is_some()
+                    && s.status.phase != Phase::Ready
+                    && target.clash_destination()
+            })
+        {
+            return Some(Fault::ProfileOffline);
+        }
+        None
     }
 
     // A session being revalidated can still own the target. Its traffic
     // must not leak through a LAN exception belonging to another session.
     fn claimed(&self, target: &Target) -> bool {
         self.sessions.iter().any(|(&id, slot)| {
-            slot.status
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.allows(target) && !self.local_subnet(id, s, target))
+            slot.status.snapshot.as_ref().is_some_and(|s| {
+                s.resources.allows_if(target, |_| true) && !self.local_subnet(id, s, target)
+            })
         })
     }
 
@@ -421,10 +645,12 @@ impl State {
 #[derive(Clone)]
 pub struct Engine {
     state: Arc<Mutex<State>>,
+    connections: Arc<ConnectionLog>,
     changes: watch::Sender<u64>,
     generation: Arc<AtomicU64>,
     credentials: Option<PasswordSource>,
     sessions_source: Option<PasswordSource>,
+    clash_cache_source: Option<ClashCacheSource>,
     certificate_prompts: bool,
     plugin_dir: PathBuf,
 }
@@ -433,7 +659,16 @@ pub struct Diagnosis {
     pub decision: Decision,
     pub authorization: Result<u64>,
     pub advertised_by: Vec<Uuid>,
-    pub recent_tcp: Option<TcpAttempt>,
+    pub recent_tcp: Option<PathAttempt>,
+    pub recent_udp: Option<PathAttempt>,
+    pub recent_clash: Option<Arc<ClashTrace>>,
+}
+
+/// The manual probe is kept separate from ordinary application activity.
+#[derive(Clone, Debug)]
+pub struct PathVerification {
+    pub result: Result<Duration>,
+    pub clash: Option<Arc<ClashTrace>>,
 }
 
 /// Keep validation tied to the exact immutable settings being installed.
@@ -447,10 +682,12 @@ impl Engine {
         let (changes, _) = watch::channel(0);
         let engine = Self {
             state: Arc::default(),
+            connections: Arc::default(),
             changes,
             generation: Arc::default(),
             credentials: None,
             sessions_source: None,
+            clash_cache_source: None,
             certificate_prompts: false,
             plugin_dir: std::env::current_exe()
                 .map_err(|_| Fault::MissingProcess)?
@@ -467,6 +704,22 @@ impl Engine {
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
+    pub fn connections(&self) -> &ConnectionLog {
+        &self.connections
+    }
+    pub(crate) fn supports_ipv6(&self, bound: Option<Uuid>) -> bool {
+        let state = self.state.lock().unwrap();
+        match bound {
+            Some(id) => state
+                .profiles
+                .get(&id)
+                .is_some_and(|p| p.protocol.plugin().ipv6_tcp),
+            None => state
+                .profiles
+                .values()
+                .any(|p| p.protocol.plugin().ipv6_tcp),
+        }
+    }
     /// Integration tests live in Cargo's hashed build directory. The actual
     /// desktop always uses its sibling and never reads a path from a profile.
     #[cfg(feature = "integration-tests")]
@@ -480,6 +733,12 @@ impl Engine {
     }
     pub fn with_session_source(mut self, source: PasswordSource) -> Self {
         self.sessions_source = Some(source);
+        self
+    }
+    /// A host with persistent subscriptions must never silently switch from
+    /// a missing, mismatched or unreadable cache to a network login.
+    pub fn with_clash_cache_source(mut self, source: ClashCacheSource) -> Self {
+        self.clash_cache_source = Some(source);
         self
     }
     /// Read fresh vault references on both a user click and a network retry.
@@ -530,11 +789,36 @@ impl Engine {
             sessions,
             profiles: previous,
             idle_targets,
+            clash_defaults,
             router: old_router,
             suspended,
             ..
         } = &mut *state;
         for (id, slot) in sessions.iter().filter(|(_, s)| s.status.phase.active()) {
+            if router.has_clash_bindings(*id)
+                && slot
+                    .status
+                    .plugin_version
+                    .as_ref()
+                    .is_some_and(|p| p.ipc < 29)
+            {
+                return Err(Fault::PluginVersion);
+            }
+            if clash_defaults.get(id) != config.clash_defaults.get(id) {
+                return Err(Fault::Busy);
+            }
+            if slot
+                .status
+                .clash
+                .as_ref()
+                .is_some_and(|c| c.catalog.is_none())
+                && router
+                    .manual_routes(*id)
+                    .iter()
+                    .any(|r| matches!(r.pattern, Pattern::Network6(_)))
+            {
+                return Err(Fault::PluginVersion);
+            }
             let (old, next) = (previous.get(id), profiles.get(id));
             if old != next
                 && !old
@@ -559,6 +843,13 @@ impl Engine {
                 slot.sync_idle(config.idle_targets.get(id));
             }
             let routes = router.manual_routes(*id);
+            if (router.has_clash_bindings(*id) || old_router.has_clash_bindings(*id))
+                && let Some(mux) = &slot.mux
+            {
+                // A group-only edit leaves the capture hints unchanged. Revoke
+                // just the affected old/pending streams before new opens.
+                mux.retain(|t| router.clash_binding(*id, t) == old_router.clash_binding(*id, t));
+            }
             if !slot.status.phase.active() || routes == old_router.manual_routes(*id) {
                 continue;
             }
@@ -569,10 +860,13 @@ impl Engine {
             };
             if let Some(m) = &slot.mux {
                 let manual: HashSet<_> = routes.iter().collect();
-                m.retain(|t| {
-                    snapshot
-                        .resources
-                        .allows_if(t, |r| !r.manual() || manual.contains(r))
+                m.retain_for(|t, transport| {
+                    if slot.status.clash.is_some() {
+                        return t.clash_destination();
+                    }
+                    snapshot.resources.allows_if(t, |r| {
+                        r.channel.supports(transport) && approved_manual(r, &manual)
+                    })
                 });
             }
             if slot.request_refresh(routes, *suspended).is_err() {
@@ -580,6 +874,7 @@ impl Engine {
             }
         }
         idle_targets.clone_from(&config.idle_targets);
+        clash_defaults.clone_from(&config.clash_defaults);
         *previous = profiles;
         let previous_router = std::mem::replace(old_router, router.clone());
         drop(state);
@@ -600,12 +895,26 @@ impl Engine {
         if let Some(slot) = self.state.lock().unwrap().sessions.get_mut(&profile) {
             slot.allow_save = false;
             slot.saved_session = None;
+            slot.clash_update = None;
             slot.credentials_revoked = true;
             slot.pending_resume = None;
         }
     }
 
     /// Keep credentials out of cloneable UI status and diagnostic snapshots.
+    pub fn take_clash_update(&self, id: SessionId) -> Option<ClashUpdate> {
+        let mut state = self.state.lock().unwrap();
+        let source = state.profiles.get(&id.profile)?.clash_source()?;
+        let slot = state.sessions.get_mut(&id.profile)?;
+        if slot.status.id != id || slot.credentials_revoked {
+            return None;
+        }
+        slot.clash_update.take().filter(|update| match update {
+            ClashUpdate::Policy(_, cache) => cache.source() == source,
+            ClashUpdate::Revoked(revoked) => *revoked == source,
+        })
+    }
+
     pub fn take_session_update(&self, id: SessionId) -> Option<SessionUpdate> {
         let mut state = self.state.lock().unwrap();
         let State {
@@ -634,36 +943,60 @@ impl Engine {
         (state.statuses(), state.local.clone(), state.router.clone())
     }
     pub fn diagnose(&self, bound: Option<Uuid>, target: &Target) -> Diagnosis {
+        self.diagnose_for(bound, target, Transport::Tcp)
+    }
+    /// Read-only: select and authorize for one protocol. Only return actual
+    /// traffic observed for the same target, scope, protocol and session.
+    pub fn diagnose_for(
+        &self,
+        bound: Option<Uuid>,
+        target: &Target,
+        transport: Transport,
+    ) -> Diagnosis {
         let state = self.state.lock().unwrap();
         // Only diagnostics need a sorted copy of all candidates before ranking.
-        let (mut advertised_by, skipped) = state.candidates(bound, target);
+        let (mut advertised_by, skipped) = state.candidates(bound, target, transport);
         let mut decision = state
             .router
             .decide_live(bound, target, advertised_by.clone());
-        if skipped && decision.owners.is_empty() && !state.claimed(target) {
-            decision.source = Some(Source::LocalNetwork);
-        }
-        if state.controller_late(SystemTime::now()) {
+        if state.shutting_down || state.controller_late(SystemTime::now()) {
             return Diagnosis {
                 decision,
                 authorization: Err(Fault::ProfileOffline),
                 advertised_by: vec![],
                 recent_tcp: None,
+                recent_udp: None,
+                recent_clash: None,
             };
         }
         advertised_by.sort_unstable();
         let owner = decision
             .owner()
             .and_then(|id| state.sessions.get(&id).ok_or(Fault::ProfileOffline));
-        let authorization = owner.and_then(|s| s.authorize(target));
-        let recent_tcp = owner
+        let authorization = match owner {
+            Err(Fault::NoRoute) => Err(state
+                .unowned_fault(target, transport)
+                .unwrap_or(Fault::NoRoute)),
+            Err(error) => Err(error),
+            Ok(slot) => slot.authorize_for(target, transport),
+        };
+        if skipped && authorization == Err(Fault::NoRoute) {
+            decision.source = Some(Source::LocalNetwork);
+        }
+        let recent = owner
             .ok()
-            .and_then(|s| s.tcp_history.get(target, bound.is_none()));
+            .and_then(|s| s.path_history.get(target, bound.is_none(), transport));
+        let (recent_tcp, recent_udp) = match transport {
+            Transport::Tcp => (recent.map(Observation::outcome), None),
+            Transport::Udp => (None, recent.map(Observation::outcome)),
+        };
         Diagnosis {
             decision,
             authorization,
             advertised_by,
             recent_tcp,
+            recent_udp,
+            recent_clash: recent.and_then(|item| item.clash.clone()),
         }
     }
     fn scoped<T>(&self, id: SessionId, action: impl FnOnce(&mut Slot) -> Result<T>) -> Result<T> {
@@ -867,7 +1200,13 @@ impl Engine {
         };
         let test = async {
             let flow = self
-                .open_at(Some(id.profile), target, Some((id, revision)))
+                .open_at(
+                    Some(id.profile),
+                    &target,
+                    Some((id, revision)),
+                    &mut DialEvidence::default(),
+                    Transport::Tcp,
+                )
                 .await?;
             let (proxy, mut user) = tokio::io::duplex(256);
             let exchange = async {
@@ -898,7 +1237,38 @@ impl Engine {
             if s.status.phase != Phase::Ready {
                 return Err(Fault::ProfileOffline);
             }
-            s.request_refresh(routes, suspended)
+            s.refresh_policy(routes, suspended, true)
+        })?;
+        self.notify_change();
+        Ok(())
+    }
+    pub fn select_clash(&self, id: SessionId, revision: u64, choice: ClashChoice) -> Result<()> {
+        self.scoped(id, |s| {
+            if s.status.phase != Phase::Ready
+                || s.status
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|v| v.revision != revision)
+            {
+                return Err(Fault::Stale);
+            }
+            if !s.status.clash.as_ref().is_some_and(|v| v.accepts(choice)) {
+                return Err(Fault::InvalidProfile);
+            }
+            let epoch = s.refresh_epoch.checked_add(1).ok_or(Fault::Protocol)?;
+            s.mux
+                .as_ref()
+                .ok_or(Fault::ProfileOffline)?
+                .out
+                .send(Message::ClashControl {
+                    epoch,
+                    revision,
+                    choice,
+                })?;
+            s.refresh_epoch = epoch;
+            s.status.phase = Phase::Preparing;
+            s.idle.pause();
+            Ok(())
         })?;
         self.notify_change();
         Ok(())
@@ -976,7 +1346,7 @@ impl Engine {
         profile: Uuid,
         approved: Option<&GatewayCertificate>,
     ) -> Result<GatewayInfo> {
-        let (cfg, request) = {
+        let cfg = {
             let state = self.state.lock().unwrap();
             if state.shutting_down {
                 return Err(Fault::Cancelled);
@@ -998,14 +1368,34 @@ impl Engine {
                 None => cfg.clone(),
             };
             cfg.validate()?;
-            let request = Message::CheckGateway {
-                protocol: cfg.protocol,
-                gateway: cfg.address()?.to_string(),
-                pin: cfg.certificate.as_ref().map(|cert| cert.sha256),
-            };
-            (cfg, request)
+            cfg
         };
-        let id = self.id(profile);
+        self.inspect_gateway(&cfg).await
+    }
+
+    /// A subscription must be loaded before its profile exists. Only the
+    /// HTTPS origin reaches this probe, never the path, token or node data.
+    pub async fn check_clash_site(&self, draft: &Profile) -> Result<GatewayInfo> {
+        if draft.protocol != Protocol::Mihomo
+            || !matches!(draft.options, ConnectionOptions::Mihomo { .. })
+            || draft.certificate.is_some()
+        {
+            return Err(Fault::InvalidProfile);
+        }
+        if self.state.lock().unwrap().shutting_down {
+            return Err(Fault::Cancelled);
+        }
+        draft.validate_login()?;
+        self.inspect_gateway(draft).await
+    }
+
+    async fn inspect_gateway(&self, cfg: &Profile) -> Result<GatewayInfo> {
+        let request = Message::CheckGateway {
+            protocol: cfg.protocol,
+            gateway: cfg.address()?.to_string(),
+            pin: cfg.certificate.as_ref().map(|cert| cert.sha256),
+        };
+        let id = self.id(cfg.id);
         let (mut child, _, ipc) = self.launch(id, cfg.protocol).await?;
         let exchange = async {
             let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
@@ -1031,7 +1421,7 @@ impl Engine {
                     Message::GatewayInfo(GatewayInfo::PasswordSetup { captcha }),
                 ) => Ok(GatewayInfo::PasswordSetup { captcha }),
                 (_, Message::GatewayInfo(GatewayInfo::Untrusted(cert)))
-                    if cfg.certificate.is_none() && cert.confirmed_profile(&cfg).is_ok() =>
+                    if cfg.certificate.is_none() && cert.confirmed_profile(cfg).is_ok() =>
                 {
                     Ok(GatewayInfo::Untrusted(cert))
                 }
@@ -1068,39 +1458,130 @@ impl Engine {
         revision: u64,
         target: Target,
     ) -> Result<Duration> {
+        self.verify_path(bound, session, revision, target)
+            .await
+            .result
+    }
+    pub async fn verify_path(
+        &self,
+        bound: Option<Uuid>,
+        session: SessionId,
+        revision: u64,
+        target: Target,
+    ) -> PathVerification {
+        self.verify_path_for(bound, session, revision, target, Transport::Tcp)
+            .await
+    }
+    /// Use the real session's open path, then close without writing payloads.
+    /// A UDP association proves the forwarding decision, not peer reachability.
+    pub async fn verify_path_for(
+        &self,
+        bound: Option<Uuid>,
+        session: SessionId,
+        revision: u64,
+        target: Target,
+        transport: Transport,
+    ) -> PathVerification {
         let start = Instant::now();
-        let connection = self
-            .open_at(bound, target, Some((session, revision)))
-            .await?
-            .ok_or(Fault::NoRoute)?;
-        drop(connection);
-        Ok(start.elapsed())
+        let mut evidence = DialEvidence::default();
+        let result = self
+            .open_at(
+                bound,
+                &target,
+                Some((session, revision)),
+                &mut evidence,
+                transport,
+            )
+            .await
+            .and_then(|flow| flow.ok_or(Fault::NoRoute))
+            .map(|_| start.elapsed());
+        PathVerification {
+            result,
+            clash: evidence.path.clash,
+        }
     }
     pub async fn open(&self, bound: Option<Uuid>, target: Target) -> Result<Flow> {
-        self.open_at(bound, target, None)
+        self.open_business(bound, target, false, Transport::Tcp)
             .await?
             .ok_or(Fault::NoRoute)
     }
     /// None means there was no match at selection time. A failed VPN open
     /// (even an upstream NoRoute) is an error, never a direct-connect retry.
     pub async fn transparent(&self, target: Target) -> Result<Option<Flow>> {
-        self.open_at(None, target, None).await
+        self.open_business(None, target, true, Transport::Tcp).await
     }
-    /// UDP is unsupported by the VPN adapters. Never send a VPN destination
-    /// outside the tunnel on the same port (including during a policy reload).
+    /// Only an unclaimed destination returns None. Never change the VPN or
+    /// fall back to direct on an unsupported node or failed association.
+    pub async fn transparent_udp(&self, target: Target) -> Result<Option<mux::Association>> {
+        self.open_business(None, target, true, Transport::Udp)
+            .await?
+            .map(Flow::into_udp)
+            .transpose()
+    }
+    async fn open_business(
+        &self,
+        bound: Option<Uuid>,
+        target: Target,
+        allow_direct: bool,
+        transport: Transport,
+    ) -> Result<Option<Flow>> {
+        let start = self.connections.begin();
+        let mut evidence = DialEvidence::default();
+        let mut result = self
+            .open_at(bound, &target, None, &mut evidence, transport)
+            .await;
+        let mut path = evidence.path;
+        let outcome = match &result {
+            // The transparent entrance records its own original-interface
+            // attempt, including a refusal to fall through during a reload.
+            Ok(None) if allow_direct => return result,
+            Ok(None) => {
+                path.route = ConnectionRoute::Unmatched;
+                Err(Fault::NoRoute)
+            }
+            Ok(Some(_)) => Ok(()),
+            Err(Fault::InvalidTarget) if !target.valid() => return result,
+            Err(error) => Err(*error),
+        };
+        let entry =
+            self.connections
+                .record_tracked(start, target.to_string(), transport, path, outcome);
+        if let Some(failure) = evidence.udp_failure
+            && let Ok(Some(flow)) = &mut result
+        {
+            let log = self.connections.clone();
+            flow.on_udp_failure(move |reason| {
+                let _ = failure.set(reason);
+                if let Some(id) = entry {
+                    log.udp_failed(id, reason);
+                }
+            });
+        }
+        result
+    }
+    /// Never send a VPN destination outside the tunnel on the same port
+    /// (including during a policy reload or with a protocol-specific ACL).
     pub fn unclaimed(&self, target: &Target) -> bool {
         let state = self.state.lock().unwrap();
         !state.shutting_down
             && !state.controller_late(SystemTime::now())
             && state.router.decide(None, target).owners.is_empty()
             && !state.claimed(target)
+            // A MATCH, a rule set or a compound rule cannot be represented
+            // by a split-route hint. Do not let plain UDP or an existing
+            // direct TCP relay bypass such a policy while it is active.
+            && !(target.clash_destination()
+                && state.sessions.values().any(|s| s.status.clash.is_some()))
     }
     async fn open_at(
         &self,
         bound: Option<Uuid>,
-        target: Target,
+        target: &Target,
         expected: Option<(SessionId, u64)>,
+        evidence: &mut DialEvidence,
+        transport: Transport,
     ) -> Result<Option<Flow>> {
+        let path = &mut evidence.path;
         if !target.valid() {
             return Err(Fault::InvalidTarget);
         }
@@ -1113,27 +1594,27 @@ impl Engine {
             revision: u64,
             tag: u64,
         }
-        let register = |resume: Option<(SessionId, u64)>| -> Result<Option<Pending>> {
+        let mut register = |resume: Option<(SessionId, u64)>| -> Result<Option<Pending>> {
             // Selection, version check, registration and wire ordering are one operation.
             let mut state = self.state.lock().unwrap();
             if state.shutting_down || state.controller_late(SystemTime::now()) {
                 return Err(Fault::ProfileOffline);
             }
-            let Some(id) = state.open_owner(bound, &target)? else {
+            let Some(id) = state.open_owner(bound, target, &mut path.route, transport)? else {
                 if resume.is_some() {
                     return Err(Fault::Stale);
                 }
-                if state.claimed(&target) {
-                    return Err(Fault::ProfileOffline);
-                }
-                return Ok(None);
+                return state.unowned_fault(target, transport).map_or(Ok(None), Err);
             };
             let State {
-                profiles, sessions, ..
+                profiles,
+                sessions,
+                router,
+                ..
             } = &mut *state;
             let profile = profiles.get(&id).ok_or(Fault::ProfileOffline)?;
             let s = sessions.get_mut(&id).ok_or(Fault::ProfileOffline)?;
-            let rev = s.authorize(&target)?;
+            let rev = s.authorize_for(target, transport)?;
             // After a review, use the latest publication of the very same
             // session, with a fresh route and authorization decision.
             if resume.is_some_and(|key| key != (s.status.id, s.refresh_epoch))
@@ -1143,14 +1624,20 @@ impl Engine {
             }
             // Even a short foreground attempt between ticks restarts idle time.
             s.idle.cancel_check();
-            let flow = s.register_flow(
-                profile,
-                &target,
-                rev,
-                self.certificate_prompts,
-                TcpPurpose::Relay,
-            )?;
-            let tag = s.tcp_history.key.hash_one((&target, unified));
+            let binding = router.clash_binding(id, target);
+            let flow = if transport == Transport::Udp {
+                s.register_udp(target, rev, binding)?
+            } else {
+                s.register_flow(
+                    profile,
+                    target,
+                    rev,
+                    self.certificate_prompts,
+                    TcpPurpose::Relay,
+                    binding,
+                )?
+            };
+            let tag = s.path_history.tag(target, unified, transport);
             Ok(Some(Pending {
                 flow,
                 session: s.status.id,
@@ -1170,10 +1657,11 @@ impl Engine {
             let mut retried = false;
             let mut deadline = start + mux::OPEN_TIMEOUT;
             loop {
-                match tokio::time::timeout_at(deadline, pending.flow.opened())
+                let outcome = tokio::time::timeout_at(deadline, pending.flow.opened())
                     .await
-                    .map_err(|_| Fault::Timeout)?
-                {
+                    .map_err(|_| Fault::Timeout)?;
+                path.clash = pending.flow.take_clash().map(Arc::from);
+                match outcome {
                     Ok(None) => return Ok(pending.flow),
                     Ok(Some(cert)) => {
                         drop(pending.flow);
@@ -1195,7 +1683,7 @@ impl Engine {
                             if s.refresh_epoch != epoch {
                                 return Err(Fault::Stale);
                             }
-                            Ok(s.authorize(&target)? <= pending.revision)
+                            Ok(s.authorize_for(target, transport)? <= pending.revision)
                         })? {
                             tokio::time::timeout_at(deadline, changes.changed())
                                 .await
@@ -1224,7 +1712,7 @@ impl Engine {
             if expected.is_some() || s.mux.is_none() {
                 return Ok(false);
             }
-            let attempt = TcpAttempt {
+            let attempt = PathAttempt {
                 when: Instant::now(),
                 elapsed: start.elapsed(),
                 result: result.as_ref().map(|_| ()).map_err(|e| *e),
@@ -1232,12 +1720,21 @@ impl Engine {
             };
             // Keep exact per-target diagnostics even when a burst of
             // successful dials has no new state for the controller.
-            s.tcp_history.record(tag, attempt);
-            Ok(attempt.changed_outcome(s.status.last_tcp.replace(attempt)))
+            if transport == Transport::Udp && result.is_ok() {
+                evidence.udp_failure = Some(Arc::new(OnceLock::new()));
+            }
+            s.path_history.record(tag, attempt, evidence);
+            Ok(transport == Transport::Tcp
+                && attempt.changed_outcome(s.status.last_tcp.replace(attempt)))
         });
         match changed {
             Ok(true) => self.notify_change(),
-            Err(error) if result.is_ok() => return Err(error),
+            Err(error) => {
+                evidence.path.clash = None;
+                if result.is_ok() {
+                    return Err(error);
+                }
+            }
             _ => {}
         }
         result.map(Some)
@@ -1387,8 +1884,29 @@ impl Engine {
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
         let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
+        let defaults = {
+            let state = self.state.lock().unwrap();
+            if state.router.has_clash_bindings(id.profile) && !ipc.clash_bindings() {
+                return Err(Fault::PluginVersion);
+            }
+            state.clash_defaults.get(&id.profile).cloned()
+        };
         let init = self.with_policy(id, |_, routes, _, _| {
-            Ok(if routes.is_empty() {
+            if !ipc.clash_config()
+                && (defaults.is_some()
+                    || routes
+                        .iter()
+                        .any(|r| matches!(r.pattern, Pattern::Network6(_))))
+            {
+                return Err(Fault::PluginVersion);
+            }
+            Ok(if let Some(defaults) = defaults {
+                Message::InitClash {
+                    profile: cfg.clone(),
+                    routes: routes.to_vec(),
+                    defaults,
+                }
+            } else if routes.is_empty() {
                 Message::Init(cfg.clone())
             } else {
                 Message::InitWithRoutes(cfg.clone(), routes.to_vec())
@@ -1403,6 +1921,29 @@ impl Engine {
             let _ = child.kill().await;
             return Err(error);
         }
+        let parts = if let (Some(source), Some(read)) =
+            (cfg.clash_source(), self.clash_cache_source.clone())
+        {
+            if !ipc.clash_cache() {
+                return Err(Fault::PluginVersion);
+            }
+            let profile = cfg.clone();
+            let load = tokio::task::spawn_blocking(move || {
+                let cache = read(&profile)?;
+                if cache.source() != source {
+                    return Err(Fault::Stale);
+                }
+                Ok(cache.parts().collect::<Vec<_>>())
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Fault::Cancelled),
+                result = timeout(Duration::from_secs(30), load) =>
+                    result.map_err(|_| Fault::Timeout)?.map_err(|_| Fault::Storage)??,
+            }
+        } else {
+            Vec::new()
+        };
         let out = Outbox::start(ipc, stdin);
         let mut input = FrameReader::new(ipc, stdout);
         let mux = Mux::new(out.clone());
@@ -1413,6 +1954,11 @@ impl Engine {
                     && cfg.certificate.is_none()
                     && s.status.attempts == 0;
                 s.mux = Some(mux.clone());
+                s.datagrams = ipc.datagrams();
+                s.clash_recheck = cfg.protocol == Protocol::Mihomo && ipc.clash_cache();
+                for part in parts {
+                    out.send(part)?;
+                }
                 s.status.pid = pid;
                 s.status.plugin_version = Some(PluginBuild {
                     version: plugin.version,
@@ -1442,6 +1988,11 @@ impl Engine {
         let mut timer = interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         timer.tick().await;
+        let mut archive = ClashCacheReader::default();
+        // A network change can supersede the publication already in the
+        // pipe. The plugin only sends an archive on replacement. Wait for the
+        // next accepted snapshot of this session, or a newer replacement.
+        let mut pending_cache = None;
         let result = loop {
             tokio::select! {
                 biased;
@@ -1478,13 +2029,35 @@ impl Engine {
                     match msg {
                         // A local lease change or rekey can also require a login.
                         // Only a plugin with evidence of logout may report one.
-                        Message::Failure(reason)=>break Err(if *ready { reason } else { reason.login_fault() }),
+                        Message::Failure(reason)=>{
+                            if let Fault::Subscription(failure)=reason && failure.denied()
+                                && let Some(source)=cfg.clash_source() {
+                                let _=self.scoped(id, |s|{
+                                    if !s.credentials_revoked {
+                                        s.clash_update=Some(ClashUpdate::Revoked(source));
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            break Err(if *ready { reason } else { reason.login_fault() })
+                        },
                         Message::Stopped=>break Err(Fault::ProcessLost),
                         Message::Pong=>{},
+                        Message::ClashCachePart(part) if cfg.protocol == Protocol::Mihomo && ipc.clash_cache()=>{
+                            if let Err(e)=archive.push(part){break Err(e)}
+                        },
                         Message::Stream{flow,signal}=>if let Err(e)=mux.dispatch(flow,signal){break Err(e)},
                         msg=>{
-                            let published=matches!(msg,Message::Publish(..));
-                            if let Err(e)=self.event(id,msg){break Err(e)}
+                            let published=matches!(msg,Message::Publish(..) | Message::ClashPublish { .. } | Message::ClashPolicy { snapshot: Some(_), .. });
+                            if matches!(msg, Message::ClashPolicy {snapshot:Some(_),..}) {
+                                let Some(source) = cfg.clash_source() else {break Err(Fault::Protocol)};
+                                match archive.finish(source) {
+                                    Ok(Some(cache))=>pending_cache=Some(cache),
+                                    Ok(None)=>{},
+                                    Err(e)=>break Err(e),
+                                }
+                            }
+                            if let Err(e)=self.event_with_cache(id,msg,&mut pending_cache){break Err(e)}
                             if published && !*ready {
                                 *ready=self.status(id.profile).is_some_and(|s|s.id == id && s.phase == Phase::Ready);
                             }
@@ -1516,7 +2089,47 @@ impl Engine {
         }
         result
     }
+    #[cfg(test)]
     fn event(&self, id: SessionId, msg: Message) -> Result<()> {
+        self.event_with_cache(id, msg, &mut None)
+    }
+    fn event_with_cache(
+        &self,
+        id: SessionId,
+        msg: Message,
+        cache: &mut Option<ClashCache>,
+    ) -> Result<()> {
+        let msg = match msg {
+            Message::ClashPolicy {
+                snapshot: Some(snapshot),
+                mut state,
+                catalog,
+            } => {
+                state.catalog = Some(catalog);
+                Message::ClashPublish { snapshot, state }
+            }
+            other => other,
+        };
+        let (msg, clash) = match msg {
+            Message::ClashPublish { snapshot, state } => {
+                if !state.valid()
+                    || self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .profiles
+                        .get(&id.profile)
+                        .is_none_or(|p| p.protocol != Protocol::Mihomo)
+                {
+                    return Err(Fault::Protocol);
+                }
+                (
+                    Message::Publish(snapshot, None, None),
+                    Some(Arc::new(state)),
+                )
+            }
+            msg => (msg, None),
+        };
         if let Message::Challenge(q) = &msg
             && (q.kind.confirmation().is_some()
                 || matches!(q.kind, ChallengeKind::ATrustReplace(_)))
@@ -1634,14 +2247,21 @@ impl Engine {
                         return s.request_refresh(routes, suspended);
                     }
                     let manual: HashSet<_> = routes.iter().collect();
-                    if snapshot.resources.iter().any(|r| {
-                        matches!(r.channel, Channel::Manual | Channel::ManualDns)
-                            && !manual.contains(r)
-                    }) {
+                    if snapshot
+                        .resources
+                        .iter()
+                        .any(|r| !approved_manual(r, &manual))
+                    {
                         return Err(Fault::Protocol);
                     }
                     if let Some(m) = &s.mux {
-                        m.retain(|t| snapshot.allows(t));
+                        m.retain_for(|t, transport| {
+                            if clash.is_some() {
+                                t.clash_destination()
+                            } else {
+                                snapshot.resources.allows_for(t, transport)
+                            }
+                        });
                     }
                     if let Some(value) = material {
                         if !(1..=65536).contains(&value.expose().len()) {
@@ -1651,7 +2271,14 @@ impl Engine {
                             s.saved_session = Some(SessionUpdate::Active(value));
                         }
                     }
+                    if let Some(cache) = cache.take()
+                        && !s.credentials_revoked
+                    {
+                        let base = cache.editor_state(clash.as_deref().ok_or(Fault::Protocol)?)?;
+                        s.clash_update = Some(ClashUpdate::Policy(base, cache));
+                    }
                     s.status.login_path = path;
+                    s.status.clash = clash;
                     s.status.last_grants =
                         snapshot.resources.iter().filter(|r| !r.dns_only()).count();
                     s.status.snapshot = Some(Arc::new(snapshot));
@@ -1729,14 +2356,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_superseded_clash_refresh_waits_for_revalidation_before_saving() {
+        let source = Uuid::new_v4();
+        let profile = Profile {
+            protocol: Protocol::Mihomo,
+            gateway: "https://cache.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: source,
+            },
+            ..Profile::demo(false)
+        };
+        let id = profile.id;
+        let engine = Engine::new(&Settings {
+            profiles: vec![profile],
+            ..Default::default()
+        })
+        .unwrap();
+        let session = engine.id(id);
+        let mut slot = Slot::new(session, CancellationToken::new(), watch::channel(false).1);
+        slot.refresh_epoch = 2;
+        slot.status.phase = Phase::Preparing;
+        engine.state.lock().unwrap().sessions.insert(id, slot);
+        let message = |revision, refresh_epoch| Message::ClashPolicy {
+            state: ClashState {
+                mode: ClashMode::Direct,
+                rules: 1,
+                nodes: 1,
+                limited: false,
+                groups: Vec::new(),
+                warning: None,
+                catalog: None,
+            },
+            snapshot: Some(Snapshot {
+                revision,
+                refresh_epoch,
+                resources: Vec::new().into(),
+            }),
+            catalog: Arc::new(ClashCatalog::default()),
+        };
+        let archive =
+            || Some(ClashCache::new(source, 6, ClashMode::Rule, vec![], b"fixture").unwrap());
+        let mut pending = archive();
+        engine
+            .event_with_cache(session, message(1, 1), &mut pending)
+            .unwrap();
+        assert!(engine.take_clash_update(session).is_none());
+        assert!(pending.is_some());
+        engine
+            .event_with_cache(session, message(2, 2), &mut pending)
+            .unwrap();
+        assert!(pending.is_none());
+        assert!(
+            matches!(engine.take_clash_update(session),Some(ClashUpdate::Policy(state,cache)) if state.mode==ClashMode::Rule && cache.source()==source)
+        );
+        engine.stop_saving_session(id);
+        engine
+            .event_with_cache(session, message(3, 2), &mut archive())
+            .unwrap();
+        assert!(engine.take_clash_update(session).is_none());
+    }
+
+    #[test]
+    fn late_udp_failure_is_specific_to_its_association() {
+        let mut history = PathHistory::default();
+        let target = Target::new("test.example", 443).unwrap();
+        let tag = history.tag(&target, true, Transport::Udp);
+        let attempt = PathAttempt {
+            when: Instant::now(),
+            elapsed: Duration::ZERO,
+            result: Ok(()),
+            unified: true,
+        };
+        let record = |history: &mut PathHistory| {
+            let failure = Arc::new(OnceLock::new());
+            history.record(
+                tag,
+                attempt,
+                &DialEvidence {
+                    udp_failure: Some(failure.clone()),
+                    ..Default::default()
+                },
+            );
+            failure
+        };
+        let old = record(&mut history);
+        let current = record(&mut history);
+        old.set(Fault::Network).unwrap();
+        let read = || {
+            history
+                .get(&target, true, Transport::Udp)
+                .unwrap()
+                .outcome()
+                .result
+        };
+        assert_eq!(read(), Ok(()));
+        current.set(Fault::AccessDenied).unwrap();
+        assert_eq!(read(), Err(Fault::AccessDenied));
+        assert!(history.get(&target, false, Transport::Udp).is_none());
+        assert!(history.get(&target, true, Transport::Tcp).is_none());
+    }
+
+    #[test]
     fn tcp_notice_distinguishes_error_and_entrance_changes_from_elapsed_time() {
-        let ok = TcpAttempt {
+        let ok = PathAttempt {
             when: Instant::now(),
             elapsed: Duration::ZERO,
             result: Ok(()),
             unified: false,
         };
-        let later = TcpAttempt {
+        let later = PathAttempt {
             when: ok.when + Duration::from_secs(1),
             elapsed: Duration::from_millis(15),
             ..ok
@@ -1744,20 +2472,20 @@ mod tests {
         assert!(ok.changed_outcome(None));
         assert!(!later.changed_outcome(Some(ok)));
         assert!(
-            TcpAttempt {
+            PathAttempt {
                 unified: true,
                 ..later
             }
             .changed_outcome(Some(ok))
         );
-        let timeout = TcpAttempt {
+        let timeout = PathAttempt {
             result: Err(Fault::Timeout),
             ..later
         };
         assert!(timeout.changed_outcome(Some(ok)));
         assert!(!timeout.changed_outcome(Some(timeout)));
         assert!(
-            TcpAttempt {
+            PathAttempt {
                 result: Err(Fault::Network),
                 ..later
             }
@@ -1859,7 +2587,7 @@ mod tests {
             let mut slot = Slot::new(id, CancellationToken::new(), watch::channel(false).1);
             slot.mux = Some(mux.clone());
             let mut flow = slot
-                .register_flow(&profile, &target, 1, false, TcpPurpose::Relay)
+                .register_flow(&profile, &target, 1, false, TcpPurpose::Relay, None)
                 .unwrap();
             mux.dispatch(1, Signal::Opened).unwrap();
             assert!(flow.opened().await.unwrap().is_none());
@@ -1971,7 +2699,12 @@ mod tests {
         let home = Target::new("192.168.7.8", 443).unwrap();
         let owner = |t: &Target| {
             let decision = engine.diagnose(None, t).decision;
-            let dial = engine.state.lock().unwrap().open_owner(None, t);
+            let dial = engine.state.lock().unwrap().open_owner(
+                None,
+                t,
+                &mut ConnectionRoute::default(),
+                Transport::Tcp,
+            );
             assert_eq!(dial, decision.owner().map(Some));
             decision.owner()
         };
@@ -1994,6 +2727,23 @@ mod tests {
         assert!(engine.transparent(home.clone()).await.unwrap().is_none());
         assert!(engine.unclaimed(&home));
         assert_eq!(engine.diagnose(Some(node.id), &home).authorization, Ok(1));
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&node.id)
+            .unwrap()
+            .datagrams = true;
+        let udp = engine.diagnose_for(None, &home, Transport::Udp);
+        assert_eq!(udp.decision.source, Some(Source::LocalNetwork));
+        assert_eq!(udp.authorization, Err(Fault::NoRoute));
+        assert_eq!(
+            engine
+                .diagnose_for(Some(node.id), &home, Transport::Udp)
+                .authorization,
+            Ok(1)
+        );
         assert_eq!(owner(&Target::new(&home.host, 22).unwrap()), Ok(node.id));
         for host in ["192.168.7.11", "nas.lab.test", "192.168.8.8"] {
             let t = Target::new(host, 443).unwrap();
@@ -2002,6 +2752,9 @@ mod tests {
         }
         let second = install(&other, &["192.168.7.0/24"]);
         assert_eq!(owner(&home), Ok(other.id));
+        let udp = engine.diagnose_for(None, &home, Transport::Udp);
+        assert_ne!(udp.decision.source, Some(Source::LocalNetwork));
+        assert_eq!(udp.authorization, Err(Fault::UdpUnsupported));
         assert!(!engine.unclaimed(&home));
         engine.refresh(second).unwrap();
         assert!(!engine.unclaimed(&home));

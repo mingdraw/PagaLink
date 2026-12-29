@@ -110,6 +110,7 @@ impl Engine {
         let next = self.id(cfg.id);
         self.with_login_slot(id, cancel, |slot| {
             slot.pending_resume = resume;
+            slot.clash_update = None;
             slot.status = ProfileStatus::new(next, attempt + 1);
             Ok(())
         })

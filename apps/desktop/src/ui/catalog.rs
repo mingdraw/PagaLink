@@ -152,10 +152,13 @@ pub(super) fn route_row(
 
 fn source(resource: &Resource) -> &'static str {
     match resource.channel {
-        Channel::ManualDns => "手动 DNS",
+        Channel::ManualDns => "域名绑定",
         Channel::GatewayDns => "网关 DNS",
-        Channel::Manual => "手动 IP",
-        _ if resource.pattern.interval().is_none() => "网关域名",
+        Channel::Manual => "IP 绑定",
+        Channel::ManualTcp => "绑定 TCP",
+        Channel::NativeUdp | Channel::UserspaceUdp | Channel::GatewayUdp => "网关 UDP",
+        Channel::NativeTcp | Channel::UserspaceTcp | Channel::GatewayTcp => "网关 TCP",
+        _ if !resource.pattern.is_ip() => "网关域名",
         _ => "网关 IP",
     }
 }
@@ -173,12 +176,12 @@ enum Term<'a> {
 
 impl<'a> Term<'a> {
     fn parse(part: &'a str) -> Self {
-        if part.contains(':')
-            && let Ok(target) = Target::parse(part, None)
+        if part.parse::<std::net::IpAddr>().is_ok() {
+            Self::Address(part)
+        } else if part.contains(':')
+            && let Ok(target) = Target::diagnostic(part)
         {
             Self::Endpoint(part, target)
-        } else if part.parse::<Ipv4Addr>().is_ok() {
-            Self::Address(part)
         } else if (part.contains('/') || part.starts_with("*."))
             && let Ok(pattern) = Pattern::parse(part)
         {
@@ -285,13 +288,13 @@ impl Catalog {
         self.matches.clear();
         let query = self.query.to_lowercase().replace('–', "-");
         let terms: Vec<_> = query.split_whitespace().map(Term::parse).collect();
-        let matches =
-            |r: Span<'_>, owner: &str, source: &str| {
-                (self.scope == Scope::All
-                || (self.scope == Scope::Ip) == r.pattern.interval().is_some())
-                && terms.iter().all(|term| term.matches(r, owner)
-                    || matches!(term, Term::Text(s) if source.to_ascii_lowercase().contains(s)))
-            };
+        let matches = |r: Span<'_>, owner: &str, source: &str| {
+            (self.scope == Scope::All || (self.scope == Scope::Ip) == r.pattern.is_ip())
+                && terms.iter().all(|term| {
+                    term.matches(r, owner)
+                        || matches!(term, Term::Text(s) if source.to_ascii_lowercase().contains(s))
+                })
+        };
         let owners: Vec<_> = v
             .config
             .profiles
@@ -590,13 +593,13 @@ impl Dashboard {
             let Some(r) = v.live_grants(id).and_then(|grants| grants.get(i)) else {
                 continue;
             };
-            let is_ip = r.pattern.interval().is_some();
+            let is_ip = r.pattern.is_ip();
             let tint = if r.manual() { c.good } else { c.blue };
             let target = r.pattern.to_string();
             let grant = Span::grant(r);
             let ports = grant.ports();
             let (status, color, link) = preferences::status(v, id, grant, c);
-            // A source label such as "手动 IP" is meaningful only on the
+            // A source label such as "IP 绑定" is meaningful only on the
             // online list. Drill into the address and ports of the clicked row.
             let link = link.map(|tab| {
                 let query = match (r.first, r.last) {

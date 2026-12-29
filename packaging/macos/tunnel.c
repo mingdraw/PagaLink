@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_utun.h>
 #include <signal.h>
@@ -94,7 +95,7 @@ static bool valid_domain(const char *name) {
 
 // A fresh session owns each temporary key. Publish its replacement before
 // releasing the old session; a crash also releases the temporary DNS policy.
-static int dns_update(char *data, SCDynamicStoreRef *previous) {
+static int dns_update(char *data, SCDynamicStoreRef *previous, bool full) {
     static unsigned serial = 0;
     if (!*data) {
         if (*previous) CFRelease(*previous);
@@ -105,11 +106,14 @@ static int dns_update(char *data, SCDynamicStoreRef *previous) {
     if (!domains) return -1;
     char *line;
     while ((line = strsep(&data, "\n"))) {
-        if (!valid_domain(line) || CFArrayGetCount(domains) >= 16384) {
+        // A single leading dot is a host-only marker for the supplemental
+        // default resolver. A split route request never authorizes it.
+        bool root = full && !CFArrayGetCount(domains) && !strcmp(line, ".");
+        if ((!root && !valid_domain(line)) || CFArrayGetCount(domains) >= 16384) {
             CFRelease(domains);
             return -1;
         }
-        CFStringRef value = CFStringCreateWithCString(NULL, line, kCFStringEncodingASCII);
+        CFStringRef value = CFStringCreateWithCString(NULL, root ? "" : line, kCFStringEncodingASCII);
         if (!value) {CFRelease(domains); return -1;}
         CFArrayAppendValue(domains, value);
         CFRelease(value);
@@ -183,15 +187,23 @@ static bool valid_routes(const uint8_t *data, uint32_t count, bool full) {
     return true;
 }
 
-static bool valid_routes6(const uint8_t *data, uint32_t count) {
+static bool valid_routes6(const uint8_t *data, uint32_t count, bool full) {
     if (count > MAX_ROUTES6) return false;
+    __uint128_t budget[2] = {(__uint128_t)1 << 124, (__uint128_t)1 << 120};
+    __uint128_t last = 0;
     for (uint32_t i = 0; i < count; ++i, data += PREFIX6_SIZE) {
         unsigned bits = data[16];
         if (bits > 128 || !(((data[0] & 0xe0) == 0x20 && bits >= 3)
                           || ((data[0] & 0xfe) == 0xfc && bits >= 7))) return false;
-        if (i && memcmp(data - PREFIX6_SIZE, data, 16) >= 0) return false;
-        for (unsigned bit = bits; bit < 128; ++bit)
-            if (data[bit / 8] & (0x80 >> (bit % 8))) return false;
+        __uint128_t first = 0, size = (__uint128_t)1 << (128 - bits);
+        for (unsigned j = 0; j < 16; ++j) first = (first << 8) | data[j];
+        if (first <= last || (first & (size - 1))) return false;
+        if (!full) {
+            unsigned ula = (data[0] & 0xfe) == 0xfc;
+            if (size > budget[ula]) return false;
+            budget[ula] -= size;
+        }
+        last = first + size - 1;
     }
     return true;
 }
@@ -200,7 +212,7 @@ static bool valid_routes6(const uint8_t *data, uint32_t count) {
 // or DestAddresses: either would also create a default route on this utun.
 static CFDictionaryRef route_config(const char *name, const uint8_t *data, uint32_t count,
                                     bool v6, bool full) {
-    if (!count || (v6 ? (!full || !valid_routes6(data, count)) : !valid_routes(data, count, full)))
+    if (!count || (v6 ? !valid_routes6(data, count, full) : !valid_routes(data, count, full)))
         return NULL;
     CFMutableArrayRef routes = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
     if (!routes) return NULL;
@@ -256,6 +268,32 @@ static bool add_routes(SCDynamicStoreRef store, unsigned serial, const char *nam
     return ok;
 }
 
+// Only keep our /128 while IPv6 routes are installed. If another interface
+// already owns the address, fail before changing either family's routes.
+static bool set_ipv6(char *name, bool enable, bool *present) {
+    if (enable == *present) return true;
+    if (enable) {
+        struct ifaddrs *list = NULL;
+        struct in6_addr local;
+        if (inet_pton(AF_INET6, UTUN_V6, &local) != 1 || getifaddrs(&list)) return false;
+        bool available = true;
+        for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET6 &&
+                IN6_ARE_ADDR_EQUAL(&((struct sockaddr_in6 *)i->ifa_addr)->sin6_addr, &local)) {
+                available = false;
+                break;
+            }
+        }
+        freeifaddrs(list);
+        if (!available || command((char *[]){"/sbin/ifconfig",name,"inet6",UTUN_V6,"prefixlen","128","alias",NULL}))
+            return false;
+    } else if (command((char *[]){"/sbin/ifconfig",name,"inet6",UTUN_V6,"-alias",NULL})) {
+        return false;
+    }
+    *present = enable;
+    return true;
+}
+
 // Request consists of both counts followed by fixed-size, network-order prefixes.
 // A rejected complete frame leaves the old policy in place for a safe rollback.
 static int update_routes(int fd, char *name, SCDynamicStoreRef *previous, bool full, bool *has_v6) {
@@ -263,8 +301,9 @@ static int update_routes(int fd, char *name, SCDynamicStoreRef *previous, bool f
     uint32_t counts[2];
     if (!read_all(fd, counts, sizeof(counts))) return -1;
     uint32_t n4 = ntohl(counts[0]), n6 = ntohl(counts[1]);
-    if (n4 > MAX_ROUTES || n6 > MAX_ROUTES6 || (n6 && !full)) return -1;
+    if (n4 > MAX_ROUTES || n6 > MAX_ROUTES6) return -1;
     if (!n4 && !n6) {
+        if (!set_ipv6(name, false, has_v6)) return -1;
         if (*previous) CFRelease(*previous);
         *previous = NULL;
         return 1;
@@ -275,23 +314,24 @@ static int update_routes(int fd, char *name, SCDynamicStoreRef *previous, bool f
     if (!read_all(fd, data, len)) {free(data); return -1;}
     // Reject the whole request before changing an address or publishing
     // either family. A rejected update keeps the last known good routes.
-    if (!valid_routes(data, n4, full) || !valid_routes6(data + n4 * PREFIX_SIZE, n6)) {
+    if (!valid_routes(data, n4, full) || !valid_routes6(data + n4 * PREFIX_SIZE, n6, full)) {
         free(data);
         return 0;
     }
-    if (n6 && !*has_v6) {
-        if (command((char *[]){"/sbin/ifconfig",name,"inet6",UTUN_V6,"prefixlen","128","alias",NULL})) {
-            free(data);
-            return 0;
-        }
-        *has_v6 = true;
+    bool had_v6 = *has_v6;
+    if (n6 && !set_ipv6(name, true, has_v6)) {
+        free(data);
+        return 0;
     }
     SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("PagaLink routes"), NULL, NULL);
     ++serial;
     bool ok = store && add_routes(store, serial, name, data, n4, false, full)
                    && add_routes(store, serial, name, data + n4 * PREFIX_SIZE, n6, true, full);
     free(data);
-    if (!ok) {if (store) CFRelease(store); return 0;}
+    if (!ok || (!n6 && !set_ipv6(name, false, has_v6))) {
+        if (store) CFRelease(store);
+        return set_ipv6(name, had_v6, has_v6) ? 0 : -1;
+    }
     if (*previous) CFRelease(*previous);
     *previous = store;
     return 1;
@@ -303,7 +343,7 @@ static int supervise(int fd, int device, char *name) {
     uint32_t index = htonl(if_nametoindex(name));
     if (!index || send_device(fd, device) || write(fd,&index,sizeof(index)) != sizeof(index)) return 1;
     SCDynamicStoreRef store = NULL, routes = NULL;
-    bool ready = false, has_v6 = false;
+    bool ready = false, has_v6 = false, full = false, root_dns = false;
     int result = 1;
     for (;;) {
         uint32_t size;
@@ -311,7 +351,9 @@ static int supervise(int fd, int device, char *name) {
         size = ntohl(size);
         if (size == UINT32_MAX && ready) continue; // application heartbeat
         if ((size == UINT32_MAX - 1 || size == UINT32_MAX - 2) && ready) {
+            if (root_dns && size != UINT32_MAX - 2) break;
             int applied = update_routes(fd,name,&routes,size == UINT32_MAX - 2,&has_v6);
+            if (applied == 1) full = size == UINT32_MAX - 2 && routes;
             if (applied < 0 || write(fd,applied ? "K" : "N",1) != 1) break;
             continue;
         }
@@ -325,7 +367,18 @@ static int supervise(int fd, int device, char *name) {
             ok = !command((char *[]){"/sbin/route","-n","add","-inet","-net",
                                     "198.19.0.0/16","-interface",name,NULL});
         }
-        if (ok) ok = dns_update(list,&store) == 0;
+        if (ok) {
+            bool root = list[0] == '.';
+            ok = dns_update(list,&store,full) == 0;
+            if (ok) {
+                root_dns = root;
+            } else if (ready && full && root && write(fd,"N",1) == 1) {
+                // The previous DNS store is still intact. Let the client
+                // explicitly withdraw the full plan and restore split DNS.
+                free(list);
+                continue;
+            }
+        }
         free(list);
         if (!ok || write(fd,"K",1) != 1) break;
         ready = true;
@@ -360,10 +413,15 @@ static bool test_routes(void) {
         && !CFDictionaryContainsKey(v6, kSCPropNetIPv6DestAddresses);
     CFRelease(v6);
     if (!valid6) return false;
+    uint8_t adjacent[2 * PREFIX6_SIZE] = {0xfc, [16]=8, [17]=0xfd, [33]=8};
+    if (valid_routes6(net6,1,false) || valid_routes6(adjacent,2,false)
+        || !valid_routes6(adjacent,1,false) || !valid_routes6(adjacent,2,true)) return false;
+    adjacent[17] = 0xfc; adjacent[18] = 1; adjacent[33] = 16;
+    if (valid_routes6(adjacent,2,true)) return false;
     net6[16] = 1;
-    if (valid_routes6(net6,1)) return false;
+    if (valid_routes6(net6,1,true)) return false;
     net6[16] = 3; net6[15] = 1;
-    if (valid_routes6(net6,1)) return false;
+    if (valid_routes6(net6,1,true)) return false;
     CFDictionaryRef cfg = route_config("utun42", valid, 2, false, false);
     if (!cfg) return false;
     CFArrayRef routes = CFDictionaryGetValue(cfg, CFSTR("AdditionalRoutes"));

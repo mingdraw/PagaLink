@@ -61,6 +61,7 @@ async fn old_host_gets_exactly_one_legacy_reply_or_none_when_it_cannot_authentic
 
 #[tokio::test]
 async fn worker_verifies_the_hosts_offer_and_session_before_confirming() {
+    const UNKNOWN_FEATURE: u64 = 1 << 63;
     let plugin = Protocol::Tailscale.plugin().info("0.1.1");
     let id = session();
     for (sid, response, expected) in [
@@ -74,8 +75,8 @@ async fn worker_verifies_the_hosts_offer_and_session_before_confirming() {
         (
             id,
             Message::Negotiate(IpcOffer {
-                required: 32,
-                supported: 32,
+                required: UNKNOWN_FEATURE,
+                supported: UNKNOWN_FEATURE,
                 ..IpcOffer::CURRENT
             }),
             Err(Fault::PluginCapability),

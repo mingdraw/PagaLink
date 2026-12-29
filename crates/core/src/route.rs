@@ -1,7 +1,7 @@
 //! Active grants select the candidates. A preference never grants access.
 use pagalink_contracts::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 mod live;
 pub use live::{Conflict, Conflicts};
@@ -35,16 +35,17 @@ impl Decision {
 
 // All spellings of a single IP must stay in the same group. In particular
 // intersections produce Range(ip, ip), while user input can be an IP or /32.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Point<'a> {
     Name(&'a str),
-    Ip(Ipv4Addr),
+    Ip(IpAddr),
 }
 fn point(pattern: &Pattern) -> Option<Point<'_>> {
     match pattern {
         Pattern::Exact(s) => Some(s.parse().map_or(Point::Name(s), Point::Ip)),
-        Pattern::Network(n) if n.prefix_len() == 32 => Some(Point::Ip(n.addr())),
-        Pattern::Range(a, b) if a == b => Some(Point::Ip(*a)),
+        Pattern::Network(n) if n.prefix_len() == 32 => Some(Point::Ip(n.addr().into())),
+        Pattern::Network6(n) if n.prefix_len() == 128 => Some(Point::Ip(n.addr().into())),
+        Pattern::Range(a, b) if a == b => Some(Point::Ip((*a).into())),
         _ => None,
     }
 }
@@ -56,6 +57,7 @@ pub struct Router {
     preferred: Box<[Rule]>,
     first_point: usize,
     manual: HashMap<Uuid, Vec<Resource>>,
+    clash_profiles: HashSet<Uuid>,
 }
 impl Router {
     const LINEAR_LIMIT: usize = 16;
@@ -69,12 +71,11 @@ impl Router {
     ) -> Option<&Rule> {
         let (scan, points) = self.preferred.split_at(self.first_point);
         let rank = |r: &&Rule| {
-            let span = r
-                .pattern
-                .interval()
-                .map_or(u32::MAX - u32::from(r.pattern.specificity()), |(a, b)| {
-                    u32::from(b) - u32::from(a)
-                });
+            let span = match r.pattern.ip_bounds() {
+                Some((IpAddr::V6(a), IpAddr::V6(b))) => b.to_bits() - a.to_bits(),
+                Some((IpAddr::V4(a), IpAddr::V4(b))) => u128::from(b.to_bits() - a.to_bits()),
+                _ => u128::MAX - u128::from(r.pattern.specificity()),
+            };
             let ports = match r.kind {
                 RuleKind::Preferred { last } => last - r.port.unwrap_or(1),
                 _ if r.port.is_some() => 0,
@@ -108,6 +109,7 @@ impl Router {
 
     fn check_settings(config: &Settings) -> Result<HashMap<Uuid, Vec<Resource>>> {
         config.validate_idle_targets()?;
+        config.validate_clash_defaults()?;
         let mut profiles = HashMap::with_capacity(config.profiles.len());
         for p in &config.profiles {
             p.validate()?;
@@ -132,8 +134,11 @@ impl Router {
             {
                 return Err(Fault::InvalidProfile);
             }
-            if let EntryKind::Forward { target, .. } = &e.kind {
-                if !target.valid() {
+            if let EntryKind::Forward { target, profile } = &e.kind {
+                if target.is_ipv6() && !profiles[profile].plugin().ipv6_tcp {
+                    return Err(Fault::UnsupportedAddress);
+                }
+                if !target.valid() || (target.is_ipv6() && !target.clash_destination()) {
                     return Err(Fault::InvalidTarget);
                 }
                 if config.forbid_forward && e.enabled {
@@ -158,20 +163,39 @@ impl Router {
             if !rule.pattern.valid() || rule.port == Some(0) {
                 return Err(Fault::InvalidTarget);
             }
+            if matches!(rule.pattern, Pattern::Network6(_)) {
+                if !protocol.plugin().ipv6_tcp {
+                    return Err(Fault::UnsupportedAddress);
+                }
+                if !rule.pattern.split_ipv6() {
+                    return Err(Fault::InvalidTarget);
+                }
+            }
             match rule.kind {
-                RuleKind::Explicit => {
+                RuleKind::Explicit | RuleKind::ClashGroup(_) => {
+                    if matches!(rule.kind, RuleKind::ClashGroup(_))
+                        && (*protocol != Protocol::Mihomo
+                            || !rule
+                                .manual_resource()
+                                .is_some_and(|r| protocol.plugin().accepts_route(&r)))
+                    {
+                        return Err(Fault::InvalidTarget);
+                    }
                     if matches!(rule.pattern, Pattern::Range(_, _)) {
                         return Err(Fault::InvalidTarget);
                     }
                     if assignments
-                        .insert((&rule.pattern, rule.port), rule.profile)
-                        .is_some_and(|id| id != rule.profile)
+                        .insert(
+                            (point(&rule.pattern).ok_or(&rule.pattern), rule.port),
+                            (rule.profile, rule.kind),
+                        )
+                        .is_some_and(|prior| prior != (rule.profile, rule.kind))
                     {
                         return Err(Fault::RouteAmbiguous);
                     }
                 }
                 RuleKind::Confirmed => {}
-                RuleKind::Manual => {
+                RuleKind::SupplementalBinding => {
                     if !rule
                         .manual_resource()
                         .is_some_and(|r| protocol.plugin().accepts_route(&r))
@@ -198,7 +222,7 @@ impl Router {
         let routes = config
             .rules
             .iter()
-            .filter(|r| matches!(r.kind, RuleKind::Manual | RuleKind::Explicit))
+            .filter(|r| r.kind.is_binding())
             .filter_map(|r| r.manual_resource().map(|route| (r.profile, route)));
         for (id, route) in routes.chain(config.entries.iter().filter_map(Entry::manual_resource)) {
             let protocol = profiles[&id];
@@ -233,10 +257,15 @@ impl Router {
         let mut choices = Vec::new();
         for rule in &config.rules {
             match rule.kind {
-                RuleKind::Explicit => result.explicit.push(rule.clone()),
+                RuleKind::Explicit | RuleKind::ClashGroup(_) => {
+                    if matches!(rule.kind, RuleKind::ClashGroup(_)) {
+                        result.clash_profiles.insert(rule.profile);
+                    }
+                    result.explicit.push(rule.clone());
+                }
                 RuleKind::Confirmed => result.confirmed.push(rule.clone()),
                 RuleKind::Preferred { .. } => choices.push((point(&rule.pattern), rule)),
-                RuleKind::Manual => {}
+                RuleKind::SupplementalBinding => {}
             }
         }
         // Sort borrowed keys, parsing each host only once. Stable sorting
@@ -257,6 +286,32 @@ impl Router {
     pub(crate) fn manual_routes(&self, id: Uuid) -> &[Resource] {
         self.manual.get(&id).map_or(&[], Vec::as_slice)
     }
+    pub(crate) fn has_clash_bindings(&self, id: Uuid) -> bool {
+        self.clash_profiles.contains(&id)
+    }
+    // Even a dedicated mapping or a diagnostic first picks the VPN. Within
+    // that profile apply the same address/port ranking as the unified entry.
+    pub(crate) fn clash_binding(&self, id: Uuid, target: &Target) -> Option<wire::ClashBinding> {
+        if !self.has_clash_bindings(id) {
+            return None;
+        }
+        let ip = target.host.parse::<IpAddr>().ok();
+        let key = ip.map_or(Point::Name(&target.host), Point::Ip);
+        let rule = self.ranked_rules(Some(key), |r| {
+            r.profile == id
+                && r.kind.is_explicit()
+                && r.port.is_none_or(|port| port == target.port)
+                && r.pattern.matches_with_ip(&target.host, ip)
+        })?;
+        let RuleKind::ClashGroup(group) = rule.kind else {
+            return None;
+        };
+        Some(wire::ClashBinding {
+            group,
+            pattern: rule.pattern.clone(),
+            port: rule.port,
+        })
+    }
     // A saved preference can only rank eligible VPNs. An explicit assignment
     // or confirmed ownership, on the other hand, already claims the target.
     pub(crate) fn claims(&self, id: Uuid, target: &Target) -> bool {
@@ -267,18 +322,34 @@ impl Router {
         })
     }
 
-    pub fn decide_live(
+    pub fn decide_live(&self, bound: Option<Uuid>, target: &Target, online: Vec<Uuid>) -> Decision {
+        self.live_selection(bound, target, online).0
+    }
+
+    /// Preserve the exact winning pattern for connection logs without looking
+    /// up a rule by ID or repeating the selection after the network request.
+    pub(crate) fn live_selection(
         &self,
         bound: Option<Uuid>,
         target: &Target,
         mut online: Vec<Uuid>,
-    ) -> Decision {
+    ) -> (Decision, Option<&Rule>) {
         if bound.is_some() || online.is_empty() {
-            return self.decide(bound, target);
+            return (self.decide(bound, target), None);
         }
         online.sort_unstable();
         online.dedup();
-        let ip = target.host.parse::<std::net::Ipv4Addr>().ok();
+        if self.preferred.is_empty() && self.explicit.is_empty() {
+            return (
+                Decision {
+                    source: Some(Source::Automatic),
+                    owners: online,
+                    rules: vec![],
+                },
+                None,
+            );
+        }
+        let ip = target.host.parse::<IpAddr>().ok();
         let key = ip.map_or(Point::Name(&target.host), Point::Ip);
         if let Some(r) = self.ranked_rules(Some(key), |r| {
             let end = match r.kind {
@@ -289,21 +360,27 @@ impl Router {
                 && (r.port.unwrap_or(1)..=end).contains(&target.port)
                 && r.pattern.matches_with_ip(&target.host, ip)
         }) {
-            return Decision {
-                source: Some(if r.kind == RuleKind::Explicit {
-                    Source::Explicit
-                } else {
-                    Source::Preferred
-                }),
-                owners: vec![r.profile],
-                rules: vec![r.id],
-            };
+            return (
+                Decision {
+                    source: Some(if r.kind.is_explicit() {
+                        Source::Explicit
+                    } else {
+                        Source::Preferred
+                    }),
+                    owners: vec![r.profile],
+                    rules: vec![r.id],
+                },
+                Some(r),
+            );
         }
-        Decision {
-            source: Some(Source::Automatic),
-            owners: online,
-            rules: vec![],
-        }
+        (
+            Decision {
+                source: Some(Source::Automatic),
+                owners: online,
+                rules: vec![],
+            },
+            None,
+        )
     }
 
     pub fn decide(&self, bound: Option<Uuid>, target: &Target) -> Decision {
@@ -314,7 +391,7 @@ impl Router {
                 rules: vec![],
             };
         }
-        let ip = target.host.parse::<std::net::Ipv4Addr>().ok();
+        let ip = target.host.parse::<IpAddr>().ok();
         let matches = |r: &&Rule| {
             r.port.is_none_or(|p| p == target.port) && r.pattern.matches_with_ip(&target.host, ip)
         };
@@ -369,6 +446,91 @@ mod tests {
             .owner()
     }
     #[test]
+    fn mihomo_binding_follows_address_then_port_within_the_chosen_profile() {
+        let (mut cfg, id, other) = fixture();
+        let subscription = Uuid::new_v4();
+        cfg.profiles[0] = Profile {
+            id,
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.test".into(),
+            options: ConnectionOptions::Mihomo { subscription },
+            ..Profile::demo(false)
+        };
+        let key = |name| wire::ClashGroupKey::new(subscription, name);
+        let bind = |pat, port, name| rule(id, pat, port, RuleKind::ClashGroup(key(name)));
+        cfg.rules = vec![
+            bind("*.example.test", Some(443), "Work"),
+            bind("app.example.test", None, "Media"),
+            bind("192.0.2.0/24", None, "Work"),
+            bind("192.0.2.0/24", Some(443), "Media"),
+            bind("192.0.2.12", None, "Single"),
+        ];
+        let router = Router::compile(&cfg).unwrap();
+        for (host, port, group) in [
+            ("example.test", 443, None),
+            ("web.example.test", 80, None),
+            ("web.example.test", 443, Some("Work")),
+            ("app.example.test", 443, Some("Media")),
+            ("192.0.2.12", 443, Some("Single")),
+            ("192.0.2.13", 443, Some("Media")),
+            ("192.0.2.13", 80, Some("Work")),
+        ] {
+            let target = Target::new(host, port).unwrap();
+            assert!(router.clash_binding(other, &target).is_none());
+            assert_eq!(
+                router.clash_binding(id, &target).map(|b| b.group),
+                group.map(key)
+            );
+        }
+        cfg.rules.push(bind("192.0.2.0/24", Some(443), "Work"));
+        assert_eq!(Router::validate(&cfg), Err(Fault::RouteAmbiguous));
+        cfg.rules.pop();
+        cfg.rules[0].profile = other;
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
+    }
+
+    #[test]
+    fn ipv6_binding_and_fixed_mapping_require_an_ipv6_capable_plugin() {
+        let (mut cfg, id, _) = fixture();
+        cfg.profiles[0].protocol = Protocol::EasyConnect;
+        cfg.profiles[0].gateway = "https://vpn.lab.test".into();
+        let binding = rule(id, "2001:db8:42::/48", Some(8443), RuleKind::Explicit);
+        cfg.rules.push(binding.clone());
+        assert_eq!(Router::validate(&cfg), Err(Fault::UnsupportedAddress));
+        cfg.rules.clear();
+        for input in [
+            "[2001:db8::1]",
+            "2001:db8::1:443",
+            "[example.test]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            assert!(Target::mapping(input).is_err(), "{input}");
+        }
+        let target = Target::mapping("[2001:db8:42::8]:443").unwrap();
+        let mut mapping = Entry::forward(id, 2443, target.clone());
+        mapping.enabled = true;
+        cfg.entries.push(mapping);
+        assert_eq!(Router::validate(&cfg), Err(Fault::UnsupportedAddress));
+        cfg.profiles[0] = Profile {
+            id,
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..Profile::demo(false)
+        };
+        cfg.rules.push(binding);
+        let router = Router::compile(&cfg).unwrap();
+        let grants = router.manual_routes(id);
+        assert_eq!(grants.len(), 2);
+        assert!(!grants[0].allows(&target));
+        assert!(grants[1].allows(&target));
+        assert_eq!(router.decide(None, &target).owner(), Err(Fault::NoRoute));
+        assert_eq!(decide(&cfg, "2001:db8:42::8", 8443), Ok(id));
+    }
+
+    #[test]
     fn grouped_manual_routes_match_each_profile_in_order_including_mappings() {
         let (mut cfg, a, b) = fixture();
         for (profile, protocol) in cfg
@@ -382,12 +544,12 @@ mod tests {
         cfg.profiles.push(Profile::demo(false));
         let demo = cfg.profiles[2].id;
         cfg.rules = vec![
-            rule(b, "10.0.0.0/24", None, RuleKind::Manual),
+            rule(b, "10.0.0.0/24", None, RuleKind::SupplementalBinding),
             rule(a, "one.lab.test", Some(443), RuleKind::Explicit),
             rule(b, "two.lab.test", Some(80), RuleKind::Explicit),
             rule(a, "10.0.0.1", None, RuleKind::Explicit),
             rule(demo, "three.lab.test", None, RuleKind::Explicit),
-            rule(b, "10.0.0.0/24", None, RuleKind::Manual),
+            rule(b, "10.0.0.0/24", None, RuleKind::SupplementalBinding),
         ];
         for (i, id) in [a, b, demo].into_iter().enumerate() {
             for (j, host) in ["10.0.0.8", "map.lab.test", "disabled.lab.test"]
@@ -408,7 +570,8 @@ mod tests {
             assert_eq!(router.manual_routes(id), cfg.manual_routes(id));
             assert_eq!(router.manual_routes(id).len(), len);
         }
-        cfg.rules.push(rule(a, "10.1.0.8", None, RuleKind::Manual));
+        cfg.rules
+            .push(rule(a, "10.1.0.8", None, RuleKind::SupplementalBinding));
         assert_eq!(Router::validate(&cfg), Err(Fault::InvalidTarget));
         assert!(matches!(Router::compile(&cfg), Err(Fault::InvalidTarget)));
     }
@@ -421,10 +584,10 @@ mod tests {
             profile.gateway = "https://vpn.lab.test".into();
         }
         cfg.rules = (0..wire::MAX_RESOURCES)
-            .map(|_| rule(a, "10.0.0.1", Some(22), RuleKind::Manual))
+            .map(|_| rule(a, "10.0.0.1", Some(22), RuleKind::SupplementalBinding))
             .collect();
         cfg.rules
-            .push(rule(b, "10.0.0.1", Some(22), RuleKind::Manual));
+            .push(rule(b, "10.0.0.1", Some(22), RuleKind::SupplementalBinding));
         assert_eq!(
             Router::compile(&cfg).unwrap().manual_routes(a).len(),
             wire::MAX_RESOURCES
@@ -433,8 +596,12 @@ mod tests {
         extra.enabled = true;
         cfg.entries.push(extra);
         assert_eq!(Router::validate(&cfg), Err(Fault::InvalidTarget));
-        cfg.rules
-            .push(rule(Uuid::nil(), "10.0.0.2", None, RuleKind::Manual));
+        cfg.rules.push(rule(
+            Uuid::nil(),
+            "10.0.0.2",
+            None,
+            RuleKind::SupplementalBinding,
+        ));
         assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
     }
 
@@ -528,6 +695,11 @@ mod tests {
             Router::compile(&config),
             Err(Fault::RouteAmbiguous)
         ));
+        config.rules = vec![
+            rule(a, "192.0.2.1", None, RuleKind::Explicit),
+            rule(b, "192.0.2.1/32", None, RuleKind::Explicit),
+        ];
+        assert_eq!(Router::validate(&config), Err(Fault::RouteAmbiguous));
         let prefer = |owner, port, last| {
             rule(
                 owner,

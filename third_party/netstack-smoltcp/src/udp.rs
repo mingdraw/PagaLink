@@ -73,7 +73,7 @@ impl Stream for ReadHalf {
                 let packet = match UdpPacket::new_checked(payload) {
                     Ok(p) => p,
                     Err(err) => {
-                        error!("invalid err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
+                        error!("invalid UDP packet: {err}");
                         return None;
                     }
                 };
@@ -105,10 +105,7 @@ impl Sink<UdpMsg> for WriteHalf {
         use std::io::{Error, ErrorKind::InvalidData};
         let (data, src_addr, dst_addr) = item;
 
-        if data.is_empty() {
-            return Ok(());
-        }
-
+        // A zero-length UDP payload still has an IP and UDP header.
         let builder = match (src_addr, dst_addr) {
             (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
                 PacketBuilder::ipv4(src.ip().octets(), dst.ip().octets(), 20)

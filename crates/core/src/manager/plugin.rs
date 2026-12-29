@@ -78,7 +78,13 @@ pub(super) async fn initialize(
     stdin: &mut (impl AsyncWrite + Unpin),
     stdout: &mut (impl AsyncRead + Unpin),
 ) -> Result<()> {
-    if !matches!(init, Message::Init(_) | Message::InitWithRoutes(..)) {
+    if !matches!(
+        init,
+        Message::Init(_)
+            | Message::InitWithRoutes(..)
+            | Message::InitClash { .. }
+            | Message::PreviewClash(_)
+    ) {
         return Err(Fault::PluginMismatch);
     }
     let exchange = async {
@@ -120,6 +126,88 @@ impl Engine {
         }
     }
 
+    /// A draft never installs grants, starts a relay or uses stored credentials.
+    pub async fn preview_clash(&self, draft: &Profile, source: Secret) -> Result<ClashState> {
+        self.fetch_clash(draft, source, false)
+            .await
+            .map(|(state, _)| state)
+    }
+
+    pub async fn pull_clash(
+        &self,
+        draft: &Profile,
+        source: Secret,
+    ) -> Result<(ClashState, ClashCache)> {
+        let (state, cache) = self.fetch_clash(draft, source, true).await?;
+        Ok((state, cache.ok_or(Fault::Protocol)?))
+    }
+
+    async fn fetch_clash(
+        &self,
+        draft: &Profile,
+        source: Secret,
+        require_cache: bool,
+    ) -> Result<(ClashState, Option<ClashCache>)> {
+        if draft.protocol != Protocol::Mihomo {
+            return Err(Fault::InvalidProfile);
+        }
+        draft.validate_login()?;
+        if subscription_origin(source.expose())?.target != draft.https_endpoint()? {
+            return Err(Fault::InvalidGateway);
+        }
+        let exchange = async {
+            let (mut child, _, ipc) = self.launch(self.id(draft.id), Protocol::Mihomo).await?;
+            if !ipc.clash_config() || require_cache && !ipc.clash_cache() {
+                return Err(Fault::PluginVersion);
+            }
+            let mut stdin = child.stdin.take().ok_or(Fault::ProcessLost)?;
+            let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
+            initialize(
+                ipc,
+                Message::PreviewClash(draft.clone()),
+                &mut stdin,
+                &mut stdout,
+            )
+            .await?;
+            ipc.frame(Message::Authenticate(source))?
+                .write(&mut stdin)
+                .await?;
+            let mut cache = ClashCacheReader::default();
+            let mut reply = ipc.read(&mut stdout).await?;
+            while let Message::ClashCachePart(part) = reply {
+                cache.push(part)?;
+                reply = ipc.read(&mut stdout).await?;
+            }
+            if !child
+                .wait()
+                .await
+                .map_err(|_| Fault::ProcessLost)?
+                .success()
+            {
+                return Err(Fault::ProcessLost);
+            }
+            match reply {
+                Message::ClashPolicy {
+                    snapshot: None,
+                    mut state,
+                    catalog,
+                } => {
+                    state.catalog = Some(catalog);
+                    let cache = cache.finish(draft.clash_source().ok_or(Fault::InvalidProfile)?)?;
+                    if ipc.clash_cache() && cache.is_none() {
+                        return Err(Fault::Protocol);
+                    }
+                    Ok((state, cache))
+                }
+                Message::Failure(e) => Err(e),
+                _ => Err(Fault::Protocol),
+            }
+        };
+        timeout(Duration::from_secs(48), exchange)
+            .await
+            .map_err(|_| Fault::Timeout)?
+    }
+
     /// Offline compatibility check. No stored profile, gateway or secret is read.
     pub async fn check_plugin(&self, protocol: Protocol) -> Result<PluginInfo> {
         self.check_plugin_with_ipc(protocol)
@@ -135,6 +223,12 @@ impl Engine {
             ipc.frame(Message::Stop)?.write(stdin).await?;
             if !child.wait().await?.success() {
                 return Err(Fault::PluginMismatch);
+            }
+            if protocol == Protocol::Mihomo
+                && self.clash_cache_source.is_some()
+                && !ipc.clash_cache()
+            {
+                return Err(Fault::PluginVersion);
             }
             Ok((info, ipc.version()))
         };

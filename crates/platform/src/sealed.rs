@@ -1,6 +1,6 @@
 //! One Keychain unlock for this local database. Only the random wrapping key
 //! lives past an operation, never a map of decrypted passwords or cookies.
-use crate::{Vault, store::store_error};
+use crate::{Vault, envelope, store::store_error};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pagalink_contracts::{Fault, Result, Secret, Uuid};
 use ring::{
@@ -69,7 +69,8 @@ impl SharedVault {
         // credential and committing its reference. Never drop a legacy item.
         db.execute_batch("DELETE FROM sealed_credentials WHERE legacy=0 AND
             NOT EXISTS (SELECT 1 FROM profiles WHERE id=profile AND profiles.credential=sealed_credentials.credential) AND
-            NOT EXISTS (SELECT 1 FROM saved_sessions WHERE id=profile AND saved_sessions.credential=sealed_credentials.credential);").map_err(store_error)?;
+            NOT EXISTS (SELECT 1 FROM saved_sessions WHERE id=profile AND saved_sessions.credential=sealed_credentials.credential) AND
+            NOT EXISTS (SELECT 1 FROM clash_policies WHERE id=profile AND clash_policies.credential=sealed_credentials.credential);").map_err(store_error)?;
         Ok(Self {
             keychain,
             state: Mutex::new(State {
@@ -151,9 +152,7 @@ impl SharedVault {
             state.denied = None;
         }
         let key = state.key.as_deref().ok_or(Fault::Vault)?;
-        Ok(aead::LessSafeKey::new(
-            aead::UnboundKey::new(&aead::AES_256_GCM, key).map_err(|_| Fault::Vault)?,
-        ))
+        envelope::cipher(key)
     }
 
     fn seal(
@@ -163,23 +162,11 @@ impl SharedVault {
         credential: Uuid,
         value: &Secret,
     ) -> Result<Vec<u8>> {
-        let cipher = self.cipher(state, true)?;
-        let mut nonce = [0u8; aead::NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| Fault::Vault)?;
-        let mut data = Zeroizing::new(Vec::with_capacity(
-            value.expose().len() + aead::AES_256_GCM.tag_len(),
-        ));
-        data.extend_from_slice(value.expose().as_bytes());
-        cipher
-            .seal_in_place_append_tag(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aad(profile, credential),
-                &mut *data,
-            )
-            .map_err(|_| Fault::Vault)?;
-        Ok([nonce.as_slice(), data.as_slice()].concat())
+        envelope::seal(
+            &self.cipher(state, true)?,
+            aad(profile, credential),
+            value.expose().as_bytes(),
+        )
     }
 }
 
@@ -204,17 +191,13 @@ impl Vault for SharedVault {
             .optional()
             .map_err(store_error)?
             .ok_or(Fault::Reauthenticate)?;
-        let value = if let Some(mut data) = payload {
-            let (nonce, bytes) = data
-                .split_at_mut_checked(aead::NONCE_LEN)
-                .ok_or(Fault::Vault)?;
-            let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| Fault::Vault)?;
-            let mut plain = Zeroizing::new(bytes.to_vec());
-            let bytes = self
-                .cipher(&mut state, false)?
-                .open_in_place(nonce, aad(profile, credential), &mut plain)
-                .map_err(|_| Fault::Vault)?;
-            Secret::new(std::str::from_utf8(bytes).map_err(|_| Fault::Vault)?)
+        let value = if let Some(data) = payload {
+            let plain = envelope::open(
+                &self.cipher(&mut state, false)?,
+                aad(profile, credential),
+                &data,
+            )?;
+            Secret::new(std::str::from_utf8(&plain).map_err(|_| Fault::Vault)?)
         } else if legacy {
             let value = self.keychain.read(profile, credential)?;
             let data = self.seal(&mut state, profile, credential, &value)?;
@@ -329,7 +312,8 @@ mod tests {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
             "CREATE TABLE profiles(id TEXT PRIMARY KEY,credential TEXT);
-            CREATE TABLE saved_sessions(id TEXT PRIMARY KEY,credential TEXT);",
+            CREATE TABLE saved_sessions(id TEXT PRIMARY KEY,credential TEXT);
+            CREATE TABLE clash_policies(id TEXT PRIMARY KEY,credential TEXT);",
         )
         .unwrap();
         db

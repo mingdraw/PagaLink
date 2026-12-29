@@ -15,6 +15,10 @@ pub const NOTICES: u64 = 1;
 // This policy is local to the two aTrust peers. An older host with an
 // unchecked per-captcha option must never opt in by updating its plugin.
 const ATRUST_INITIAL_MAC: u64 = 1 << 1;
+const CLASH: u64 = 1 << 2;
+const CLASH_DETAILS: u64 = 1 << 3;
+const CLASH_CONFIG: u64 = 1 << 4;
+const DATAGRAMS: u64 = 1 << 5;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
 
@@ -38,12 +42,18 @@ impl IpcOffer {
     pub const CURRENT: Self = Self {
         min: BASELINE,
         max: VERSION,
-        supported: NOTICES,
+        supported: NOTICES | DATAGRAMS,
         required: 0,
     };
     pub const ATRUST: Self = Self {
         supported: Self::CURRENT.supported | ATRUST_INITIAL_MAC,
         ..Self::CURRENT
+    };
+    pub const MIHOMO: Self = Self {
+        min: 25,
+        max: VERSION,
+        supported: CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS,
+        required: CLASH,
     };
 
     pub fn negotiate(self, peer: Self) -> Result<IpcAgreement> {
@@ -60,6 +70,10 @@ impl IpcOffer {
             return Err(Fault::PluginVersion);
         }
         let available = match version {
+            31.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS,
+            27.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG,
+            26 => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS,
+            25 => NOTICES | ATRUST_INITIAL_MAC | CLASH,
             24.. => NOTICES | ATRUST_INITIAL_MAC,
             21.. => NOTICES,
             _ => 0,
@@ -134,8 +148,46 @@ impl IpcSession {
         self.agreement.enabled & ATRUST_INITIAL_MAC != 0
     }
 
+    pub fn clash(self) -> bool {
+        self.agreement.enabled & CLASH != 0
+    }
+
+    pub fn clash_details(self) -> bool {
+        self.clash() && self.agreement.enabled & CLASH_DETAILS != 0
+    }
+    pub fn clash_config(self) -> bool {
+        self.clash_details() && self.agreement.enabled & CLASH_CONFIG != 0
+    }
+    pub fn clash_download_errors(self) -> bool {
+        self.clash_config() && self.version() >= 28
+    }
+    pub fn clash_bindings(self) -> bool {
+        self.clash_config() && self.version() >= 29
+    }
+    pub fn clash_cache(self) -> bool {
+        self.clash_config() && self.version() >= 30
+    }
+    pub fn datagrams(self) -> bool {
+        self.agreement.enabled & DATAGRAMS != 0
+    }
+
     /// Old hosts still receive the revocation and stop, without a new wire tag.
     pub fn failure(self, reason: Fault) -> Message {
+        if reason == Fault::UdpUnsupported && !self.datagrams() {
+            return Message::Failure(Fault::Unsupported);
+        }
+        if reason == Fault::ClashCacheMissing && !self.clash_cache() {
+            return Message::Failure(Fault::SubscriptionInvalid);
+        }
+        if let Fault::Subscription(failure) = reason
+            && !self.clash_download_errors()
+        {
+            return Message::Failure(if failure.denied() {
+                Fault::AccessDenied
+            } else {
+                Fault::SubscriptionDownload
+            });
+        }
         if let Fault::AuthRejected(problem, _) = reason
             && self.version() < 24
             && problem.requires_ipc24()
@@ -150,14 +202,222 @@ impl IpcSession {
     }
 
     fn permits(self, msg: &Message) -> Result<()> {
+        let has_v6 = |rs: &[Resource]| {
+            rs.iter()
+                .any(|r| matches!(r.pattern, crate::Pattern::Network6(_)))
+        };
         // Keep this exhaustive. An added variant must explicitly choose its
         // wire versions and required features before any pipe can carry it.
         match msg {
+            Message::OpenUdp {
+                flow,
+                revision,
+                target,
+                binding,
+            } => {
+                if !self.datagrams() {
+                    return Err(Fault::PluginCapability);
+                }
+                if *flow == 0
+                    || *revision == 0
+                    || !target.valid()
+                    || (target.is_ipv6() && !self.clash_config())
+                    || (self.clash() && !target.clash_destination())
+                    || binding
+                        .as_ref()
+                        .is_some_and(|b| !self.clash_bindings() || !b.matches(target))
+                {
+                    return Err(Fault::Protocol);
+                }
+                Ok(())
+            }
+            Message::Failure(Fault::UdpUnsupported)
+            | Message::Stream {
+                signal:
+                    Signal::Reset(Fault::UdpUnsupported)
+                    | Signal::ClashResult(_, Some(Fault::UdpUnsupported)),
+                ..
+            } if !self.datagrams() => Err(Fault::Protocol),
+            Message::Publish(snapshot, ..)
+            | Message::ClashPublish { snapshot, .. }
+            | Message::ClashPolicy {
+                snapshot: Some(snapshot),
+                ..
+            } if !self.datagrams()
+                && snapshot
+                    .resources
+                    .iter()
+                    .any(|r| r.channel.legacy() != Some(r.channel)) =>
+            {
+                Err(Fault::Protocol)
+            }
             Message::Identify
             | Message::Hello(_)
             | Message::Offer(..)
             | Message::Negotiate(_)
             | Message::Agreement(_) => Err(Fault::Protocol),
+            Message::Publish(..) if self.clash() => Err(Fault::Protocol),
+            Message::ClashCachePart(part) if self.clash_cache() && part.valid() => Ok(()),
+            Message::RecheckClash(epoch) if self.clash_cache() && *epoch > 0 => Ok(()),
+            Message::ClashCachePart(_) | Message::RecheckClash(_) => Err(Fault::Protocol),
+            Message::Failure(Fault::ClashCacheMissing)
+            | Message::Stream {
+                signal: Signal::Reset(Fault::ClashCacheMissing),
+                ..
+            } if !self.clash_cache() => Err(Fault::Protocol),
+            Message::Failure(Fault::ClashGroupMissing)
+            | Message::Stream {
+                signal:
+                    Signal::Reset(Fault::ClashGroupMissing)
+                    | Signal::ClashResult(_, Some(Fault::ClashGroupMissing)),
+                ..
+            } if !self.clash_bindings() => Err(Fault::Protocol),
+            Message::Publish(s, ..) if has_v6(&s.resources) => Err(Fault::Protocol),
+            Message::Failure(Fault::Subscription(e))
+                if !self.clash_download_errors() || !e.valid() =>
+            {
+                Err(Fault::Protocol)
+            }
+            Message::Stream {
+                signal: Signal::Reset(Fault::Subscription(_)),
+                ..
+            } => Err(Fault::Protocol),
+            Message::ClashPolicy { state, .. } | Message::ClashPublish { state, .. }
+                if matches!(state.warning, Some(ClashWarning::Download(_)))
+                    && !self.clash_download_errors() =>
+            {
+                Err(Fault::Protocol)
+            }
+            Message::PreviewClash(profile) | Message::InitClash { profile, .. } => {
+                if !self.clash_config() {
+                    return Err(Fault::PluginVersion);
+                }
+                if profile.protocol != Protocol::Mihomo
+                    || profile.id != self.id.profile
+                    || matches!(msg, Message::InitClash { defaults, .. } if !defaults.valid())
+                {
+                    return Err(Fault::Protocol);
+                }
+                Ok(())
+            }
+            Message::ClashPolicy {
+                snapshot,
+                state,
+                catalog,
+            } => {
+                if self.clash_config()
+                    && state.catalog.is_none()
+                    && state.valid()
+                    && catalog.valid()
+                    && (self.version() >= 29 || catalog.fits_legacy())
+                    && snapshot.as_ref().is_none_or(|s| {
+                        s.validate().is_ok()
+                            && s.resources.iter().all(|r| {
+                                !matches!(r.pattern, crate::Pattern::Network6(_))
+                                    || r.pattern.split_ipv6()
+                            })
+                    })
+                {
+                    Ok(())
+                } else {
+                    Err(Fault::Protocol)
+                }
+            }
+            Message::OpenClashTcp {
+                flow,
+                revision,
+                target,
+                binding,
+                ..
+            } => {
+                if !self.clash_bindings() {
+                    return Err(Fault::PluginVersion);
+                }
+                if *flow == 0
+                    || *revision == 0
+                    || !target.clash_destination()
+                    || !binding.matches(target)
+                {
+                    return Err(Fault::Protocol);
+                }
+                Ok(())
+            }
+            Message::OpenTcp { target, .. } if target.is_ipv6() && !self.clash_config() => {
+                Err(Fault::UnsupportedAddress)
+            }
+            Message::InitWithRoutes(_, routes) | Message::UpdateRoutes { routes, .. }
+                if !self.clash_config() && has_v6(routes) =>
+            {
+                Err(Fault::PluginVersion)
+            }
+            Message::Failure(Fault::ClashChoiceMissing)
+            | Message::Stream {
+                signal: Signal::Reset(Fault::ClashChoiceMissing),
+                ..
+            } if !self.clash_config() => Err(Fault::Protocol),
+            Message::Reserved26Request | Message::Reserved26Response => Err(Fault::Protocol),
+            Message::Stream {
+                flow,
+                signal: Signal::ClashResult(trace, error),
+            } => {
+                if self.clash_details() && *flow > 0 && trace.valid(*error) {
+                    Ok(())
+                } else {
+                    Err(Fault::Protocol)
+                }
+            }
+            Message::ClashPublish { snapshot, state } => {
+                if self.clash()
+                    && snapshot.validate().is_ok()
+                    && !has_v6(&snapshot.resources)
+                    && state.catalog.is_none()
+                    && state.valid()
+                {
+                    Ok(())
+                } else {
+                    Err(Fault::Protocol)
+                }
+            }
+            Message::ClashControl {
+                epoch, revision, ..
+            } => {
+                if self.clash() && *epoch > 0 && *revision > 0 {
+                    Ok(())
+                } else {
+                    Err(Fault::Protocol)
+                }
+            }
+            Message::Init(Profile {
+                protocol: Protocol::Mihomo,
+                ..
+            })
+            | Message::InitWithRoutes(
+                Profile {
+                    protocol: Protocol::Mihomo,
+                    ..
+                },
+                _,
+            )
+            | Message::CheckGateway {
+                protocol: Protocol::Mihomo,
+                ..
+            }
+            | Message::Failure(
+                Fault::SubscriptionDownload
+                | Fault::SubscriptionInvalid
+                | Fault::ClashProvider
+                | Fault::ClashRejected,
+            )
+            | Message::Stream {
+                signal:
+                    Signal::Reset(
+                        Fault::SubscriptionDownload
+                        | Fault::SubscriptionInvalid
+                        | Fault::ClashProvider
+                        | Fault::ClashRejected,
+                    ),
+                ..
+            } if !self.clash() => Err(Fault::Protocol),
             Message::Initialized if !self.confirms_init() => Err(Fault::Protocol),
             Message::Challenge(Challenge {
                 kind: ChallengeKind::ATrustCaptcha,

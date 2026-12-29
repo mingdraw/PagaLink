@@ -211,9 +211,12 @@ async fn handle(
         EntryKind::Forward { target, .. } => target,
         EntryKind::Socks { .. } => {
             let auth = auth.as_ref().ok_or(Fault::Authentication)?;
-            timeout(Duration::from_secs(8), handshake(&mut socket, auth))
-                .await
-                .map_err(|_| Fault::Timeout)??
+            timeout(
+                Duration::from_secs(8),
+                handshake(&mut socket, auth, || engine.supports_ipv6(bound)),
+            )
+            .await
+            .map_err(|_| Fault::Timeout)??
         }
     };
     match engine.open(bound, target).await {
@@ -227,7 +230,10 @@ async fn handle(
             if socks {
                 let status = match e {
                     Fault::NoRoute | Fault::ProfileOffline => 3,
-                    Fault::RouteAmbiguous | Fault::AccessDenied | Fault::Stale => 2,
+                    Fault::RouteAmbiguous
+                    | Fault::AccessDenied
+                    | Fault::ClashRejected
+                    | Fault::Stale => 2,
                     Fault::Dns => 4,
                     Fault::UnsupportedAddress => 8,
                     Fault::Timeout => 6,
@@ -249,7 +255,11 @@ async fn field(s: &mut TcpStream) -> Result<Zeroizing<Vec<u8>>> {
     s.read_exact(&mut buf).await?;
     Ok(buf)
 }
-async fn handshake(s: &mut TcpStream, auth: &LocalAuth) -> Result<Target> {
+async fn handshake(
+    s: &mut TcpStream,
+    auth: &LocalAuth,
+    supports_ipv6: impl FnOnce() -> bool,
+) -> Result<Target> {
     if s.read_u8().await? != 5 {
         return Err(Fault::Protocol);
     }
@@ -279,9 +289,10 @@ async fn handshake(s: &mut TcpStream, auth: &LocalAuth) -> Result<Target> {
     }
     let host = match header[3] {
         1 => Ipv4Addr::from(s.read_u32().await?).to_string(),
+        4 if supports_ipv6() => std::net::Ipv6Addr::from(s.read_u128().await?).to_string(),
         3 => match std::str::from_utf8(&field(s).await?) {
-            Ok(name) => name.to_owned(),
-            Err(_) => {
+            Ok(name) if !name.contains(':') => name.to_owned(),
+            _ => {
                 reply(s, 8).await?;
                 return Err(Fault::UnsupportedAddress);
             }

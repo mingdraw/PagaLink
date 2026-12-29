@@ -433,7 +433,7 @@ fn highest_common_version_and_only_mutually_supported_features() {
     let extra = 1 << 63;
     let future = IpcOffer {
         min: 21,
-        max: 25,
+        max: VERSION + 1,
         supported: extra | NOTICES,
         required: NOTICES,
     };
@@ -496,6 +496,678 @@ fn highest_common_version_and_only_mutually_supported_features() {
         .negotiate(IpcOffer::LEGACY),
         Err(Fault::PluginCapability)
     );
+}
+
+#[tokio::test]
+async fn only_the_negotiated_mihomo_plugin_can_receive_policy_or_publish_it() {
+    let offer = IpcOffer::MIHOMO;
+    let old = IpcOffer {
+        max: 24,
+        ..IpcOffer::CURRENT
+    };
+    assert_eq!(offer.negotiate(old), Err(Fault::PluginVersion));
+    assert_eq!(
+        offer.negotiate(IpcOffer::CURRENT),
+        Err(Fault::PluginCapability)
+    );
+    let ipc = offer.negotiate(offer).unwrap().session(session());
+    let ordinary = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    let command = |revision| Message::ClashControl {
+        epoch: 1,
+        revision,
+        choice: ClashChoice::Mode(ClashMode::Rule),
+    };
+    assert!(ipc.frame(command(0)).is_err());
+    for other in [ordinary, IpcSession::legacy(session())] {
+        assert!(other.frame(command(1)).is_err());
+        assert!(other.frame(Message::Failure(Fault::ClashRejected)).is_err());
+    }
+    let snapshot = Snapshot {
+        revision: 1,
+        refresh_epoch: 0,
+        resources: Vec::new().into(),
+    };
+    assert!(
+        ipc.frame(Message::Publish(snapshot.clone(), None, None))
+            .is_err()
+    );
+    let publish = |name: &str, selected| Message::ClashPublish {
+        snapshot: snapshot.clone(),
+        state: ClashState {
+            catalog: None,
+            mode: ClashMode::Rule,
+            rules: 1,
+            nodes: 1,
+            warning: None,
+            limited: false,
+            groups: vec![ClashGroup {
+                name: name.into(),
+                selected: Some(selected),
+                members: vec!["Node".into()],
+            }],
+        },
+    };
+    assert!(ordinary.frame(publish("web", 0)).is_err());
+    assert!(ipc.frame(publish("https://example.test/", 0)).is_err());
+    assert!(ipc.frame(publish("web", 1)).is_err());
+    let mut bytes = vec![];
+    ipc.frame(publish("web", 0))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    assert!(matches!(
+        FrameReader::new(ipc, bytes.as_slice()).recv().await,
+        Ok(Message::ClashPublish { .. })
+    ));
+    assert!(
+        FrameReader::new(ordinary, bytes.as_slice())
+            .recv()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn mihomo_flow_traces_require_the_negotiated_extension() {
+    use crate::ConnectionOptions;
+    let offer = IpcOffer::MIHOMO;
+    let current = offer.negotiate(offer).unwrap().session(session());
+    let old = IpcOffer {
+        max: 25,
+        supported: CLASH,
+        ..offer
+    };
+    let p = Profile {
+        id: session().profile,
+        protocol: Protocol::Mihomo,
+        gateway: "https://subscription.test".into(),
+        options: ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let legacy = old.negotiate(offer).unwrap().session(session());
+    assert_eq!(legacy, offer.negotiate(old).unwrap().session(session()));
+    assert!(legacy.clash() && !legacy.clash_details());
+    assert!(legacy.frame(Message::Init(p.clone())).is_ok());
+    assert!(current.frame(Message::Init(p)).is_ok());
+    assert!(current.frame(Message::Reserved26Request).is_err());
+    assert!(current.frame(Message::Reserved26Response).is_err());
+    let trace = ClashTrace {
+        mode: ClashMode::Rule,
+        rule: Some(ClashHit {
+            table: String::new(),
+            index: 3,
+            text: "MATCH,Web".into(),
+        }),
+        sub_rule: None,
+        groups: vec!["Web".into()],
+        exit: ClashExit::Node("Selected".into()),
+    };
+    let result = |flow, t, e| Message::Stream {
+        flow,
+        signal: Signal::ClashResult(Box::new(t), e),
+    };
+    for ipc in [
+        legacy,
+        offer
+            .negotiate(IpcOffer {
+                supported: CLASH,
+                ..offer
+            })
+            .unwrap()
+            .session(session()),
+        IpcOffer::CURRENT
+            .negotiate(IpcOffer::CURRENT)
+            .unwrap()
+            .session(session()),
+    ] {
+        assert!(ipc.frame(result(1, trace.clone(), None)).is_err());
+        assert!(ipc.frame(Message::Reserved26Request).is_err());
+        assert!(ipc.frame(Message::Reserved26Response).is_err());
+    }
+    assert!(current.frame(result(0, trace.clone(), None)).is_err());
+    assert!(
+        current
+            .frame(result(1, trace.clone(), Some(Fault::ClashRejected)))
+            .is_err()
+    );
+    let mut invalid = trace.clone();
+    invalid.groups.push("https://example.test/".into());
+    assert!(current.frame(result(1, invalid, None)).is_err());
+    let mut bytes = vec![];
+    current
+        .frame(result(7, trace.clone(), Some(Fault::Network)))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    assert!(
+        matches!(FrameReader::new(current,bytes.as_slice()).recv().await,
+        Ok(Message::Stream { flow:7, signal: Signal::ClashResult(t, Some(Fault::Network)) }) if *t==trace)
+    );
+    assert!(
+        FrameReader::new(legacy, bytes.as_slice())
+            .recv()
+            .await
+            .is_err()
+    );
+    assert!(!format!("{trace:?}").contains("Selected"));
+}
+
+#[tokio::test]
+async fn subscription_status_is_only_carried_by_compatible_mihomo_peers() {
+    use crate::SubscriptionFailure as Failure;
+    let offer = IpcOffer::MIHOMO;
+    let current = offer.negotiate(offer).unwrap().session(session());
+    let denied = Fault::Subscription(Failure::Http(403));
+    let busy = Fault::Subscription(Failure::Http(429));
+    let warning = |reason| {
+        ClashState {
+            mode: ClashMode::Rule,
+            nodes: 1,
+            rules: 1,
+            limited: false,
+            groups: vec![],
+            warning: Some(ClashWarning::Download(reason)),
+            catalog: Some(Default::default()),
+        }
+        .publication(None)
+        .unwrap()
+    };
+    assert!(current.clash_download_errors());
+    assert!(current.frame(warning(Failure::Http(503))).is_ok());
+    assert!(current.frame(warning(Failure::Http(403))).is_err());
+    for bad in [
+        Failure::Http(0),
+        Failure::Http(200),
+        Failure::Http(1000),
+        Failure::Redirect(403),
+    ] {
+        assert!(current.frame(Message::Failure(bad.into())).is_err());
+        assert!(current.frame(warning(bad)).is_err());
+    }
+    assert!(
+        current
+            .frame(Message::Stream {
+                flow: 1,
+                signal: Signal::Reset(denied)
+            })
+            .is_err()
+    );
+    let mut bytes = vec![];
+    current
+        .frame(current.failure(denied))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    assert!(
+        matches!(FrameReader::new(current,bytes.as_slice()).recv().await, Ok(Message::Failure(e)) if e == denied)
+    );
+    for max in 25..=27 {
+        let older = offer
+            .negotiate(IpcOffer { max, ..offer })
+            .unwrap()
+            .session(session());
+        assert!(!older.clash_download_errors());
+        assert!(older.frame(warning(Failure::Http(503))).is_err());
+        assert!(older.frame(Message::Failure(busy)).is_err());
+        assert!(matches!(
+            older.failure(denied),
+            Message::Failure(Fault::AccessDenied)
+        ));
+        assert!(matches!(
+            older.failure(busy),
+            Message::Failure(Fault::SubscriptionDownload)
+        ));
+        assert!(older.frame(older.failure(denied)).is_ok());
+        assert!(older.frame(older.failure(busy)).is_ok());
+    }
+    let other = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    assert!(other.frame(Message::Failure(denied)).is_err());
+}
+
+#[tokio::test]
+async fn large_mihomo_catalog_fits_the_peer_and_never_displaces_resources() {
+    let offer = IpcOffer::MIHOMO;
+    let mut state = ClashState {
+        mode: ClashMode::Rule,
+        nodes: 1,
+        rules: 9134,
+        limited: false,
+        warning: None,
+        groups: vec![],
+        catalog: Some(std::sync::Arc::new(ClashCatalog {
+            routes: (1..=9134)
+                .map(|index| ClashRoute {
+                    target: "DIRECT".into(),
+                    hit: ClashHit {
+                        table: String::new(),
+                        index,
+                        text: format!(
+                            "DOMAIN-SUFFIX,{}.site-{index}.example.test,DIRECT",
+                            "r".repeat(36)
+                        ),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        })),
+    };
+    for max in 27..=VERSION {
+        let ipc = offer
+            .negotiate(IpcOffer { max, ..offer })
+            .unwrap()
+            .session(session());
+        assert_eq!(
+            ipc.frame(state.clone().publication(None).unwrap()).is_ok(),
+            max >= 29
+        );
+        let msg = ipc.clash_publication(state.clone(), None).unwrap();
+        let Message::ClashPolicy { catalog, .. } = &msg else {
+            unreachable!()
+        };
+        assert_eq!(catalog.fits_legacy(), max < 29);
+        assert_eq!(catalog.truncated, max < 29);
+        assert_eq!(catalog.routes.last().unwrap().hit.index, 9134);
+        assert_eq!(catalog.routes.len() == 9134, max >= 29);
+        let mut bytes = vec![];
+        ipc.frame(msg).unwrap().write(&mut bytes).await.unwrap();
+        assert!(matches!(
+            FrameReader::new(ipc, bytes.as_slice()).recv().await,
+            Ok(Message::ClashPolicy { .. })
+        ));
+    }
+    let ipc = offer.negotiate(offer).unwrap().session(session());
+    state.groups.push(ClashGroup {
+        name: "Global".into(),
+        selected: Some(0),
+        members: vec!["g".repeat(220); 3400],
+    });
+    let snapshot = Snapshot {
+        revision: 1,
+        refresh_epoch: 0,
+        resources: (0..MAX_RESOURCES)
+            .map(|i| Resource {
+                pattern: crate::Pattern::parse(&format!(
+                    "{}.{}.app-{i}.test",
+                    "x".repeat(40),
+                    "y".repeat(40)
+                ))
+                .unwrap(),
+                first: 1,
+                last: u16::MAX,
+                channel: crate::Channel::GatewayRoute,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    let msg = ipc
+        .clash_publication(state, Some(snapshot.clone()))
+        .unwrap();
+    let mut bytes = vec![];
+    ipc.frame(msg).unwrap().write(&mut bytes).await.unwrap();
+    assert!(bytes.len() <= MAX_FRAME + 4);
+    let Message::ClashPolicy {
+        catalog,
+        snapshot: delivered,
+        ..
+    } = FrameReader::new(ipc, bytes.as_slice())
+        .recv()
+        .await
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(delivered, Some(snapshot));
+    assert!(catalog.truncated);
+    assert_eq!(catalog.routes.last().unwrap().hit.index, 9134);
+}
+
+#[tokio::test]
+async fn mihomo_preview_defaults_and_ipv6_require_ipc27_on_both_peers() {
+    use crate::{Channel, ConnectionOptions, Pattern};
+    use std::sync::Arc;
+    let offer = IpcOffer::MIHOMO;
+    let current = offer.negotiate(offer).unwrap().session(session());
+    let p = Profile {
+        id: session().profile,
+        protocol: Protocol::Mihomo,
+        gateway: "https://subscription.test".into(),
+        options: ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let route = Resource {
+        pattern: Pattern::parse("2001:db8::/48").unwrap(),
+        first: 443,
+        last: 443,
+        channel: Channel::Manual,
+    };
+    let snapshot = Snapshot {
+        revision: 1,
+        refresh_epoch: 0,
+        resources: vec![route.clone()].into(),
+    };
+    let state = ClashState {
+        mode: ClashMode::Rule,
+        nodes: 1,
+        rules: 1,
+        limited: false,
+        warning: None,
+        groups: vec![],
+        catalog: Some(Arc::new(ClashCatalog {
+            routes: vec![ClashRoute {
+                target: "DIRECT".into(),
+                hit: ClashHit {
+                    table: String::new(),
+                    index: 1,
+                    text: "MATCH,DIRECT".into(),
+                },
+            }],
+            ..Default::default()
+        })),
+    };
+    let init = |name: &str| Message::InitClash {
+        profile: p.clone(),
+        routes: vec![route.clone()],
+        defaults: ClashDefaults {
+            mode: Some(ClashMode::Rule),
+            choices: [(name.to_string(), "a".repeat(64))].into(),
+        },
+    };
+    let messages = || {
+        [
+            Message::PreviewClash(p.clone()),
+            init(&"f".repeat(64)),
+            state.clone().publication(None).unwrap(),
+            state.clone().publication(Some(snapshot.clone())).unwrap(),
+        ]
+    };
+    for peer in [
+        IpcOffer { max: 25, ..offer },
+        IpcOffer { max: 26, ..offer },
+        IpcOffer {
+            supported: CLASH | CLASH_DETAILS,
+            ..offer
+        },
+        IpcOffer {
+            supported: CLASH | CLASH_CONFIG,
+            ..offer
+        },
+    ] {
+        let older = offer.negotiate(peer).unwrap().session(session());
+        assert_eq!(older, peer.negotiate(offer).unwrap().session(session()));
+        assert!(!older.clash_config());
+        assert!(older.frame(Message::Init(p.clone())).is_ok());
+        assert!(
+            older
+                .frame(Message::InitWithRoutes(p.clone(), vec![route.clone()]))
+                .is_err()
+        );
+        for msg in messages() {
+            assert!(older.frame(msg).is_err());
+        }
+    }
+    assert!(current.clash_config());
+    assert!(current.frame(init("plaintext")).is_err());
+    let mut wrong = p.clone();
+    wrong.id = Uuid::new_v4();
+    assert!(current.frame(Message::PreviewClash(wrong)).is_err());
+    let mut old_state = state.clone();
+    old_state.catalog = None;
+    assert!(
+        current
+            .frame(Message::ClashPublish {
+                snapshot: snapshot.clone(),
+                state: old_state
+            })
+            .is_err()
+    );
+    let mut bytes = vec![];
+    for msg in messages() {
+        current.frame(msg).unwrap().write(&mut bytes).await.unwrap();
+    }
+    let mut reader = FrameReader::new(current, bytes.as_slice());
+    assert!(matches!(reader.recv().await, Ok(Message::PreviewClash(profile)) if profile == p));
+    assert!(
+        matches!(reader.recv().await, Ok(Message::InitClash { routes, defaults, .. })
+        if routes == [route] && defaults.choices.len() == 1)
+    );
+    for ready in [false, true] {
+        assert!(
+            matches!(reader.recv().await, Ok(Message::ClashPolicy {snapshot: published, state: stub, catalog})
+            if published.is_some() == ready && stub.catalog.is_none() && catalog.routes[0].target=="DIRECT")
+        );
+    }
+}
+
+#[tokio::test]
+async fn clash_cache_is_bounded_scoped_and_requires_ipc30() {
+    let offer = IpcOffer::MIHOMO;
+    let current = offer.negotiate(offer).unwrap().session(session());
+    let legacy = offer
+        .negotiate(IpcOffer { max: 29, ..offer })
+        .unwrap()
+        .session(session());
+    let other = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    let source = Uuid::new_v4();
+    let payload = vec![0x9c; MAX_FRAME + 9];
+    let cache = ClashCache::new(source, 6, ClashMode::Rule, vec![0, 1], &payload).unwrap();
+    for ipc in [legacy, other] {
+        assert!(!ipc.clash_cache());
+        assert!(ipc.frame(cache.parts().next().unwrap()).is_err());
+        assert!(ipc.frame(Message::RecheckClash(1)).is_err());
+        assert!(matches!(
+            ipc.failure(Fault::ClashCacheMissing),
+            Message::Failure(Fault::SubscriptionInvalid)
+        ));
+    }
+    assert!(current.frame(Message::RecheckClash(1)).is_ok());
+    let mut bytes = Vec::new();
+    for part in cache.parts() {
+        current
+            .frame(part)
+            .unwrap()
+            .write(&mut bytes)
+            .await
+            .unwrap();
+    }
+    let mut input = FrameReader::new(current, bytes.as_slice());
+    let mut reader = ClashCacheReader::default();
+    for _ in cache.parts() {
+        let Message::ClashCachePart(part) = input.recv().await.unwrap() else {
+            panic!()
+        };
+        reader.push(part).unwrap();
+    }
+    let decoded = reader.finish(source).unwrap().unwrap();
+    assert_eq!(decoded.hours(), 6);
+    assert_eq!(decoded.archive(), payload);
+    assert!(reader.finish(source).unwrap().is_none());
+    let part = |n| match cache.parts().nth(n).unwrap() {
+        Message::ClashCachePart(p) => p,
+        _ => unreachable!(),
+    };
+    assert_eq!(reader.push(part(1)), Err(Fault::Protocol));
+    reader.push(part(0)).unwrap();
+    assert_eq!(reader.push(part(0)), Err(Fault::Protocol));
+    assert!(matches!(reader.finish(source), Err(Fault::Protocol)));
+    for n in 0..cache.parts().count() {
+        reader.push(part(n)).unwrap();
+    }
+    assert!(matches!(reader.finish(Uuid::new_v4()), Err(Fault::Stale)));
+}
+
+#[tokio::test]
+async fn udp_requires_both_offers_ipc31_and_an_exact_compatible_binding() {
+    use crate::{Channel, Pattern, Transport};
+    let offer = IpcOffer::CURRENT;
+    let ipc = |peer| offer.negotiate(peer).unwrap().session(session());
+    let current = ipc(offer);
+    let clash = IpcOffer::MIHOMO
+        .negotiate(IpcOffer::MIHOMO)
+        .unwrap()
+        .session(session());
+    let binding = ClashBinding {
+        group: ClashGroupKey::new(Uuid::new_v4(), "Team"),
+        pattern: Pattern::parse("*.site.test").unwrap(),
+        port: Some(443),
+    };
+    let open = |host, binding| Message::OpenUdp {
+        flow: 2,
+        revision: 3,
+        target: Target::new(host, 443).unwrap(),
+        binding,
+    };
+    let mut resources: Grants = [
+        Channel::NativeUdp,
+        Channel::UserspaceTcp,
+        Channel::NativeBoth,
+        Channel::GatewayUdp,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, channel)| Resource {
+        pattern: binding.pattern.clone(),
+        first: 1,
+        last: index as u16 + 1,
+        channel,
+    })
+    .collect::<Vec<_>>()
+    .into();
+    let publish = |resources| {
+        Message::Publish(
+            Snapshot {
+                revision: 1,
+                refresh_epoch: 0,
+                resources,
+            },
+            None,
+            None,
+        )
+    };
+    for peer in [
+        IpcOffer { max: 30, ..offer },
+        IpcOffer {
+            supported: NOTICES,
+            ..offer
+        },
+    ] {
+        let old = ipc(peer);
+        assert!(!old.datagrams());
+        assert!(old.frame(open("www.site.test", None)).is_err());
+        assert!(old.frame(publish(resources.clone())).is_err());
+        assert!(old.frame(Message::Failure(Fault::UdpUnsupported)).is_err());
+        assert!(matches!(
+            old.failure(Fault::UdpUnsupported),
+            Message::Failure(Fault::Unsupported)
+        ));
+    }
+    assert!(current.frame(publish(resources.clone())).is_ok());
+    resources.legacy_tcp();
+    assert_eq!(
+        resources.iter().map(|r| r.channel).collect::<Vec<_>>(),
+        [Channel::Userspace, Channel::NativeTcp]
+    );
+    assert!(ipc(IpcOffer::LEGACY).frame(publish(resources)).is_ok());
+    assert!(current.datagrams());
+    assert!(current.frame(open("www.site.test", None)).is_ok());
+    assert!(
+        current
+            .frame(open("www.site.test", Some(binding.clone())))
+            .is_err()
+    );
+    assert!(current.frame(open("2001:db8::9", None)).is_err());
+    assert!(clash.frame(open("2001:db8::9", None)).is_ok());
+    assert!(
+        clash
+            .frame(open("site.test", Some(binding.clone())))
+            .is_err()
+    );
+    let mut bytes = vec![];
+    clash
+        .frame(open("www.site.test", Some(binding.clone())))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    assert!(
+        matches!(FrameReader::new(clash, bytes.as_slice()).recv().await,
+        Ok(Message::OpenUdp { flow: 2, binding: Some(b), .. }) if b == binding)
+    );
+    assert_eq!(
+        binding.hit(Some(Transport::Udp)).text,
+        "BIND,*.site.test,UDP,443"
+    );
+}
+
+#[tokio::test]
+async fn group_route_requires_ipc29_and_the_exact_matching_destination() {
+    let offer = IpcOffer::MIHOMO;
+    let current = offer.negotiate(offer).unwrap().session(session());
+    let legacy = offer
+        .negotiate(IpcOffer { max: 28, ..offer })
+        .unwrap()
+        .session(session());
+    let other = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(session());
+    let binding = ClashBinding {
+        group: ClashGroupKey::new(Uuid::new_v4(), "Team"),
+        pattern: crate::Pattern::parse("*.site.test").unwrap(),
+        port: Some(443),
+    };
+    let open = |host, port| Message::OpenClashTcp {
+        flow: 1,
+        revision: 4,
+        target: Target::new(host, port).unwrap(),
+        purpose: TcpPurpose::Relay,
+        binding: binding.clone(),
+    };
+    assert!(legacy.frame(open("www.site.test", 443)).is_err());
+    assert!(other.frame(open("www.site.test", 443)).is_err());
+    assert!(current.frame(open("site.test", 443)).is_err());
+    assert!(current.frame(open("www.site.test", 80)).is_err());
+    let mut bytes = vec![];
+    current
+        .frame(open("www.site.test", 443))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    assert!(
+        matches!(FrameReader::new(current, bytes.as_slice()).recv().await,
+        Ok(Message::OpenClashTcp { binding: got, .. }) if got == binding)
+    );
+    let missing = || Message::Stream {
+        flow: 1,
+        signal: Signal::ClashResult(
+            Box::new(ClashTrace {
+                mode: ClashMode::Rule,
+                rule: Some(binding.hit(Some(crate::Transport::Tcp))),
+                sub_rule: None,
+                groups: vec![],
+                exit: ClashExit::Reject,
+            }),
+            Some(Fault::ClashGroupMissing),
+        ),
+    };
+    assert!(current.frame(missing()).is_ok());
+    assert!(legacy.frame(missing()).is_err());
 }
 
 #[tokio::test]

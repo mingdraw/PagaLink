@@ -9,11 +9,17 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod negotiation;
 pub use negotiation::*;
+mod clash;
+pub use clash::*;
+mod clash_cache;
+pub use clash_cache::*;
 
 /// Frozen build-38 bootstrap and legacy session encoding.
 pub const BASELINE: u16 = 20;
 /// Highest implemented session protocol. Never used to guess a peer's version.
-pub const VERSION: u16 = 24;
+pub const VERSION: u16 = 31;
+/// Maximum unfragmented IPv4 UDP payload. Entrances also enforce their MTU.
+pub const MAX_DATAGRAM: usize = 65_507;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_FLOWS: usize = 64;
 pub const MAX_RESOURCES: usize = 8192;
@@ -278,6 +284,8 @@ pub enum Signal {
     Credit,
     Fin,
     Reset(Fault),
+    /// IPC 26, atomic with the opened/reset outcome of this exact flow.
+    ClashResult(Box<ClashTrace>, Option<Fault>),
 }
 
 /// Relay health is independent from control authentication and route grants.
@@ -394,6 +402,52 @@ pub enum Message {
         id: Uuid,
         value: Secret,
     },
+    // IPC 25, exclusively negotiated for Mihomo. Never carry a subscription,
+    // proxy address or credential through the policy controls.
+    ClashPublish {
+        snapshot: Snapshot,
+        state: ClashState,
+    },
+    ClashControl {
+        epoch: u64,
+        revision: u64,
+        choice: ClashChoice,
+    },
+    /// Retired IPC 26 tags. Keep subsequent subscription tags stable.
+    Reserved26Request,
+    Reserved26Response,
+    /// IPC 27. Drafts use a one-shot exchange and never own a live snapshot.
+    PreviewClash(Profile),
+    InitClash {
+        profile: Profile,
+        routes: Vec<Resource>,
+        defaults: ClashDefaults,
+    },
+    ClashPolicy {
+        snapshot: Option<Snapshot>,
+        state: ClashState,
+        catalog: std::sync::Arc<ClashCatalog>,
+    },
+    /// IPC 29. Only for a target matched by a group-specific Mihomo binding.
+    OpenClashTcp {
+        flow: u64,
+        revision: u64,
+        target: Target,
+        purpose: TcpPurpose,
+        binding: ClashBinding,
+    },
+    /// IPC 30. Private transfer immediately preceding authentication or publication.
+    ClashCachePart(ClashCachePart),
+    /// Revalidate on wake or network change without updating the subscription.
+    RecheckClash(u64),
+    /// IPC 31. One fixed destination per association. Each Data signal is
+    /// one complete datagram, including an empty one. A reset ends both ways.
+    OpenUdp {
+        flow: u64,
+        revision: u64,
+        target: Target,
+        binding: Option<ClashBinding>,
+    },
 }
 
 impl Message {
@@ -412,6 +466,13 @@ impl Message {
                 })
                 | Self::Publish(_, Some(_), _)
                 | Self::Notice(_)
+                | Self::ClashPublish { .. }
+                | Self::ClashPolicy { .. }
+                | Self::ClashCachePart(_)
+                | Self::Stream {
+                    signal: Signal::ClashResult(..),
+                    ..
+                }
         )
     }
 }

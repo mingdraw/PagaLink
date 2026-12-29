@@ -21,8 +21,10 @@ use std::{
 mod captcha;
 mod catalog;
 mod certificate;
+mod clash;
 pub(crate) mod components;
 mod connection;
+mod connections;
 #[cfg(all(feature = "visual-check", debug_assertions))]
 pub(crate) use captcha::test_image;
 mod methods;
@@ -57,6 +59,7 @@ pub(super) enum Page {
     Rules,
     Rule(Uuid),
     Diagnose,
+    Connections,
     Plugins,
     Preferences,
 }
@@ -238,6 +241,7 @@ type Ui<'a> = Context<'a, Dashboard>;
 #[derive(Clone, Copy)]
 enum Style {
     Primary,
+    Disabled,
     Normal,
     Link,
     Danger,
@@ -264,6 +268,7 @@ fn btn(
     let link = matches!(style, Style::Link);
     let (fg, bg, hover, border) = match style {
         Style::Primary => (WHITE, BLUE, theme::BLUE_HOVER, BLUE),
+        Style::Disabled => (c.sub, c.surface_alt, c.surface_alt, c.line),
         Style::Normal => (c.ink, c.surface_alt, c.elevated, c.border_glow),
         Style::Protocol(false) => (c.ink, c.surface_alt, c.elevated, c.line),
         Style::Link => (c.cyan, c.card, c.tint, c.card),
@@ -291,7 +296,7 @@ fn btn(
             "chevron-first" => "首页",
             "chevron-last" => "末页",
             "chevron-left" => "上一页",
-            "chevron-right" if id.as_ref() == "routes-next" => "下一页",
+            "chevron-right" if id.ends_with("-next") => "下一页",
             "chevron-right" => "查看连接详情",
             "square" => "选择此连接",
             "square-check" => "取消选择此连接",
@@ -374,6 +379,9 @@ fn btn(
                     .truncate(),
             )
         });
+    if matches!(style, Style::Disabled) {
+        return node.cursor_not_allowed().opacity(0.65).into_any_element();
+    }
     node.on_click(cx.listener(move |this, _, w, cx| {
         this.error = None;
         f(this, w, cx);
@@ -528,6 +536,7 @@ pub struct Dashboard {
     fields: Vec<Entity<InputState>>,
     field_subs: Vec<Subscription>,
     catalog: catalog::Catalog,
+    connections: connections::Listing,
     field_error: Option<validation::FieldError>,
     scroll: ScrollHandle,
     topbar_dragging: bool,
@@ -545,8 +554,13 @@ pub struct Dashboard {
     rule_kind: RuleKind,
     editing_rule: Option<Uuid>,
     review_identity: Option<Profile>,
+    clash: clash::Picker,
+    clash_preview: Option<clash::Preview>,
+    clash_link: clash::EditorLink,
+    clash_filters: Option<[Entity<InputState>; 2]>,
     bound: Option<Uuid>,
     diagnostic: Option<Target>,
+    diagnostic_transport: Transport,
     path_check: Option<routes::PathCheck>,
     error: Option<String>,
     toast: Option<(Instant, String)>,
@@ -830,6 +844,7 @@ impl Dashboard {
             fields: vec![],
             field_subs: vec![],
             catalog: catalog::Catalog::default(),
+            connections: Default::default(),
             field_error: None,
             scroll: ScrollHandle::new(),
             topbar_dragging: false,
@@ -847,8 +862,13 @@ impl Dashboard {
             rule_kind: RuleKind::Explicit,
             editing_rule: None,
             review_identity: None,
+            clash: Default::default(),
+            clash_preview: None,
+            clash_link: Default::default(),
+            clash_filters: None,
             bound: None,
             diagnostic: None,
+            diagnostic_transport: Transport::Tcp,
             path_check: None,
             error: None,
             toast: None,
@@ -1005,6 +1025,21 @@ impl Dashboard {
     }
 
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
+        // Restoring a forgotten subscription uses the profile editor, but is
+        // still a login step in a batch. Keep the remaining prompts queued.
+        let login = matches!(page, Page::Login(_));
+        let page = match page {
+            Page::Login(id)
+                if self
+                    .client
+                    .view()
+                    .profile(id)
+                    .is_some_and(|p| p.protocol == Protocol::Mihomo) =>
+            {
+                Page::Edit(Some(id))
+            }
+            page => page,
+        };
         self.palette = None;
         self.cancel_batch(window, cx);
         self.awaiting_resume = None;
@@ -1012,8 +1047,23 @@ impl Dashboard {
         self.field_error = None;
         self.scroll = ScrollHandle::new();
         self.review_identity = None;
+        self.clash = Default::default();
+        self.clash_link = Default::default();
+        // Never carry unsaved editor choices back to Details. The reverse
+        // direction can share an in-flight local read for the same profile.
+        if !matches!((self.page, page), (Page::Details(from), Page::Edit(Some(to)) | Page::Rule(to)) if from == to)
+            || self
+                .clash_preview
+                .as_ref()
+                .is_some_and(|p| !p.reusable(self.client.view().version))
+        {
+            self.clash_preview = None;
+        }
+        self.clash.all_rules = matches!(page, Page::Details(_)) || self.clash_preview.is_some();
+        self.clash_filters = None;
+        self.connections = Default::default();
         self.editing_rule = None;
-        if !matches!(page, Page::Login(_)) {
+        if !login {
             self.queue.clear();
         }
         if self.page != page {
@@ -1032,6 +1082,7 @@ impl Dashboard {
         self.fields.clear();
         self.field_subs.clear();
         self.diagnostic = None;
+        self.diagnostic_transport = Transport::Tcp;
         self.path_check = None;
         self.bound = None;
         let view = self.client.view();
@@ -1042,6 +1093,9 @@ impl Dashboard {
             }
             Page::Edit(id) => {
                 let old = id.and_then(|id| view.profile(id));
+                if login {
+                    self.login_profile = old.cloned();
+                }
                 self.protocol = old.map_or(Protocol::ATrust, |p| p.protocol);
                 let options = old.map(|p| &p.options);
                 (self.headscale, self.accept_routes) = match options {
@@ -1092,11 +1146,28 @@ impl Dashboard {
                 ] {
                     self.fields.push(field(window, cx, hint, value, false));
                 }
+                self.fields
+                    .push(field(window, cx, "粘贴完整的 HTTPS 订阅链接", "", false));
+                self.field_subs.push(cx.subscribe(
+                    &self.fields[8],
+                    |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.clash_link.edited = true;
+                            this.review_identity = None;
+                            this.discard_changed_preview(cx);
+                            cx.notify();
+                        }
+                    },
+                ));
+                self.init_clash_filters(window, cx);
                 // Reflect an origin change in the checkbox before saving.
                 for i in [1, 2, 5, 6] {
                     self.bind_change(i, cx);
                 }
                 self.bind_form(window, cx, move |s, w, cx| s.submit_profile(id, w, cx));
+                if login {
+                    self.fields[8].update(cx, |input, cx| input.focus(window, cx));
+                }
             }
             Page::Login(id) => {
                 self.login_version = view.version;
@@ -1148,22 +1219,37 @@ impl Dashboard {
                 self.fields.push(field(
                     window,
                     cx,
-                    "db.corp.test、*.corp.test、10.0.0.0/24",
+                    if view
+                        .profile(id)
+                        .is_some_and(|p| p.protocol.plugin().ipv6_tcp)
+                    {
+                        "*.corp.test、10.0.0.0/24、2001:db8:1::/64"
+                    } else {
+                        "db.corp.test、*.corp.test、10.0.0.0/24"
+                    },
                     "",
                     false,
                 ));
                 self.fields
-                    .push(field(window, cx, "留空匹配所有已授权 TCP 端口", "", false));
+                    .push(field(window, cx, "留空匹配所有已授权端口", "", false));
                 self.bind_form(window, cx, move |s, w, cx| s.submit_rule(id, w, cx));
             }
-            Page::Rules | Page::Diagnose | Page::Details(_) => {
+            Page::Rules | Page::Diagnose | Page::Connections | Page::Details(_) => {
                 let (hint, value) = match page {
                     Page::Rules => ("搜索 VPN、域名、IP 或端口", self.catalog.query.as_str()),
-                    Page::Diagnose => ("域名或 IPv4 地址与端口，例如 db.corp.test:5432", ""),
+                    Page::Connections => ("搜索目标、VPN、规则、策略组或节点", ""),
+                    Page::Diagnose => ("https://example.com、域名、IPv4 或 IPv6 地址", ""),
                     _ => ("筛选域名、地址或端口", ""),
                 };
                 self.fields.push(field(window, cx, hint, value, false));
                 self.bind_change(0, cx);
+                if let Page::Details(id) = page
+                    && view
+                        .profile(id)
+                        .is_some_and(|p| p.protocol == Protocol::Mihomo)
+                {
+                    self.init_clash_filters(window, cx);
+                }
                 if page == Page::Diagnose {
                     self.bind_form(window, cx, Self::submit_diagnose);
                 }
@@ -1200,9 +1286,9 @@ impl Dashboard {
 
         let compact = viewport_w
             < if cfg!(target_os = "windows") || linux_csd {
-                1120.
+                1180.
             } else {
-                980.
+                1040.
             };
         let show_version = viewport_w
             >= if cfg!(target_os = "windows") || linux_csd {
@@ -1348,6 +1434,14 @@ impl Dashboard {
                 if compact { "诊断" } else { "路由诊断" },
                 Page::Diagnose,
                 self.page == Page::Diagnose,
+            ))
+            .child(nav_tab(
+                cx,
+                "connection-log",
+                "list",
+                "日志",
+                Page::Connections,
+                self.page == Page::Connections,
             ))
             .child(nav_tab(
                 cx,
@@ -1594,7 +1688,24 @@ impl Render for Dashboard {
             && view.version > version
         {
             self.pending = None;
-            self.go(next, window, cx);
+            if let Page::Details(id) = next
+                && self.page == Page::Edit(Some(id))
+                && self.login_profile.as_ref().is_some_and(|submitted| {
+                    submitted.protocol == Protocol::Mihomo && view.profile(id) == Some(submitted)
+                })
+            {
+                // Only start the exact credential identity acknowledged by
+                // the backend. Another profile may have saved concurrently.
+                self.send(Action::Start {
+                    profile: id,
+                    password: None,
+                    remember: false,
+                });
+                let next = self.queue.pop_front().map_or(next, Page::Login);
+                self.go(next, window, cx);
+            } else {
+                self.go(next, window, cx);
+            }
         }
         if let Some((id, msg)) = &view.notice
             && self.last_notice != *id
@@ -1671,7 +1782,11 @@ impl Render for Dashboard {
                 self.home(&view, content_w, pad_y, pinned_home, c, cx)
             }
             Page::Details(id) => self.details(id, &view, c, window, cx),
-            Page::Edit(id) => self.edit(id, &view, c, window, cx),
+            Page::Edit(id) => {
+                self.poll_clash_preview(&view, cx);
+                self.poll_clash_link(&view, window, cx);
+                self.edit(id, &view, c, window, cx)
+            }
             Page::Login(id) => {
                 self.poll_realms(window, cx);
                 self.login(id, &view, c, cx)
@@ -1681,6 +1796,7 @@ impl Render for Dashboard {
             Page::Rules => self.rules(&view, unresolved, c, cx),
             Page::Rule(id) => self.rule(id, &view, c, cx),
             Page::Diagnose => self.diagnose(&view, c, cx),
+            Page::Connections => self.connection_log(c, cx),
             Page::Plugins => self.plugins(&view, c, cx),
             Page::Preferences => self.preferences(&view, c, cx),
         };
@@ -1774,17 +1890,22 @@ impl Render for Dashboard {
                 .path_check
                 .as_ref()
                 .is_some_and(routes::PathCheck::is_pending)
+            || self
+                .clash_preview
+                .as_ref()
+                .is_some_and(clash::Preview::is_pending)
+            || self.clash_link.pending.is_some()
             || match self.page {
+                Page::Connections => true,
                 Page::Details(id) => {
                     view.sessions.get(&id).is_some_and(|s| s.since.is_some())
                         || view.config.entries.iter().any(|e| {
                             e.kind.profile() == Some(id) && view.checks.contains_key(&e.id)
                         })
                 }
-                Page::Diagnose => {
-                    self.diagnostic.is_some()
-                        && view.sessions.values().any(|s| s.last_tcp.is_some())
-                }
+                // A UDP association or its first write may finish independently
+                // of the session's last TCP dial.
+                Page::Diagnose => self.diagnostic.is_some(),
                 _ => false,
             };
         self.client.set_tick_needed(needs_tick);
@@ -1801,7 +1922,7 @@ impl Render for Dashboard {
                 .child(body)
                 .into_any_element()
         } else {
-            let full_width = matches!(self.page, Page::Home | Page::Rules);
+            let full_width = matches!(self.page, Page::Home | Page::Rules | Page::Connections);
             div()
                 .id(SharedString::from(format!(
                     "page-{}",

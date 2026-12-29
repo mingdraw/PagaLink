@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::{
+    base::input::{InputBaseState, InputModeKind},
+    component::input::InputEvent,
+};
 use std::cell::Cell;
 
 pub(super) struct FieldError {
@@ -20,9 +23,9 @@ impl Dashboard {
         self.invalid_input(self.fields[index].clone(), message, w, cx);
     }
 
-    pub(super) fn invalid_input(
+    pub(super) fn invalid_input<M: InputModeKind>(
         &mut self,
-        state: Entity<InputState>,
+        state: Entity<InputBaseState<M>>,
         message: &'static str,
         w: &mut Window,
         cx: &mut Ui,
@@ -65,15 +68,26 @@ impl Dashboard {
         input: Input,
         c: Colors,
     ) -> Div {
-        let error = self
-            .field_error
-            .as_ref()
-            .filter(|e| e.field == state.entity_id());
+        self.labeled_field(label, state.entity_id(), c, |aria, invalid| {
+            input
+                .aria_label(aria)
+                .when(invalid, |i| i.focus_bordered(false))
+        })
+    }
+
+    pub(super) fn labeled_field<E: IntoElement + Styled>(
+        &self,
+        label: &str,
+        id: EntityId,
+        c: Colors,
+        editor: impl FnOnce(String, bool) -> E,
+    ) -> Div {
+        let error = self.field_error.as_ref().filter(|e| e.field == id);
         let field = col().gap(px(6.)).flex_auto().min_h(px(60.)).min_w_0();
         let Some(error) = error else {
             return field
                 .child(title(label.to_owned(), 13., c.ink))
-                .child(input.aria_label(label.to_owned()));
+                .child(editor(label.to_owned(), false));
         };
         let message = error.message;
         let alert = row().id("field-error").gap(px(4.)).min_w_0();
@@ -94,9 +108,7 @@ impl Dashboard {
                     .child(alert),
             )
             .child(
-                input
-                    .aria_label(format!("{label}，{message}"))
-                    .focus_bordered(false)
+                editor(format!("{label}，{message}"), true)
                     .border_1()
                     .border_color(rgb(c.bad))
                     .shadow(vec![BoxShadow {

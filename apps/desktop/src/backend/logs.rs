@@ -1,7 +1,7 @@
 //! Daily, local-only support logs. Only write values from the closed set of
 //! session counters, states and sanitized faults. Never capture subprocess IO.
 use super::{ProfileStatus, View};
-use pagalink_contracts::{Fault, Profile, Protocol, Uuid, wire::ChallengeKind};
+use pagalink_contracts::{Fault, Profile, Protocol, Transport, Uuid, wire::ChallengeKind};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -144,6 +144,7 @@ pub(super) enum Probe {
     Gateway(Option<Fault>),
     Route {
         unified: bool,
+        transport: Transport,
         result: pagalink_contracts::Result<Duration>,
     },
     Mapping(pagalink_contracts::Result<Duration>),
@@ -155,14 +156,18 @@ impl Probe {
             Self::Gateway(None) => return "网关检查成功".into(),
             Self::Gateway(err) => return format!("网关检查失败{}", fault(err)),
             Self::Route {
-                unified: true,
+                unified,
+                transport,
                 result,
-            } => ("统一路由 TCP 验证", result),
-            Self::Route {
-                unified: false,
-                result,
-            } => ("指定 VPN TCP 验证", result),
-            Self::Mapping(result) => ("TCP 映射检查", result),
+            } => {
+                let scope = if unified {
+                    "统一路由"
+                } else {
+                    "指定 VPN"
+                };
+                (format!("{scope} {} 验证", transport.label()), result)
+            }
+            Self::Mapping(result) => ("TCP 映射检查".to_owned(), result),
         };
         match result {
             Ok(elapsed) => format!("{kind}成功  {} ms", elapsed.as_millis()),
@@ -312,10 +317,7 @@ impl Journal {
                 let details = if login {
                     View::attempt(s)
                 } else {
-                    format!(
-                        "同步 {} 项授权  成功建立 {} 次 TCP",
-                        s.last_grants, s.opened
-                    )
+                    format!("同步 {} 项授权  已建立 {} 次连接", s.last_grants, s.opened)
                 };
                 let mut msg = format!(
                     "{}  {details}  资源版本={revision}  重连={}  活动连接={}  发送={}B  接收={}B{}",
@@ -537,11 +539,22 @@ mod tests {
             b,
             Probe::Route {
                 unified: true,
+                transport: Transport::Tcp,
                 result: Err(Fault::NoRoute),
             },
         ));
         assert!(!journal.update(&renamed, &renamed, at + 6));
         assert!(read(&file_b).contains("统一路由 TCP 验证失败"));
+        journal.pending = Some((
+            b,
+            Probe::Route {
+                unified: false,
+                transport: Transport::Udp,
+                result: Ok(Duration::from_millis(14)),
+            },
+        ));
+        assert!(!journal.update(&renamed, &renamed, at + 7));
+        assert!(read(&file_b).contains("指定 VPN UDP 验证成功  14 ms"));
         assert_eq!(read(&file_a), first);
         assert!(!Journal::default().update(&View::default(), &renamed, at + 10));
         let later = read(&file_a);

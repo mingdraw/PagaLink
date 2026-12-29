@@ -46,16 +46,15 @@ impl Conflict {
     }
 }
 
-// Same order as (start, end): DNS before IPv4, apex before descendants.
-// Only suffixes need a second string. IPv4 endpoints already sort numerically.
+// Same order as (start, end): DNS, IPv4, IPv6. Apex before descendants.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Bounds {
     Name(String, Option<String>),
-    Ip(Ipv4Addr, Ipv4Addr),
+    Ip(IpAddr, IpAddr),
 }
 impl Bounds {
     fn new(p: &Pattern) -> Self {
-        if let Some((a, b)) = p.interval() {
+        if let Some((a, b)) = p.ip_bounds() {
             return Self::Ip(a, b);
         }
         let (Pattern::Exact(s) | Pattern::Subdomains(s)) = p else {
@@ -134,7 +133,11 @@ impl Router {
         let mut out = Conflicts::default();
         let mut index = HashMap::new();
         let mut sorted = entries
-            .map(|(id, r)| (Bounds::new(&r.pattern), id, r))
+            .map(|(id, r)| {
+                let mask = u8::from(r.channel.supports(Transport::Tcp))
+                    | (u8::from(r.channel.supports(Transport::Udp)) << 1);
+                (Bounds::new(&r.pattern), id, r, mask)
+            })
             .collect::<Vec<_>>();
         if sorted
             .first()
@@ -148,12 +151,17 @@ impl Router {
         // Repeated grants and overlapping routes from the same gateway must
         // not consume the cross-VPN comparison budget.
         sorted.dedup_by(|a, b| {
-            a.0 == b.0 && a.1 == b.1 && a.2.first == b.2.first && a.2.last == b.2.last
+            if a.0 == b.0 && a.1 == b.1 && a.2.first == b.2.first && a.2.last == b.2.last {
+                b.3 |= a.3;
+                true
+            } else {
+                false
+            }
         });
         let mut active = BTreeMap::<Uuid, BTreeSet<usize>>::new();
         let mut expiry = BinaryHeap::<Reverse<(Point<'_>, usize)>>::new();
         let mut budget = 250_000;
-        'scan: for (i, (bounds, a, x)) in sorted.iter().enumerate() {
+        'scan: for (i, (bounds, a, x, protocols)) in sorted.iter().enumerate() {
             let (start, end) = bounds.endpoints();
             while let Some(&Reverse((until, j))) = expiry.peek()
                 && until < start
@@ -171,14 +179,14 @@ impl Router {
                 .filter(|(id, _)| *id != a)
                 .flat_map(|(_, rows)| rows)
             {
-                let (_, b, y) = &sorted[j];
+                let (_, b, y, other) = &sorted[j];
                 if budget == 0 {
                     out.truncated = true;
                     break 'scan;
                 }
                 budget -= 1;
                 let (first, last) = (x.first.max(y.first), x.last.min(y.last));
-                if first > last {
+                if first > last || protocols & other == 0 {
                     continue;
                 }
                 let Some(pattern) = x.pattern.intersection(&y.pattern) else {
@@ -220,6 +228,36 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicts_require_a_shared_transport_before_and_after_deduplication() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let tcp = Resource {
+            pattern: Pattern::parse("echo.test").unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::NativeTcp,
+        };
+        let udp = Resource {
+            channel: Channel::UserspaceUdp,
+            ..tcp.clone()
+        };
+        let router = Router::default();
+        assert!(
+            router
+                .conflicts([(a, &tcp), (b, &udp)].into_iter())
+                .items
+                .is_empty()
+        );
+        for entries in [
+            [(a, &tcp), (a, &udp), (b, &udp)],
+            [(a, &udp), (b, &tcp), (a, &tcp)],
+        ] {
+            let conflicts = router.conflicts(entries.into_iter());
+            assert_eq!(conflicts.items.len(), 1);
+            assert_eq!(conflicts.items[0].owners.len(), 2);
+        }
+    }
     #[test]
     fn compact_bounds_preserve_scan_and_expiry_order() {
         // Use the original text keys as a reference, including DNS label
@@ -237,6 +275,9 @@ mod tests {
             "10.0.0.0/24",
             "10.0.0.0/8",
             "255.255.255.255",
+            "2001:db8::/32",
+            "2001:db8::1",
+            "fd00::/8",
         ]
         .map(|s| Pattern::parse(s).unwrap())
         .to_vec();
@@ -245,6 +286,12 @@ mod tests {
             "10.0.0.9".parse().unwrap(),
         ));
         let reference = |p: &Pattern| {
+            if let Pattern::Network6(n) = p {
+                return (
+                    format!("v{:032x}", n.network().to_bits()),
+                    format!("v{:032x}", n.broadcast().to_bits()),
+                );
+            }
             if let Some((a, b)) = p.interval() {
                 return (
                     format!("i{:08x}", u32::from(a)),

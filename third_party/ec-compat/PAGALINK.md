@@ -28,4 +28,6 @@
 
 - 2026-12-26，PagaLink contributors 在 `src/engine/ip_packet.rs`、`data_plane.rs`、`netstack.rs` 统一 IPv4 头部与长度校验。用户态网络栈直接借用已解密记录中的整包，跨记录残包使用有界缓冲，换通道时清空。保留原有返回独立数据包的接口、来源检查、心跳与重连处理，加入分片、粘包和批量收包回放测试。
 
+- 2026-12-29，PagaLink contributors 在 `src/config.rs` 中保留 L3VPN 正向路由的协议字段。TCP、UDP 与全协议路由分开核验，继续排除禁用项和拒绝项。
+
 升级时需复核所有改动、原有声明和认证链。禁止用未修改版本直接覆盖并发版。

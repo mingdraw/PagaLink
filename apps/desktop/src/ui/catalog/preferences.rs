@@ -52,7 +52,7 @@ pub(super) fn status(
 }
 
 fn destination(span: Span<'_>, c: Colors) -> Div {
-    let is_ip = span.pattern.interval().is_some();
+    let is_ip = span.pattern.is_ip();
     row()
         .min_w_0()
         .flex_1()
@@ -77,7 +77,7 @@ fn destination(span: Span<'_>, c: Colors) -> Div {
                 .truncate(),
         )
         .child(
-            badge(format!("TCP {}", span.ports()), c.sub, c.card)
+            badge(format!("端口 {}", span.ports()), c.sub, c.card)
                 .font_family(mono_font())
                 .border_1()
                 .border_color(rgb(c.line)),

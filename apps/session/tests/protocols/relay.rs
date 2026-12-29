@@ -26,12 +26,16 @@ fn grant(p: &Profile, target: &Target) -> Rule {
 }
 
 async fn frame(socket: &mut TlsStream<TcpStream>) -> Value {
+    frame_for(socket, "open").await
+}
+
+async fn frame_for(socket: &mut TlsStream<TcpStream>, kind: &str) -> Value {
     let size = socket.read_u32().await.unwrap();
     assert!(size <= 8192);
     let mut data = vec![0; size as usize];
     socket.read_exact(&mut data).await.unwrap();
     let req: Value = serde_json::from_slice(&data).unwrap();
-    assert_eq!(req["kind"], "open");
+    assert_eq!(req["kind"], kind);
     assert_eq!(req["version"], 1);
     assert_eq!(req["port"], 5432);
     assert!(
@@ -47,6 +51,71 @@ async fn reply(socket: &mut TlsStream<TcpStream>, value: Value) {
     socket.write_u32(data.len() as u32).await.unwrap();
     socket.write_all(&data).await.unwrap();
     socket.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_udp_is_authorized_separately_and_preserves_frames_in_both_directions() {
+    let endpoint = Endpoint::new().await;
+    let target = Target::new("echo.corp.test", 5432).unwrap();
+    let p = profile(endpoint.origin(), endpoint.fingerprint, "desk", &target);
+    let engine = engine(vec![p.clone()], vec![]);
+    let server = tokio::spawn(async move {
+        let mut probe = endpoint.accept().await.unwrap();
+        assert_eq!(frame(&mut probe).await["host"], "echo.corp.test");
+        reply(&mut probe, json!({"version":1,"kind":"ready"})).await;
+        drop(probe);
+        for (kind, reason) in [
+            ("error", "udpUnavailable"),
+            ("error", "targetDenied"),
+            ("ready", ""),
+            ("readyUdp", ""),
+        ] {
+            let mut s = endpoint.accept().await.unwrap();
+            let request = frame_for(&mut s, "openUdp").await;
+            assert_eq!(request["client_id"], "desk");
+            assert_eq!(request["host"], "echo.corp.test");
+            reply(&mut s, json!({"version":1,"kind":kind,"error":reason})).await;
+            if kind == "readyUdp" {
+                for n in [0, 3, 1200, 65507] {
+                    let size = s.read_u16().await.unwrap();
+                    assert_eq!(size, n);
+                    let mut bytes = vec![0; usize::from(n)];
+                    s.read_exact(&mut bytes).await.unwrap();
+                    assert!(bytes.iter().all(|&b| b == 7));
+                    s.write_u16(n).await.unwrap();
+                    s.flush().await.unwrap();
+                    bytes.fill(8);
+                    s.write_all(&bytes).await.unwrap();
+                    s.flush().await.unwrap();
+                }
+                let mut end = [0u8; 1];
+                let _ = s.read(&mut end).await;
+            }
+        }
+    });
+    let id = engine.connect(p.id, Secret::new("synthetic")).unwrap();
+    ready(&engine, id).await;
+    for reason in [Fault::UdpUnsupported, Fault::AccessDenied, Fault::Protocol] {
+        assert!(matches!(engine.transparent_udp(target.clone()).await, Err(e) if e == reason));
+    }
+    assert!(
+        engine
+            .transparent_udp(Target::new("echo.corp.test", 5433).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut peer = engine.transparent_udp(target).await.unwrap().unwrap();
+    let (tx, mut rx) = peer.split();
+    for n in [0, 3, 1200, 65507] {
+        tx.send(vec![7; n]).await.unwrap();
+        let packet = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+        assert_eq!(packet.len(), n);
+        assert!(packet.iter().all(|&b| b == 8));
+    }
+    drop(peer);
+    timeout(WAIT, server).await.unwrap().unwrap();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -141,6 +210,7 @@ async fn parallel_relay_clients_isolate_same_domain_and_keep_peer_stream_alive()
 
 enum Load {
     Echo,
+    Datagrams,
     Backpressure,
     LocalTcp(usize),
     DownloadFirst,
@@ -153,6 +223,14 @@ enum Load {
 #[ignore = "requires a separately built target/interop/pagagateway"]
 async fn go_server_and_client_on_loopback() {
     go_fixture(Load::Echo).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a trusted PagaGateway with allowed_udp_targets on loopback"]
+async fn go_udp_server_and_client_on_loopback() {
+    timeout(Duration::from_secs(30), go_fixture(Load::Datagrams))
+        .await
+        .expect("Page UDP exchange stalled");
 }
 
 #[tokio::test]
@@ -282,9 +360,13 @@ async fn relay_full_duplex_alongside_anyconnect_and_forticlient() {
 async fn go_fixture(load: Load) {
     use std::{fs, process::Stdio};
     use tokio::process::Command;
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/interop")
-        .join(format!("pagagateway{}", std::env::consts::EXE_SUFFIX))
+    let fixture = std::env::var_os("PAGALINK_TEST_PAGAGATEWAY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/interop")
+                .join(format!("pagagateway{}", std::env::consts::EXE_SUFFIX))
+        })
         .canonicalize()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -335,11 +417,18 @@ async fn go_fixture(load: Load) {
     })
     .await
     .unwrap();
-    let mut client = start(
-        "client",
-        json!({"server":addr.to_string(),"server_fingerprint":fingerprint,"id":"fixture",
-        "token":register,"allowed_targets":[target.to_string()]}),
-    );
+    let mut config = json!({"server":addr.to_string(),"server_fingerprint":fingerprint,"id":"fixture",
+        "token":register,"allowed_targets":[target.to_string()]});
+    let udp = if matches!(load, Load::Datagrams) {
+        let socket = tokio::net::UdpSocket::bind(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        config["allowed_udp_targets"] = json!([target.to_string()]);
+        Some(socket)
+    } else {
+        None
+    };
+    let mut client = start("client", config);
     let denied = Target::new("denied.invalid", 8888).unwrap();
     let p = profile(format!("https://{addr}"), pin, "fixture", &target);
     let engine = engine(vec![p.clone()], vec![grant(&p, &denied)]);
@@ -388,11 +477,37 @@ async fn go_fixture(load: Load) {
             tokio::spawn(flow.relay(peer));
             Box::new(client)
         }
-        Load::Echo | Load::Backpressure => Box::new(open(&engine, p.id, &target).await),
+        Load::Echo | Load::Datagrams | Load::Backpressure => {
+            Box::new(open(&engine, p.id, &target).await)
+        }
     };
     let (mut far, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     match load {
         Load::Echo => {}
+        Load::Datagrams => {
+            let socket = udp.unwrap();
+            let mut flow = engine
+                .transparent_udp(target.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let (tx, mut rx) = flow.split();
+            let mut peer = None;
+            for n in [1200, 0, 3, 1372] {
+                let data = vec![17; n];
+                tx.send(data.clone()).await.unwrap();
+                let mut buf = [0; 2048];
+                let (size, source) = socket.recv_from(&mut buf).await.unwrap();
+                assert_eq!(source, *peer.get_or_insert(source));
+                assert_eq!(&buf[..size], data);
+                socket.send_to(&buf[..size], source).await.unwrap();
+                assert_eq!(&*rx.recv().await.unwrap(), data);
+            }
+            assert!(matches!(
+                engine.transparent_udp(denied.clone()).await,
+                Err(Fault::AccessDenied)
+            ));
+        }
         Load::FullDuplex => {
             let (mut input, mut output) = tokio::io::split(&mut app);
             let (mut rx, mut tx) = far.split();

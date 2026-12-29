@@ -5,6 +5,8 @@ mod dns;
 mod policy;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod udp_tests;
 
 use async_trait::async_trait;
 use ec_compat::{
@@ -14,7 +16,7 @@ use ec_compat::{
 };
 use pagalink_contracts::{wire::*, *};
 use pagalink_transport::{
-    Adapter, Prompts, Tcp, Tunnel, blocking,
+    Adapter, Prompts, Tcp, Tunnel, Udp, blocking,
     dns::{Cache, Resolved},
 };
 use policy::{Policy, usable};
@@ -27,6 +29,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub struct EasyConnect;
+const MTU: usize = 1400;
 struct Session {
     portal: Arc<Mutex<Option<AuthenticatedEngineSession>>>,
     stack: VirtualNetstack,
@@ -338,7 +341,7 @@ impl Adapter for EasyConnect {
                     ec_compat::Error::Message(_) => Fault::EasyTunnel,
                     other => login_error(other),
                 })?;
-                let stack = VirtualNetstack::start(plane, 1400).map_err(|_| Fault::EasyTunnel)?;
+                let stack = VirtualNetstack::start(plane, MTU).map_err(|_| Fault::EasyTunnel)?;
                 Ok((policy, stack))
             };
             let (policy, stack) = match start() {
@@ -363,10 +366,47 @@ impl Adapter for EasyConnect {
     }
 }
 
+impl Session {
+    async fn resolve_peer(&self, target: &Target, transport: Transport) -> Result<(Resolved, u64)> {
+        self.health().await?;
+        let (policy, rev, cache) = {
+            let state = self.state.lock().unwrap();
+            if !state.policy.grants.allows_for(target, transport) {
+                return Err(Fault::AccessDenied);
+            }
+            (state.policy.clone(), state.revision, state.cache.clone())
+        };
+        let resolved = if let Ok(ip) = target.host.parse::<Ipv4Addr>() {
+            Resolved::literal(ip)
+        } else {
+            Cache::resolve(
+                &cache,
+                rev,
+                target,
+                |t| policy.allows_resolution(t, transport),
+                dns::lookup(&self.stack, &policy, &target.host),
+            )
+            .await?
+        };
+        if !usable(resolved.ip) {
+            return Err(Fault::AccessDenied);
+        }
+        if self.state.lock().unwrap().revision != rev {
+            return Err(Fault::Stale);
+        }
+        Ok((resolved, rev))
+    }
+}
+
 #[async_trait]
 impl Tunnel for Session {
-    fn permits_resolved_ip(&self, target: &Target) -> bool {
-        self.state.lock().unwrap().policy.dns_bounds.allows(target)
+    fn permits_resolved_ip(&self, target: &Target, transport: Transport) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .policy
+            .dns_bounds
+            .allows_for(target, transport)
     }
     fn set_manual_routes(&self, routes: Vec<Resource>) -> Result<()> {
         if routes.len() > MAX_RESOURCES || !routes.iter().all(Resource::manual) {
@@ -397,34 +437,8 @@ impl Tunnel for Session {
         Ok(state.policy.grants.clone())
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
-        self.health().await?;
-        let (policy, rev, cache) = {
-            let state = self.state.lock().unwrap();
-            let policy = &state.policy;
-            if !policy.allows(&target) {
-                return Err(Fault::AccessDenied);
-            }
-            (policy.clone(), state.revision, state.cache.clone())
-        };
-        let resolved = if let Ok(ip) = target.host.parse::<Ipv4Addr>() {
-            Resolved::literal(ip)
-        } else {
-            Cache::resolve(
-                &cache,
-                rev,
-                &target,
-                |t| policy.allows_resolution(t),
-                dns::lookup(&self.stack, &policy, &target.host),
-            )
-            .await?
-        };
+        let (resolved, rev) = self.resolve_peer(&target, Transport::Tcp).await?;
         let ip = resolved.ip;
-        if !usable(ip) {
-            return Err(Fault::AccessDenied);
-        }
-        if self.state.lock().unwrap().revision != rev {
-            return Err(Fault::Stale);
-        }
         let stream = self
             .stack
             .connect_tcp(SocketAddr::from((ip, target.port)))
@@ -434,6 +448,19 @@ impl Tunnel for Session {
             return Err(Fault::Stale);
         }
         Ok(Tcp::new(stream, resolved.required))
+    }
+    async fn dial_udp(&self, target: Target) -> Result<Udp> {
+        let (resolved, rev) = self.resolve_peer(&target, Transport::Udp).await?;
+        let socket = self.stack.bind_udp().await.map_err(|_| Fault::Network)?;
+        if self.state.lock().unwrap().revision != rev {
+            return Err(Fault::Stale);
+        }
+        Ok(pagalink_vpn_net::ip::udp_peer(
+            socket,
+            (resolved.ip, target.port).into(),
+            resolved.required,
+            MTU,
+        ))
     }
     async fn health(&self) -> Result<()> {
         if !self.stack.is_healthy() {

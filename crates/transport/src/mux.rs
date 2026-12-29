@@ -1,6 +1,7 @@
 //! Both ends of a session use the same flow control. The reader never waits on a
 //! slow flow. A credit is returned only after the local destination consumed data.
-use pagalink_contracts::{Fault, NodeCertificate, Result, Target, wire::*};
+use pagalink_contracts::{Fault, NodeCertificate, Result, Target, Transport, wire::*};
+mod udp;
 use std::{
     collections::HashMap,
     sync::{
@@ -15,6 +16,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+pub use udp::{Association, Udp};
 
 #[cfg(test)]
 mod tests;
@@ -132,22 +134,27 @@ impl Drop for Block {
 }
 
 type OpenResult = Result<Option<Box<NodeCertificate>>>;
+type Opening = (OpenResult, Option<Box<ClashTrace>>);
 
 struct Route {
     target: Target,
+    transport: Transport,
+    udp_incoming: usize,
+    failure: Option<Fault>,
     required: Option<Vec<Target>>,
     remote_fin: bool,
     incoming: mpsc::Sender<Option<Block>>,
     credits: Arc<Semaphore>,
-    ready: Option<oneshot::Sender<OpenResult>>,
+    ready: Option<oneshot::Sender<Opening>>,
     cancel: CancellationToken,
 }
 
 impl Route {
     fn abort(&mut self, reason: Fault) {
+        self.failure.get_or_insert(reason);
         // An opening flow is waiting on the reply, not the relay token.
         if let Some(reply) = self.ready.take() {
-            let _ = reply.send(Err(reason));
+            let _ = reply.send((Err(reason), None));
         }
         self.cancel.cancel();
     }
@@ -184,6 +191,9 @@ impl Mux {
         (routes.entries.len(), routes.last_relay_end)
     }
     pub fn register(&self, id: u64, target: Target) -> Result<Flow> {
+        self.register_for(id, target, Transport::Tcp)
+    }
+    pub fn register_for(&self, id: u64, target: Target, transport: Transport) -> Result<Flow> {
         let mut routes = self.routes.lock().unwrap();
         if id == 0 || routes.entries.contains_key(&id) {
             return Err(Fault::Protocol);
@@ -199,6 +209,9 @@ impl Mux {
             id,
             Route {
                 target,
+                transport,
+                udp_incoming: 0,
+                failure: None,
                 required: None,
                 remote_fin: false,
                 incoming: tx,
@@ -209,14 +222,17 @@ impl Mux {
         );
         Ok(Flow {
             id,
+            transport,
             mux: self.clone(),
             rx,
             opened: Some(opened),
+            clash: None,
             credits,
             cancel,
             relay: false,
             per_block_credit: false,
             finished: false,
+            udp_failure: None,
         })
     }
     pub fn reject(&self, id: u64, err: Fault) -> Result<()> {
@@ -231,6 +247,25 @@ impl Mux {
         if route.cancel.is_cancelled() {
             return Ok(());
         }
+        if route.transport == Transport::Udp {
+            let invalid = match &signal {
+                Signal::Fin | Signal::ReviewNode(_) => true,
+                Signal::Opened | Signal::ClashResult(..) => route.ready.is_none(),
+                Signal::Data(packet) => {
+                    route.ready.is_some()
+                        || route.udp_incoming >= WINDOW
+                        || packet.len() > MAX_DATAGRAM
+                }
+                Signal::Credit => {
+                    route.ready.is_some() || route.credits.available_permits() >= WINDOW
+                }
+                Signal::Reset(_) => false,
+            };
+            if invalid {
+                route.abort(Fault::Protocol);
+                return self.reject(id, Fault::Protocol);
+            }
+        }
         if route.remote_fin && matches!(signal, Signal::Data(_) | Signal::Fin) {
             route.abort(Fault::Protocol);
             return self.reject(id, Fault::Protocol);
@@ -238,17 +273,27 @@ impl Mux {
         match signal {
             Signal::Opened => {
                 if let Some(tx) = route.ready.take() {
-                    let _ = tx.send(Ok(None));
+                    let _ = tx.send((Ok(None), None));
+                }
+            }
+            Signal::ClashResult(trace, error) => {
+                if let Some(tx) = route.ready.take() {
+                    let _ = tx.send((error.map_or(Ok(None), Err), Some(trace)));
+                    if error.is_some() {
+                        route.cancel.cancel();
+                    }
                 }
             }
             Signal::ReviewNode(cert) => {
                 if let Some(tx) = route.ready.take() {
-                    let _ = tx.send(Ok(Some(cert)));
+                    let _ = tx.send((Ok(Some(cert)), None));
                 }
                 route.cancel.cancel();
             }
             Signal::Data(bytes) => {
-                if bytes.is_empty() || bytes.len() > CHUNK {
+                if route.transport == Transport::Udp {
+                    route.udp_incoming += 1;
+                } else if bytes.is_empty() || bytes.len() > CHUNK {
                     return Err(Fault::Protocol);
                 }
                 let stats = self.stats.clone();
@@ -283,30 +328,41 @@ impl Mux {
     }
 
     pub fn retain(&self, keep: impl Fn(&Target) -> bool) {
-        self.recheck(keep, false, |_| false);
+        self.retain_for(|t, _| keep(t));
+    }
+    pub fn retain_for(&self, keep: impl Fn(&Target, Transport) -> bool) {
+        self.recheck(keep, false, |_, _| false);
     }
     /// Atomically invalidate any outstanding dial from the previous policy and
     /// recheck the complete DNS chain of each accepted session-side stream.
     pub fn revalidate(&self, snapshot: &Snapshot) {
-        self.revalidate_with(snapshot, |_| false);
+        self.revalidate_with(snapshot, |_, _| false);
     }
-    pub fn revalidate_with(&self, snapshot: &Snapshot, bound: impl Fn(&Target) -> bool) {
-        self.recheck(|t| snapshot.allows(t), true, bound);
+    pub fn revalidate_with(&self, snapshot: &Snapshot, bound: impl Fn(&Target, Transport) -> bool) {
+        self.recheck(
+            |t, kind| snapshot.resources.allows_for(t, kind),
+            true,
+            bound,
+        );
+    }
+    pub fn revalidate_clash(&self, changed: bool) {
+        self.recheck(|t, _| !changed && t.clash_destination(), true, |_, _| false);
     }
     fn recheck(
         &self,
-        keep: impl Fn(&Target) -> bool,
+        keep: impl Fn(&Target, Transport) -> bool,
         invalidate_dials: bool,
-        bound: impl Fn(&Target) -> bool,
+        bound: impl Fn(&Target, Transport) -> bool,
     ) {
         let mut routes = self.routes.lock().unwrap();
         for (&id, route) in routes.entries.iter_mut() {
             let pending = invalidate_dials && route.required.is_none();
-            let allowed = keep(&route.target)
-                && route
-                    .required
-                    .as_ref()
-                    .is_none_or(|items| items.iter().all(|t| keep(t) || bound(t)));
+            let allowed = keep(&route.target, route.transport)
+                && route.required.as_ref().is_none_or(|items| {
+                    items
+                        .iter()
+                        .all(|t| keep(t, route.transport) || bound(t, route.transport))
+                });
             if (pending || !allowed) && !route.cancel.is_cancelled() {
                 let reason = if allowed {
                     Fault::Stale
@@ -325,16 +381,27 @@ impl Mux {
 
 pub struct Flow {
     id: u64,
+    transport: Transport,
     mux: Mux,
     rx: mpsc::Receiver<Option<Block>>,
-    opened: Option<oneshot::Receiver<OpenResult>>,
+    opened: Option<oneshot::Receiver<Opening>>,
+    clash: Option<Box<ClashTrace>>,
     credits: Arc<Semaphore>,
     cancel: CancellationToken,
     relay: bool,
     per_block_credit: bool,
     finished: bool,
+    udp_failure: Option<Box<dyn FnOnce(Fault) + Send + Sync>>,
 }
 impl Flow {
+    pub fn set_clash(&mut self, trace: Box<ClashTrace>) {
+        self.clash = Some(trace);
+    }
+
+    pub fn take_clash(&mut self) -> Option<Box<ClashTrace>> {
+        self.clash.take()
+    }
+
     /// Let a slow local consumer free each slot as soon as that block has
     /// been written and flushed. The peer still has the full send window.
     pub fn acknowledge_each_block(&mut self) {
@@ -343,6 +410,22 @@ impl Flow {
 
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+    pub fn request_clash(
+        &mut self,
+        revision: u64,
+        target: Target,
+        binding: ClashBinding,
+        purpose: TcpPurpose,
+    ) -> Result<()> {
+        self.relay = purpose == TcpPurpose::Relay;
+        self.mux.out.send(Message::OpenClashTcp {
+            flow: self.id,
+            revision,
+            target,
+            purpose,
+            binding,
+        })
     }
     pub fn request(
         &mut self,
@@ -366,19 +449,21 @@ impl Flow {
         let result = match self.opened.as_mut()?.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => return None,
             Err(oneshot::error::TryRecvError::Closed) => Err(Fault::ProcessLost),
-            Ok(Ok(Some(_))) => Err(Fault::NodeChanged),
-            Ok(Ok(None)) if self.cancel.is_cancelled() => Err(Fault::Cancelled),
-            Ok(Ok(None)) => Ok(()),
-            Ok(Err(e)) => Err(e),
+            Ok((Ok(Some(_)), _)) => Err(Fault::NodeChanged),
+            Ok((Ok(None), _)) if self.cancel.is_cancelled() => Err(Fault::Cancelled),
+            Ok((Ok(None), _)) => Ok(()),
+            Ok((Err(e), _)) => Err(e),
         };
         self.finished = true;
         Some(result)
     }
     pub async fn opened(&mut self) -> OpenResult {
-        let review = timeout(OPEN_TIMEOUT, self.opened.take().ok_or(Fault::Protocol)?)
+        let (outcome, clash) = timeout(OPEN_TIMEOUT, self.opened.take().ok_or(Fault::Protocol)?)
             .await
             .map_err(|_| Fault::Timeout)?
-            .map_err(|_| Fault::ProcessLost)??;
+            .map_err(|_| Fault::ProcessLost)?;
+        self.clash = clash;
+        let review = outcome?;
         if review.is_some() {
             self.finished = true;
             return Ok(review);
@@ -393,17 +478,27 @@ impl Flow {
         let _ = self.mux.out.signal(self.id, Signal::ReviewNode(cert));
         self.finished = true;
     }
-    fn accept(&self, required: Vec<Target>) -> Result<()> {
+    fn accept(&mut self, required: Vec<Target>) -> Result<()> {
         let mut routes = self.mux.routes.lock().unwrap();
         let route = routes.entries.get_mut(&self.id).ok_or(Fault::Stale)?;
         if route.cancel.is_cancelled() || route.required.is_some() {
             return Err(Fault::Stale);
         }
         route.required = Some(required);
-        self.mux.out.signal(self.id, Signal::Opened)
+        // Locally accepted flows never expect another open acknowledgement.
+        route.ready = None;
+        let signal = self
+            .clash
+            .take()
+            .map_or(Signal::Opened, |t| Signal::ClashResult(t, None));
+        self.mux.out.signal(self.id, signal)
     }
     pub fn fail(mut self, err: Fault) {
-        let _ = self.mux.reject(self.id, err);
+        let signal = self
+            .clash
+            .take()
+            .map_or(Signal::Reset(err), |t| Signal::ClashResult(t, Some(err)));
+        let _ = self.mux.out.signal(self.id, signal);
         self.finished = true;
     }
     pub async fn attach(mut self, mut socket: crate::Tcp, purpose: TcpPurpose) -> Result<()> {
@@ -578,12 +673,19 @@ async fn drain(
 }
 impl Drop for Flow {
     fn drop(&mut self) {
-        {
+        let failure = {
             let mut routes = self.mux.routes.lock().unwrap();
-            routes.entries.remove(&self.id);
+            let route = routes.entries.remove(&self.id);
             if self.relay && routes.entries.is_empty() {
                 routes.last_relay_end = Some(Instant::now());
             }
+            route.and_then(|r| r.failure)
+        };
+        if let Some(reason) = failure
+            && reason != Fault::Cancelled
+            && let Some(report) = self.udp_failure.take()
+        {
+            report(reason);
         }
         if !self.finished && !self.cancel.is_cancelled() {
             let _ = self.mux.reject(self.id, Fault::Cancelled);

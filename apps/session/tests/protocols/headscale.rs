@@ -253,6 +253,11 @@ async fn serve_echo(url: &str) {
     device.wait_until_running(Some(WAIT)).await.unwrap();
     let address = device.ipv4_addr().await.unwrap();
     let server = device.tcp_listen((address, 8443).into()).await.unwrap();
+    let udp = if marker == "pong" {
+        Some(device.udp_bind((address, 8443).into()).await.unwrap())
+    } else {
+        None
+    };
     println!("echo listening {address}");
     let mut tcp = timeout(WAIT, server.accept()).await.unwrap().unwrap();
     async fn reply(
@@ -268,6 +273,18 @@ async fn serve_echo(url: &str) {
         tcp.write_all(marker.as_bytes()).await.unwrap();
     }
     reply(&mut tcp, &marker).await;
+    if let Some(socket) = udp {
+        // The test peer is a userspace tailnet device. No local machine port
+        // or system route is involved in this exchange.
+        for n in [4, 1200] {
+            let (from, request) = timeout(WAIT, socket.recv_from_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.as_ref(), vec![7; n]);
+            socket.send_to(from, &vec![9; n]).await.unwrap();
+        }
+    }
     if marker != "pong" {
         assert!(matches!(marker.as_str(), "west" | "east"));
         {
@@ -500,6 +517,7 @@ async fn local_headscale_enroll_peer_update_and_restore_no_second_auth_key() {
             Some(pagalink_core::Source::LocalNetwork)
         );
         assert!(app.transparent(home.clone()).await.unwrap().is_none());
+        assert!(app.transparent_udp(home.clone()).await.unwrap().is_none());
         assert!(app.diagnose(Some(first.id), &home).authorization.is_ok());
         assert_eq!(
             app.diagnose(Some(other.id), &home).authorization,
@@ -519,6 +537,29 @@ async fn local_headscale_enroll_peer_update_and_restore_no_second_auth_key() {
         let mut result = [0; 4];
         tcp.read_exact(&mut result).await.unwrap();
         assert_eq!(&result, b"pong");
+        let dest = Target::new("lab-echo.tail.test", 8443).unwrap();
+        app.configure(&Settings {
+            profiles: vec![first.clone(), other.clone()],
+            rules: vec![Rule {
+                id: Uuid::new_v4(),
+                profile: first.id,
+                kind: RuleKind::Preferred { last: dest.port },
+                port: Some(dest.port),
+                pattern: Pattern::Exact(dest.host.clone()),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut association = app.transparent_udp(dest).await.unwrap().unwrap();
+        let (tx, mut rx) = association.split();
+        for n in [4, 1200] {
+            tx.send(vec![7; n]).await.unwrap();
+            assert_eq!(
+                &*timeout(WAIT, rx.recv()).await.unwrap().unwrap(),
+                vec![9; n]
+            );
+        }
+        drop(association);
         tcp.shutdown().await.unwrap();
         assert!(timeout(WAIT, peer.wait()).await.unwrap().unwrap().success());
         app.shutdown().await;

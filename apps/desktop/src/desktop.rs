@@ -30,11 +30,16 @@ struct DemoRoot(Entity<Dashboard>);
 impl Global for DemoRoot {}
 
 #[cfg(all(feature = "visual-check", debug_assertions))]
-fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
+fn render_demo(
+    view: &crate::backend::View,
+    demo_engine: &pagalink_core::Engine,
+    w: &mut Window,
+    cx: &mut App,
+) {
     use crate::ui::Page;
     use gpui_kit::test::TestWindowExt;
     use pagalink_contracts::{
-        ConnectionOptions, Phase, Protocol, TAILSCALE_CONTROL, Target, Uuid,
+        ConnectionOptions, Phase, Protocol, TAILSCALE_CONTROL, Target, Transport, Uuid,
         wire::{
             Challenge, ChallengeKind, LoginPath, LoginRealm, TerminalSelection, TrustedTerminal,
             now,
@@ -67,6 +72,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     }
     let dashboard = cx.global::<DemoRoot>().0.clone();
     let id = view.config.profiles[0].id;
+    let saved_policy = Cell::new(None);
     cx.set_window_appearance(Some(WindowAppearance::Light));
     let mut capture = |name: &str, page: Page, client: Option<Client>| {
         dashboard.update(cx, |d, cx| {
@@ -85,7 +91,21 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
                     d.preview_routes(name == "routes-preferred")
                 }
                 "missing-name" => d.preview_missing_name(w, cx),
-                "diagnosis-tcp" => d.preview_tcp(id, w, cx),
+                "connection-log" => d.preview_connections(),
+                "mihomo-offline" => d.preview_clash_draft(id, saved_policy.take(), cx),
+                "mihomo-route" => d.preview_clash_binding(id, w, cx),
+                "mihomo-edit" | "mihomo-link" => d.preview_saved_link(w, cx),
+                "mihomo-error" => {
+                    d.preview_saved_link(w, cx);
+                    d.preview_clash_failure(cx);
+                }
+                "mihomo-add" | "mihomo-preview" => {
+                    d.preview_mihomo_editor(w, cx);
+                }
+                "diagnosis-ipv6" => d.preview_ipv6(w, cx),
+                "diagnosis-tcp" => d.preview_path(id, false, Transport::Tcp, w, cx),
+                "diagnosis-mihomo" => d.preview_path(id, true, Transport::Tcp, w, cx),
+                "diagnosis-udp" => d.preview_path(id, true, Transport::Udp, w, cx),
                 "login-methods" | "login" | "login-dark" | "realms" => {
                     d.preview_methods(id, name, w, cx)
                 }
@@ -119,7 +139,17 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
             dashboard.update(cx, |d, cx| d.preview_palette(w, cx));
             w.render_frame(cx);
         }
-        if name == "logs" {
+        if matches!(name, "mihomo-preview" | "mihomo-edit" | "mihomo-link") {
+            dashboard.update(cx, |d, cx| {
+                d.preview_clash_draft(id, None, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        }
+        if matches!(
+            name,
+            "logs" | "mihomo-preview" | "mihomo-edit" | "mihomo-error"
+        ) {
             dashboard.update(cx, |d, cx| {
                 d.preview_scroll_bottom();
                 cx.notify();
@@ -129,6 +159,14 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         let pixels = w.render_to_image().expect("render local GPUI scene");
         println!("rendered {name} {}x{}", pixels.width(), pixels.height());
         pixels.save(dir.join(format!("{name}.png"))).unwrap();
+        if name == "diagnosis-udp" {
+            // Switch protocols while the synthetic receiver holds each reply.
+            w.click("diagnose-tcp", cx);
+            w.click("check-path-tcp", cx);
+            w.click("diagnose-udp", cx);
+            w.click("check-path-udp", cx);
+            w.click("diagnose-tcp", cx);
+        }
     };
     for (name, page) in [
         ("overview", Page::Home),
@@ -153,6 +191,142 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     capture("welcome", Page::Home, Some(detached(Settings::default())));
     capture("add", Page::Edit(None), None);
     capture("missing-name", Page::Edit(None), None);
+    capture("mihomo-add", Page::Edit(None), None);
+    capture(
+        "diagnosis-ipv6",
+        Page::Diagnose,
+        Some(detached(Settings::default())),
+    );
+    {
+        use pagalink_contracts::wire::{
+            ClashAutomatic, ClashCatalog, ClashGroup, ClashHit, ClashMode, ClashRoute, ClashState,
+        };
+        let mut cfg = Settings::default();
+        cfg.profiles.push(pagalink_contracts::Profile {
+            alias: "个人订阅".into(),
+            id,
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.example.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..pagalink_contracts::Profile::demo(false)
+        });
+        cfg.rules.push(pagalink_contracts::Rule {
+            id: Uuid::new_v4(),
+            profile: id,
+            kind: pagalink_contracts::RuleKind::ClashGroup(
+                pagalink_contracts::wire::ClashGroupKey::new(
+                    cfg.profiles[0].clash_source().unwrap(),
+                    "工作",
+                ),
+            ),
+            pattern: pagalink_contracts::Pattern::parse("*.team.example.test").unwrap(),
+            port: Some(443),
+        });
+        let mut client = detached(cfg);
+        client.test_saved_link(id);
+        let mut status = view.sessions[&id].clone();
+        let catalog = ClashCatalog {
+            automatic: vec![ClashAutomatic {
+                name: "自动选择".into(),
+                kind: "url-test".into(),
+                members: ["香港 01", "香港 02", "东京 01"].map(String::from).to_vec(),
+                total: 3,
+            }],
+            routes: [
+                ("DOMAIN-SUFFIX,media.example.test,流媒体", "流媒体"),
+                ("RULE-SET,office,工作", "工作"),
+                ("NETWORK,UDP,工作", "工作"),
+                ("IP-CIDR,10.0.0.0/24,工作,no-resolve", "工作"),
+                ("IP-CIDR6,2001:db8::/48,节点选择,no-resolve", "节点选择"),
+                ("DOMAIN,cdn.example.test,自动选择", "自动选择"),
+                ("GEOIP,LAN,本地直连,no-resolve", "本地直连"),
+                ("MATCH,其他流量", "其他流量"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (text, target))| ClashRoute {
+                target: target.into(),
+                hit: ClashHit {
+                    table: String::new(),
+                    index: i as u32 + 1,
+                    text: text.into(),
+                },
+            })
+            .collect(),
+            truncated: false,
+        };
+        status.clash = Some(std::sync::Arc::new(ClashState {
+            mode: ClashMode::Rule,
+            nodes: 5,
+            rules: catalog.routes.len() as u32,
+            catalog: Some(std::sync::Arc::new(catalog)),
+            warning: None,
+            limited: false,
+            groups: [
+                ("节点选择", 2),
+                ("流媒体", 4),
+                ("工作", 5),
+                ("本地直连", 1),
+                ("其他流量", 0),
+                ("GLOBAL", 2),
+            ]
+            .into_iter()
+            .map(|(name, selected)| ClashGroup {
+                name: name.into(),
+                selected: Some(selected),
+                members: [
+                    "自动选择",
+                    "DIRECT",
+                    "香港 01",
+                    "香港 02",
+                    "东京 01",
+                    "新加坡 01",
+                    "新加坡 02",
+                ]
+                .map(String::from)
+                .to_vec(),
+            })
+            .collect(),
+        }));
+        saved_policy.set(status.clash.as_deref().cloned());
+        capture("mihomo-offline", Page::Details(id), Some(client.clone()));
+        client.test_status(status);
+        capture("mihomo-preview", Page::Edit(None), Some(client.clone()));
+        capture("mihomo-link", Page::Edit(Some(id)), Some(client.clone()));
+        capture("mihomo-edit", Page::Edit(Some(id)), Some(client.clone()));
+        capture("mihomo-error", Page::Edit(Some(id)), Some(client.clone()));
+        capture("mihomo-route", Page::Rule(id), Some(client.clone()));
+        capture("mihomo", Page::Details(id), Some(client.clone()));
+        // Reuse the live fixture's ownership for its synthetic diagnostic target.
+        client.engine = demo_engine.clone();
+        let (mut interactive, actions) = Client::for_test(client.view().copy_config());
+        interactive.test_status(client.view().sessions[&id].clone());
+        interactive.engine = demo_engine.clone();
+        capture("diagnosis-mihomo", Page::Diagnose, Some(client));
+        capture("diagnosis-udp", Page::Diagnose, Some(interactive));
+        for expected in [Transport::Tcp, Transport::Udp] {
+            let Action::CheckPath {
+                bound,
+                transport,
+                target,
+                reply,
+                ..
+            } = actions.try_recv().unwrap()
+            else {
+                panic!("expected a path check");
+            };
+            assert_eq!(bound, Some(id));
+            assert_eq!(transport, expected);
+            assert_eq!(target.to_string(), "10.0.0.8:5432");
+            assert!(
+                reply.is_closed(),
+                "switching must cancel pending verification"
+            );
+        }
+        assert!(actions.is_empty());
+    }
     let mut config = view.copy_config();
     config.profiles[0].demo_mfa = true;
     let challenged = |kind, image| {
@@ -521,7 +695,7 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         (
             "10.24.0.0/16",
             Some(443),
-            pagalink_contracts::RuleKind::Manual,
+            pagalink_contracts::RuleKind::Explicit,
         ),
     ] {
         offline_config.rules.push(pagalink_contracts::Rule {
@@ -593,8 +767,8 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         };
         let dev = vec![
             route("*.dev.example.com", 1, 65535, Channel::GatewayDns),
-            route("code.example.com", 443, 443, Channel::NativeTcp),
-            route("172.20.8.0/24", 8080, 8090, Channel::NativeTcp),
+            route("code.example.com", 443, 443, Channel::NativeBoth),
+            route("172.20.8.0/24", 8080, 8090, Channel::NativeUdp),
             route("10.16.8.20", 5432, 5432, Channel::NativeTcp),
         ];
         let mut qa = vec![
@@ -637,6 +811,11 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
     capture("disconnect-all", Page::Home, None);
     capture("resources-live", Page::Details(id), None);
     capture("logs", Page::Preferences, None);
+    capture(
+        "connection-log",
+        Page::Connections,
+        Some(live(Appearance::Light, false)),
+    );
     capture(
         "plugins",
         Page::Plugins,
@@ -746,10 +925,12 @@ fn render_demo(view: &crate::backend::View, w: &mut Window, cx: &mut App) {
         for p in &profiles {
             p.validate().unwrap();
         }
-        let mut cfg = Settings::default();
-        cfg.appearance = Appearance::Dark;
-        cfg.tunnel_enabled = cfg!(target_os = "macos");
-        cfg.profiles = profiles;
+        let cfg = Settings {
+            appearance: Appearance::Dark,
+            tunnel_enabled: cfg!(target_os = "macos"),
+            profiles,
+            ..Default::default()
+        };
         let client = detached(cfg);
         client.test_plugins(view.plugins.clone());
         if cfg!(target_os = "macos") {
@@ -879,9 +1060,11 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
         p.validate().unwrap();
     }
 
-    let mut cfg = Settings::default();
-    cfg.profiles = profiles.clone();
-    cfg.tunnel_enabled = cfg!(target_os = "macos");
+    let cfg = Settings {
+        profiles: profiles.clone(),
+        tunnel_enabled: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
     let client = Client::for_test(cfg).0;
     if cfg!(target_os = "macos") {
         client.test_tunnel(pagalink_tun::Status::Running);
@@ -911,9 +1094,11 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
     let live_telemetry = Telemetry::shared();
     live_telemetry.lock().unwrap().seed_preview(&[a.id, b.id]);
 
-    let mut offline_cfg = Settings::default();
-    offline_cfg.profiles = profiles;
-    offline_cfg.tunnel_enabled = false;
+    let offline_cfg = Settings {
+        profiles,
+        tunnel_enabled: false,
+        ..Default::default()
+    };
     let offline_client = Client::for_test(offline_cfg).0;
     if cfg!(target_os = "macos") {
         offline_client.test_service(pagalink_tun::ServiceState::Missing);
@@ -1372,7 +1557,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                                 #[cfg(all(feature="visual-check",debug_assertions))]
                                 if preview() {
                                     if let Some(handle) = main_window.get() {
-                                        handle.update(cx, |_, w, cx| render_demo(&view,w,cx)).unwrap();
+                                        handle.update(cx, |_, w, cx| render_demo(&view,&client.engine,w,cx)).unwrap();
                                     }
                                     render_popover_previews(cx, &view, client.clone());
                                     return false;

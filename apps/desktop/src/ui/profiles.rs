@@ -41,14 +41,7 @@ fn idle_panel(idle: &IdleTarget, state: Option<&ProfileStatus>, c: Colors) -> Di
     let ready = state.filter(|s| s.phase == Phase::Ready);
     let timer = match ready {
         None => subtitle("等待连接", c),
-        Some(s)
-            if !s
-                .snapshot
-                .as_ref()
-                .is_some_and(|snap| snap.allows(&idle.target)) =>
-        {
-            text("目标未获授权，已暂停", 13., c.warn)
-        }
+        Some(s) if !s.permits(&idle.target) => text("目标未获授权，已暂停", 13., c.warn),
         Some(s) if s.flows > 0 => subtitle("有活动连接，计时已暂停", c),
         Some(s) => match s.idle_schedule {
             None => subtitle("等待计时", c),
@@ -169,6 +162,7 @@ impl Dashboard {
                         relay_fingerprint(&self.value(6, cx)) == Ok(*fingerprint)
                     }
                     ConnectionOptions::Tailnet { headscale, .. } => self.headscale == *headscale,
+                    ConnectionOptions::Mihomo { .. } => self.uses_saved_link(cx),
                 }
         })
     }
@@ -212,10 +206,10 @@ impl Dashboard {
                 .w_full()
                 .gap(px(8.))
                 .flex_wrap()
-                .children(Protocol::SUPPORTED.chunks(3).map(|group| {
+                .children(Protocol::SUPPORTED.chunks(4).map(|group| {
                     row()
                         .flex_1()
-                        .min_w(px(408.))
+                        .min_w(px(if group.len() == 4 { 485. } else { 392. }))
                         .gap(px(8.))
                         .children(group.iter().map(|&p| {
                             btn(
@@ -242,15 +236,24 @@ impl Dashboard {
                     .child(radios),
             )
             .child(self.protocol_fields(c, cx))
-            .child(line(c));
+            .when(self.protocol != Protocol::Mihomo, |form| {
+                form.child(line(c))
+            });
         if capabilities.node_review {
             form = form.child(self.node_certificate_option(c, cx));
         }
-        if same_identity {
+        if self.protocol == Protocol::Mihomo {
+            form = form.child(self.clash_preview_panel(id, c, cx));
+        }
+        if same_identity && self.protocol != Protocol::Mihomo {
             form = form.child(self.idle_option(c, cx));
-        } else {
+        } else if !same_identity {
             form = form.child(text(
-                "更换连接类型、服务或身份会清除原登录信息，停用固定映射和空闲保活。保存后可重新指定保活目标。",
+                if self.protocol == Protocol::Mihomo {
+                    "更换订阅会清除原登录信息并停用固定映射。请核对订阅来源和路由归属。"
+                } else {
+                    "更换连接类型、服务或身份会清除原登录信息，停用固定映射和空闲保活。保存后可重新指定保活目标。"
+                },
                 13.,
                 c.warn,
             ));
@@ -259,7 +262,7 @@ impl Dashboard {
             && matches!(self.protocol, Protocol::ATrust | Protocol::EasyConnect)
         {
             form = form.child(text(if self.protocol == Protocol::ATrust {
-                "实验接入，支持密码登录、图形和短信验证及授权 TCP。要求浏览器单点登录或设备合规检查的网关暂不支持。"
+                "实验接入，支持密码登录、图形和短信验证，以及网关授权的 TCP 和 UDP。暂不支持要求浏览器单点登录或设备合规检查的网关。"
             }else{
                 "首次遇到不受信任的网关证书时，可在登录过程中核对并选择是否记住。"
             },13.,c.sub).p(px(12.)).bg(rgb(c.base)).rounded(px(8.)));
@@ -267,7 +270,7 @@ impl Dashboard {
         if old.is_some_and(|p| {
             p.certificate.is_some()
                 && (p.protocol != self.protocol
-                    || p.address() != GatewayAddress::parse(&self.value(1, cx)))
+                    || p.address() != GatewayAddress::parse(&self.edit_gateway(cx)))
         }) {
             form = form.child(text(
                 "更换协议、网关地址或端口会移除此 VPN 的证书信任。",
@@ -276,19 +279,31 @@ impl Dashboard {
             ));
         }
         let back = id.map_or(Page::Home, Page::Details);
-        let label = if self.review_identity.is_some() {
-            "确认保留归属并保存"
-        } else {
-            "保存连接"
+        let connecting = self.protocol == Protocol::Mihomo && self.login_profile.is_some();
+        let label = match (self.review_identity.is_some(), connecting) {
+            (true, true) => "确认归属并连接",
+            (true, false) => "确认保留归属并保存",
+            (false, true) => "保存并连接",
+            (false, false) => "保存连接",
         };
-        let actions = form_actions(
+        let can_save = self.protocol != Protocol::Mihomo
+            || self
+                .clash_preview
+                .as_ref()
+                .is_some_and(|p| p.ready() && !p.missing() && p.version == v.version);
+        let actions = cancel_row(cx, c, "cancel-edit", back).child(btn(
             cx,
             c,
-            back,
-            "cancel-edit",
-            ("save-edit", "check", label),
+            "save-edit",
+            "check",
+            label,
+            if can_save && self.pending.is_none() {
+                Style::Primary
+            } else {
+                Style::Disabled
+            },
             move |s, w, cx| s.submit_profile(id, w, cx),
-        );
+        ));
         col()
             .when(compact, |d| d.gap(px(6.)))
             .child(
@@ -309,7 +324,17 @@ impl Dashboard {
                     )
                     .child(
                         text(
-                            if id.is_some_and(|id| v.phase(id).active()) {
+                            if self.protocol == Protocol::Mihomo {
+                                if connecting {
+                                    "请先拉取订阅并确认分流与节点，保存后自动连接。"
+                                } else if id.is_some_and(|id| v.phase(id).active()) {
+                                    "更换节点或重新拉取订阅并保存后，需重新连接。"
+                                } else if old.is_some_and(|p| matches!(p.options, ConnectionOptions::Mihomo { .. }) && v.saved.contains(&p.id)) {
+                                    "连接时直接使用缓存的节点和规则。可在这里切换节点，或重新拉取订阅。"
+                                } else {
+                                    "先拉取订阅，再确认分流规则和节点，最后保存连接。请只使用可信订阅。"
+                                }
+                            } else if id.is_some_and(|id| v.phase(id).active()) {
                                 "仅修改空闲保活可保持连接。修改其他资料会先断开当前会话。"
                             } else {
                                 "保存后点击「连接」完成认证。每个 VPN 独立运行，同类型的连接也可以同时在线。"
@@ -340,8 +365,18 @@ impl Dashboard {
         w: &mut Window,
         cx: &mut Ui,
     ) -> pagalink_contracts::Result<()> {
-        let mut config = self.client.view().copy_config();
-        let id = existing.unwrap_or_else(Uuid::new_v4);
+        let view = self.client.view();
+        let mut config = view.copy_config();
+        self.discard_changed_preview(cx);
+        let draft = self
+            .clash_preview
+            .as_ref()
+            .filter(|p| p.ready())
+            .and_then(|p| p.draft.as_ref())
+            .cloned();
+        let id = existing
+            .or_else(|| draft.as_ref().map(|d| d.profile().id))
+            .unwrap_or_else(Uuid::new_v4);
         let options = match self.edit_options(cx) {
             Ok(options) => options,
             Err((i, message)) => {
@@ -373,9 +408,42 @@ impl Dashboard {
             device_id: None,
             skip_node_certificate_check: self.skip_node_check(cx),
         };
+        let mut mihomo_config = None;
+        if self.protocol == Protocol::Mihomo {
+            if self
+                .clash_preview
+                .as_ref()
+                .is_some_and(clash::Preview::is_pending)
+            {
+                self.error = Some("正在加载分流配置，请稍候。".into());
+                return Ok(());
+            }
+            let (Some(draft), Some(preview)) = (&draft, &self.clash_preview) else {
+                self.error = Some("请先成功拉取订阅并确认分流和节点，再保存连接。".into());
+                return Ok(());
+            };
+            if preview.version != view.version {
+                return Err(Fault::Stale);
+            }
+            if preview.missing() {
+                return Err(Fault::ClashChoiceMissing);
+            }
+            profile.gateway.clone_from(&draft.profile().gateway);
+            profile.options.clone_from(&draft.profile().options);
+            let url = self.value(8, cx);
+            mihomo_config = (!self.uses_saved_link(cx)).then(|| Secret::new(url.trim()));
+            if preview.defaults.is_empty() {
+                config.clash_defaults.remove(&id);
+            } else {
+                config.clash_defaults.insert(id, preview.defaults.clone());
+            }
+        } else {
+            config.clash_defaults.remove(&id);
+        }
         if let Some((field, message)) = profile.field_error() {
             let index = match field {
                 ProfileField::Alias => 0,
+                ProfileField::Gateway if profile.protocol == Protocol::Mihomo => 8,
                 ProfileField::Gateway => 1,
                 ProfileField::Username => 5,
                 ProfileField::Realm => 2,
@@ -461,18 +529,55 @@ impl Dashboard {
             if !same_identity && self.review_identity.as_ref() != Some(&profile) {
                 let count = config.rules.iter().filter(|r| r.profile == id).count();
                 if count > 0 {
+                    let group_note = if config
+                        .rules
+                        .iter()
+                        .any(|r| r.profile == id && matches!(r.kind, RuleKind::ClashGroup(_)))
+                    {
+                        if profile.protocol == Protocol::Mihomo {
+                            "更换配置来源后，请为手动绑定重新选择策略组。未重新选择时，规则模式会拒绝匹配的连接。"
+                        } else {
+                            "切换 VPN 类型后，Clash 策略组绑定将移除。"
+                        }
+                    } else {
+                        ""
+                    };
                     self.review_identity = Some(profile);
                     self.error = Some(format!(
-                        "此 VPN 的 {count} 条路由规则将在保存后指向新的登录身份。请确认归属。如需连接其他 VPN，请另建配置。"
+                        "此 VPN 有 {count} 条路由规则。保存后，普通域名或 IP 绑定和已确认归属将指向新身份，原有首选和旧版补充路由会移除。{group_note}请核对后再保存。"
                     ));
                     return Ok(());
                 }
+            }
+            if p.protocol == Protocol::Mihomo && profile.protocol != Protocol::Mihomo {
+                config
+                    .rules
+                    .retain(|r| r.profile != id || !matches!(r.kind, RuleKind::ClashGroup(_)));
             }
             *p = profile;
         } else {
             config.profiles.push(profile);
         }
-        self.save(config, Page::Details(id));
+        if let Some(draft) = draft {
+            Router::validate(&config)?;
+            if self.pending.is_none() {
+                if self.login_profile.is_some() {
+                    self.login_profile = config.profiles.iter().find(|p| p.id == id).cloned();
+                }
+                self.client.send(Action::SaveMihomo(
+                    view.version,
+                    config,
+                    id,
+                    crate::backend::clash::ClashEdit {
+                        link: mihomo_config,
+                        draft,
+                    },
+                ))?;
+                self.pending = Some((view.version, Page::Details(id)));
+            }
+        } else {
+            self.save_at(view.version, config, Page::Details(id));
+        }
         Ok(())
     }
     pub(super) fn submit_login(&mut self, id: Uuid, w: &mut Window, cx: &mut Ui) {
@@ -696,6 +801,7 @@ impl Dashboard {
                             let mut config = s.client.view().copy_config();
                             config.profiles.retain(|p| p.id != id);
                             config.idle_targets.remove(&id);
+                            config.clash_defaults.remove(&id);
                             config.entries.retain(|e| e.kind.profile() != Some(id));
                             config.rules.retain(|r| r.profile != id);
                             s.selected.remove(&id);
@@ -908,11 +1014,52 @@ impl Dashboard {
                 );
         }
         status = status.child(state_line).child(line(c));
-        let can_inspect = p.gateway_probe() != GatewayProbe::None && !phase.active();
+        let can_inspect = p.protocol != Protocol::Mihomo
+            && p.gateway_probe() != GatewayProbe::None
+            && !phase.active();
         if !can_inspect {
             self.login_check = None;
         }
-        if !p.protocol.is_demo() {
+        if p.protocol == Protocol::Mihomo {
+            let saved = if v.saved.contains(&id) {
+                "订阅链接已加密保存"
+            } else {
+                "请编辑连接并填写订阅链接"
+            };
+            let info = match state {
+                Some(s) if s.phase == Phase::Ready => format!("{saved}  ·  {}", View::attempt(s)),
+                _ => saved.to_owned(),
+            };
+            status = status.child(
+                row()
+                    .child(subtitle(info, c).flex_1().min_w_0().truncate())
+                    .when_some(
+                        state.filter(|s| s.phase == Phase::Ready).map(|s| s.id),
+                        |r, session| {
+                            r.child(btn(
+                                cx,
+                                c,
+                                "refresh",
+                                "refresh-cw",
+                                "更新订阅",
+                                Style::Normal,
+                                move |s, _, _| s.send(Action::Refresh(session)),
+                            ))
+                        },
+                    )
+                    .when(!phase.active() && v.saved.contains(&id), |r| {
+                        r.child(btn(
+                            cx,
+                            c,
+                            "edit-clash-policy",
+                            "pencil",
+                            "编辑分流",
+                            Style::Normal,
+                            move |s, w, cx| s.go(Page::Edit(Some(id)), w, cx),
+                        ))
+                    }),
+            );
+        } else if !p.protocol.is_demo() {
             let mut identity = row()
                 .child(subtitle(connection::identity_label(p.protocol), c).flex_none())
                 .child(
@@ -998,7 +1145,9 @@ impl Dashboard {
             && s.challenge.is_none()
             && approval.is_none()
         {
-            status = status.child(subtitle(View::attempt(s), c));
+            if p.protocol != Protocol::Mihomo {
+                status = status.child(subtitle(View::attempt(s), c));
+            }
             if s.phase == Phase::Ready
                 && let Some(retry) = s.derp_retry
             {
@@ -1065,7 +1214,7 @@ impl Dashboard {
         } else if !p.node_certificates.is_empty() {
             status = status.child(self.saved_nodes(p, v, c, cx));
         }
-        if v.can_connect(id) && !phase.active() {
+        if p.protocol != Protocol::Mihomo && v.can_connect(id) && !phase.active() {
             status = status.child(
                 row()
                     .child(icon("key-round", 16., c.sub))
@@ -1179,6 +1328,16 @@ impl Dashboard {
         if self.login_check.is_some() {
             panel = panel.child(self.methods_panel(p, v, c, cx));
         }
+        if !phase.active() && p.protocol == Protocol::Mihomo && v.saved.contains(&id) {
+            panel = panel.child(self.saved_clash_panel(v, p, c, cx));
+        } else {
+            self.clash_preview = None;
+        }
+        if let Some(s) = state.filter(|s| s.phase == Phase::Ready)
+            && let (Some(policy), Some(snapshot)) = (&s.clash, &s.snapshot)
+        {
+            panel = panel.child(self.clash_panel(Some((s.id, snapshot.revision)), policy, c, cx));
+        }
         let mut grants = card(c);
         let mut top = row()
             .flex_wrap()
@@ -1201,7 +1360,7 @@ impl Dashboard {
             let search_ports = query.bytes().any(|b| b.is_ascii_digit() || b == b'-');
             for r in snapshot.resources.iter() {
                 if r.manual() {
-                    has_manual_ip |= r.channel == Channel::Manual;
+                    has_manual_ip |= matches!(r.channel, Channel::Manual | Channel::ManualTcp);
                     has_manual_dns |= r.channel == Channel::ManualDns;
                     continue;
                 }
@@ -1215,7 +1374,7 @@ impl Dashboard {
                         local_ranges.insert(range);
                     }
                 }
-                if r.pattern.interval().is_none() {
+                if !r.pattern.is_ip() {
                     dns += 1;
                 }
                 if query.is_empty()
@@ -1232,6 +1391,7 @@ impl Dashboard {
                 }
             }
             let (source, last) = match p.protocol {
+                Protocol::Mihomo => ("分流入口", "最近检查"),
                 Protocol::Tailscale => ("网络路由", "最近同步"),
                 Protocol::PagaGateway => ("验证目标", "最近检查"),
                 _ => ("网关", "最近同步"),
@@ -1245,15 +1405,17 @@ impl Dashboard {
                     c.blue,
                     c.tint,
                 ))
-                .child(btn(
-                    cx,
-                    c,
-                    "refresh",
-                    "refresh-cw",
-                    "刷新",
-                    Style::Normal,
-                    move |s, _, _| s.send(Action::Refresh(key)),
-                ));
+                .when(p.protocol != Protocol::Mihomo, |row| {
+                    row.child(btn(
+                        cx,
+                        c,
+                        "refresh",
+                        "refresh-cw",
+                        "刷新",
+                        Style::Normal,
+                        move |s, _, _| s.send(Action::Refresh(key)),
+                    ))
+                });
         }
         grants = grants.child(top.child(btn(
             cx,
@@ -1284,24 +1446,24 @@ impl Dashboard {
                 c.sub,
             ));
             grants = grants
-                .children(saved.map(|r| self.pinned_rule(r, c, cx)))
+                .children(saved.map(|r| self.pinned_rule(r, v, c, cx)))
                 .children(mappings.map(|e| self.entry_row(e, v, c, cx)));
         }
         grants = grants.child(line(c));
         if published.is_some() {
             let has_published = published_total > 0;
             let manual_dns = has_manual_dns
-                || v.config.rules.iter().any(|r| {
-                    r.profile == id
-                        && r.kind == RuleKind::Explicit
-                        && r.pattern.interval().is_none()
-                });
+                || v.config
+                    .rules
+                    .iter()
+                    .any(|r| r.profile == id && r.kind.is_explicit() && !r.pattern.is_ip());
             let hint: SharedString = match p.protocol {
+                Protocol::Mihomo => "规则模式优先匹配手动绑定，再按配置顺序分流。可在「路由诊断」查看实际出口。".into(),
                 Protocol::Tailscale if !has_published => "暂未获取到可用节点。请在控制服务中确认设备授权和访问策略。".into(),
                 Protocol::Tailscale => "节点地址和可用名称来自当前网络。实际访问受对端状态和访问策略限制。".into(),
-                Protocol::PagaGateway => "连接时已验证目标。刷新仅检查中转服务，实际访问由远端 Client 逐次授权。可通过域名绑定、手动 IP 路由或 TCP 映射添加其他目标。".into(),
+                Protocol::PagaGateway => "连接时已验证目标。刷新仅检查中转服务，实际访问由远端 Client 逐次授权。可通过域名或 IP 绑定、TCP 映射添加其他目标。".into(),
                 _ if !has_published && !p.protocol.plugin().capabilities.manual_ip => "网关暂无可用资源。请尝试刷新，或联系管理员确认应用与接入节点授权。".into(),
-                _ if !has_published && has_manual_ip => "网关未下发资源，当前使用手动路由。可在「添加路由」中指定内网域名。".into(),
+                _ if !has_published && has_manual_ip => "网关未下发资源，当前使用 IP 绑定补充的路由。可在「添加路由」中指定内网域名。".into(),
                 _ if !has_published => "网关未下发资源。可在「添加路由」中配置获准的 IP 网段和内网域名。".into(),
                 _ if dns > 0 => format!("已从网关同步 {dns} 项域名规则，使用此 VPN 解析。").into(),
                 _ if manual_dns => "网关未下发域名规则。已保留手动配置，解析和访问仍需网关支持。".into(),
@@ -1340,7 +1502,7 @@ impl Dashboard {
                 }
                 let mut table = col().gap_0().child(catalog::route_header(c, 84.));
                 for (index, r) in shown.into_iter().enumerate() {
-                    let is_ip = r.pattern.interval().is_some();
+                    let is_ip = r.pattern.is_ip();
                     let pattern = r.pattern.to_string();
                     let ports = if r.first == 1 && r.last == u16::MAX {
                         "全部".into()
@@ -1348,6 +1510,9 @@ impl Dashboard {
                         r.ports()
                     };
                     let (channel, tint) = match r.channel {
+                        Channel::GatewayRoute if p.protocol == Protocol::Mihomo => {
+                            ("Clash 分流", c.blue)
+                        }
                         Channel::NativeTcp if p.protocol == Protocol::PagaGateway => {
                             ("验证目标", c.blue)
                         }
@@ -1362,12 +1527,19 @@ impl Dashboard {
                             };
                             (label, c.blue)
                         }
-                        Channel::NativeTcp | Channel::Userspace if !is_ip => ("网关域名", c.blue),
+                        Channel::NativeBoth | Channel::Userspace if !is_ip => ("网关域名", c.blue),
                         Channel::NativeTcp => ("原生 TCP", c.blue),
+                        Channel::NativeUdp => ("原生 UDP", c.blue),
+                        Channel::NativeBoth => ("原生 TCP/UDP", c.blue),
+                        Channel::UserspaceTcp => ("应用 TCP", c.blue),
+                        Channel::UserspaceUdp => ("应用 UDP", c.blue),
+                        Channel::GatewayTcp => ("网关 TCP", c.blue),
+                        Channel::GatewayUdp => ("网关 UDP", c.blue),
                         Channel::Userspace => ("用户态栈", c.blue),
                         Channel::Simulated => ("本机模拟", c.sub),
                         Channel::GatewayRoute => ("网关路由", c.blue),
                         Channel::Manual => ("手动路由", c.good),
+                        Channel::ManualTcp => ("手动 TCP", c.good),
                         Channel::GatewayDns => ("网关 DNS", c.blue),
                         Channel::ManualDns => ("指定 DNS", c.good),
                     };
@@ -1398,6 +1570,7 @@ impl Dashboard {
             }
         } else {
             let hint = match &p.options {
+                ConnectionOptions::Mihomo { .. } => "连接后显示实际接管的域名和网段。",
                 ConnectionOptions::Tailnet { .. } => {
                     "连接后将显示控制服务提供的节点地址、可用名称和已接收的子网路由。"
                 }
