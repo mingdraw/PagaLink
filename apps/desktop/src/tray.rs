@@ -582,12 +582,13 @@ mod tests {
     fn linux_menu_folds_many_offline_vpns_tracks_conflicts_and_toggles_socks() {
         use pagalink_contracts::{Channel, Entry, Pattern, Profile, Resource};
         let mut config = Settings::default();
-        let [a, b] = crate::desktop::demo(&mut config);
-        for i in 2..6 {
+        // desktop::demo also provisions a SOCKS entry on Linux and Windows.
+        for i in 0..6 {
             let mut p = Profile::demo(i % 2 == 1);
             p.alias = format!("node_{i}");
             config.profiles.push(p);
         }
+        let (a, b) = (config.profiles[0].id, config.profiles[1].id);
         let mut socks_entry = Entry::socks(None, 28080);
         socks_entry.enabled = false;
         let socks_id = socks_entry.id;
@@ -604,6 +605,8 @@ mod tests {
 
         let six = MenuState::read(&client.view());
         assert_eq!(six.conflicts, 1);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(six.socks, Some((socks_id, 28080, false)));
         let (top, offline) = partition_linux_vpns(&six.vpns);
         assert_eq!(top.len(), 6);
         assert!(offline.is_empty());
@@ -641,7 +644,9 @@ mod tests {
             rx.try_recv(),
             Ok(Action::Save(v, saved))
                 if v == view.version
-                    && saved.entries.iter().any(|e| e.id == socks_id && e.enabled)
+                    && saved.entries.len() == 1
+                    && saved.entries[0].id == socks_id
+                    && saved.entries[0].enabled
         ));
         assert!(show.is_none());
     }
