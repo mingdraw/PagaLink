@@ -247,6 +247,7 @@ pub(super) fn resize_popover_top_pinned(width: f32, height: f32) -> bool {
         }
     }
     win.setFrame_display(frame, true);
+    win.invalidateShadow();
     true
 }
 

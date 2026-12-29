@@ -78,19 +78,13 @@ fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool)
         56.
     } else {
         let shown = visible_profiles.len().min(MAX_VISIBLE_VPNS);
-        let rows_h: f32 = visible_profiles
+        let expanded_count = visible_profiles
             .iter()
-            .take(shown)
-            .map(|p| {
-                let expanded =
-                    view.phase(p.id) != Phase::Offline || view.approval_notice(p.id).is_some();
-                if expanded {
-                    ROW_ACTIVE_H
-                } else {
-                    ROW_COMPACT_H
-                }
-            })
-            .sum();
+            .filter(|p| view.phase(p.id) != Phase::Offline || view.approval_notice(p.id).is_some())
+            .count()
+            .min(shown);
+        let rows_h =
+            expanded_count as f32 * ROW_ACTIVE_H + (shown - expanded_count) as f32 * ROW_COMPACT_H;
         rows_h + shown.saturating_sub(1) as f32 + 10.
     };
     // Outer border (2) + header + divider (1) + strip + alerts + section + search + list + bottom margin (10) + footer.
@@ -1097,6 +1091,9 @@ impl Render for TrayPopover {
             .iter()
             .filter(|p| view.phase(p.id) == Phase::Ready)
             .count();
+        if online == 0 {
+            self.online_only = false;
+        }
         let (online_only, is_filtered, filtered) = self.filtered_profiles(&view, online, cx);
         let shown = filtered.len();
         if shown != self.last_shown {
@@ -1110,15 +1107,29 @@ impl Render for TrayPopover {
         let target_h = raw_h.min(max_h);
         if (target_h - self.last_height).abs() > 0.5 {
             self.last_height = target_h;
-            window.defer(cx, move |window, _cx| {
+            let handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                let latest = this.read_with(cx, |p, _| p.last_height).ok();
+                if latest != Some(target_h) {
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 let resized = super::macos::resize_popover_top_pinned(POPOVER_WIDTH, target_h);
                 #[cfg(not(target_os = "macos"))]
                 let resized = false;
-                if !resized {
-                    window.resize(size(px(POPOVER_WIDTH), px(target_h)));
+                if resized {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if (f32::from(window.viewport_size().height) - target_h).abs() > 0.5 {
+                            window.bounds_changed(cx);
+                        }
+                    });
+                } else {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.resize(size(px(POPOVER_WIDTH), px(target_h)));
+                    });
                 }
-            });
+            })
+            .detach();
         }
         let dark = view
             .config
@@ -1697,6 +1708,123 @@ mod tests {
 
             w.press("escape", cx);
             assert_eq!(closed.get(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn popover_keeps_footer_visible_and_resizes_when_toggling_bottom_vpn(cx: &mut TestAppContext) {
+        use crate::backend::empty_status;
+
+        let mut cfg = Settings::default();
+        for i in 0..7 {
+            let mut p = Profile::demo(i % 2 == 1);
+            p.alias = format!("节点 {i}");
+            cfg.profiles.push(p);
+        }
+        crate::backend::prepare_entries(&mut cfg);
+        let first_id = cfg.profiles[0].id;
+        let last_id = cfg.profiles[6].id;
+
+        let (client, _rx) = Client::for_test(cfg.clone());
+        let offline_h = popover_height(&client.view());
+
+        let (first_client, _first_rx) = Client::for_test(cfg);
+        first_client.test_status(ready_status(first_id, 1, vec![]));
+        let first_online_h = popover_height(&first_client.view());
+
+        let s_last = ready_status(last_id, 1, vec![]);
+        client.test_status(s_last.clone());
+        let online_h = popover_height(&client.view());
+        assert_eq!(
+            online_h, first_online_h,
+            "activating bottom VPN must allocate active row height like top VPN"
+        );
+        assert!(
+            online_h > offline_h,
+            "online_h={online_h} offline_h={offline_h}"
+        );
+
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(online_h)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    Telemetry::shared(),
+                    Rc::new(|_, _| {}),
+                    Rc::new(|_, _| {}),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+
+        let assert_footer_pinned = |w: &mut gpui_kit::Window, expected_h: f32| {
+            for id in ["tray-open-main", "tray-quit"] {
+                let item = w.find(id);
+                assert!(
+                    item.visible(),
+                    "{id} should stay visible at height {expected_h}"
+                );
+                let bottom = item.bounds().bottom();
+                assert!(
+                    bottom <= px(expected_h),
+                    "{id} bottom {bottom:?} clipped past {expected_h}"
+                );
+                assert!(
+                    px(expected_h) - bottom < px(16.),
+                    "{id} bottom {bottom:?} leaves excess gap above {expected_h}"
+                );
+            }
+        };
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_footer_pinned(w, online_h);
+            w.click("tray-filter-online", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 1/7 -> 0/7: shrinks cleanly, footer remains visible and pinned to bottom.
+        client.test_status(empty_status(s_last.id));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            // TestWindow::resize updates bounds.size without firing resize_callback.
+            w.bounds_changed(cx);
+            assert_eq!(w.bounds().size.height, px(offline_h));
+            assert_eq!(w.viewport_size().height, px(offline_h));
+            w.render_frame(cx);
+            assert_footer_pinned(w, offline_h);
+        })
+        .unwrap();
+
+        // 0/7 -> 1/7: grows cleanly, footer stays pinned and stale online filter is cleared.
+        client.test_status(ready_status(last_id, 2, vec![]));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.bounds_changed(cx);
+            assert_eq!(w.bounds().size.height, px(online_h));
+            assert_eq!(w.viewport_size().height, px(online_h));
+            w.render_frame(cx);
+            assert_footer_pinned(w, online_h);
+            assert!(
+                w.try_find(SharedString::from(format!("tray-toggle-{first_id}")))
+                    .is_some(),
+                "stale online_only filter should have cleared when last VPN disconnected"
+            );
         })
         .unwrap();
     }
