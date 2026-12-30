@@ -49,6 +49,19 @@ const CONFIG_PATH: &str = "GET /passport/v1/public/authConfig";
 const PASSWORD_PATH: &str = "POST /passport/v1/auth/psw";
 const REJECTED: &str = "422 Unprocessable Content";
 
+async fn send_gateway_reply(mut stream: impl tokio::io::AsyncWrite + Unpin, reply: &str) {
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    // On Windows the client can close after reading Content-Length,
+    // before the fixture finishes sending TLS close_notify.
+    if let Err(error) = stream.shutdown().await {
+        assert!(
+            cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset,
+            "fixture shutdown failed: {error}"
+        );
+    }
+}
+
 fn methods(list: Value) -> String {
     let mut config: Value = serde_json::from_str(&LOGIN_CONFIG).unwrap();
     config["data"]["authServerInfoList"] = list;
@@ -267,7 +280,7 @@ impl Gateway {
         } else if !custom_answer && path != "POST /passport/v1/auth/sms" {
             assert!(!String::from_utf8_lossy(&body).contains("skipSecondaryAuth"));
         }
-        let mut stream = reader.into_inner().into_inner();
+        let stream = reader.into_inner().into_inner();
         let cookie = if response == ACCEPTED {
             "Set-Cookie: sid=local-session; Path=/; Secure; HttpOnly\r\n"
         } else {
@@ -277,16 +290,7 @@ impl Gateway {
             "HTTP/1.1 {status}\r\n{cookie}{extra_cookie}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
             response.len()
         );
-        stream.write_all(reply.as_bytes()).await.unwrap();
-        stream.flush().await.unwrap();
-        // On Windows the client can close after reading Content-Length,
-        // before the fixture finishes sending TLS close_notify.
-        if let Err(error) = stream.shutdown().await {
-            assert!(
-                cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset,
-                "fixture shutdown failed: {error}"
-            );
-        }
+        send_gateway_reply(stream, &reply).await;
         body
     }
 

@@ -84,13 +84,12 @@ impl Gateway {
         } else {
             assert_eq!(len, 0);
         }
-        let mut stream = reader.into_inner().into_inner();
+        let stream = reader.into_inner().into_inner();
         let reply = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
             response.len()
         );
-        stream.write_all(reply.as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
+        send_gateway_reply(stream, &reply).await;
     }
 
     async fn ec_setup(&self, cfg: &str) {
