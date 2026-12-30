@@ -21,18 +21,9 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_NOTE_LINES: usize = 80;
 const MAX_NOTE_LINE_CHARS: usize = 360;
 const INVALID: &str = "GitHub 发布信息不完整，请查看发布页。";
-const NETWORK_DIRECT: &str = "无法直连 GitHub，请检查网络，或开启「跟随系统代理」后重试。";
-const NETWORK_PROXY: &str = "无法经系统代理连接 GitHub，请检查系统代理设置后重试。";
+const NETWORK: &str = "无法连接 GitHub，请检查网络后重试。";
 const TRANSFER: &str = "下载中断或安装包大小不符，请重新下载。";
 const IO: &str = "无法保存更新，请检查可用空间和目录权限。";
-
-fn network_error(use_system_proxy: bool) -> &'static str {
-    if use_system_proxy {
-        NETWORK_PROXY
-    } else {
-        NETWORK_DIRECT
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -282,7 +273,7 @@ fn trusted_redirect(url: &Url) -> bool {
         )
 }
 
-fn client(download: bool, use_system_proxy: bool) -> Result<Client> {
+fn client(download: bool) -> Result<Client> {
     let redirect = if download {
         Policy::custom(|attempt| {
             if attempt.previous().len() <= 3 && trusted_redirect(attempt.url()) {
@@ -294,40 +285,38 @@ fn client(download: bool, use_system_proxy: bool) -> Result<Client> {
     } else {
         Policy::none()
     };
-    let mut builder = Client::builder()
+    Client::builder()
         .use_rustls_tls()
         .https_only(true)
+        .no_proxy()
         .referer(false)
         .redirect(redirect)
         .user_agent(concat!("PagaLink/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(25))
-        .timeout(Duration::from_secs(if download { 900 } else { 15 }));
-    if !use_system_proxy {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|_| network_error(use_system_proxy))
+        .timeout(Duration::from_secs(if download { 900 } else { 15 }))
+        .build()
+        .map_err(|_| NETWORK)
 }
 
-pub async fn check(use_system_proxy: bool) -> Result<Check> {
-    let net_err = network_error(use_system_proxy);
-    let mut response = client(false, use_system_proxy)?
+pub async fn check() -> Result<Check> {
+    let mut response = client(false)?
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2026-03-10")
         .send()
         .await
-        .map_err(|_| net_err)?;
+        .map_err(|_| NETWORK)?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => return Ok(Check::Unpublished),
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
             return Err("GitHub 暂时限制了请求，请稍后再试。");
         }
-        _ => return Err(net_err),
+        _ => return Err(NETWORK),
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| net_err)? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
         if chunk.len() > MAX_JSON - bytes.len() {
             return Err(INVALID);
         }
@@ -339,17 +328,15 @@ pub async fn check(use_system_proxy: bool) -> Result<Check> {
 pub async fn download(
     release: &Release,
     root: std::path::PathBuf,
-    use_system_proxy: bool,
     progress: watch::Sender<api::Progress>,
 ) -> Result<Archive> {
-    let http = client(true, use_system_proxy)?;
-    download_with(release, root, use_system_proxy, progress, http).await
+    let http = client(true)?;
+    download_with(release, root, progress, http).await
 }
 
 async fn download_with(
     release: &Release,
     root: std::path::PathBuf,
-    use_system_proxy: bool,
     progress: watch::Sender<api::Progress>,
     http: Client,
 ) -> Result<Archive> {
@@ -362,9 +349,7 @@ async fn download_with(
     {
         return Ok(archive);
     }
-    full(release, &http, use_system_proxy, &progress)
-        .await
-        .map(Into::into)
+    full(release, &http, &progress).await.map(Into::into)
 }
 
 impl Incremental {
@@ -453,11 +438,9 @@ impl Incremental {
 async fn full(
     release: &Release,
     http: &Client,
-    use_system_proxy: bool,
     progress: &watch::Sender<api::Progress>,
 ) -> Result<File> {
-    let net_err = network_error(use_system_proxy);
-    let mut response = http.get(&release.url).send().await.map_err(|_| net_err)?;
+    let mut response = http.get(&release.url).send().await.map_err(|_| NETWORK)?;
     if response.status() != StatusCode::OK
         || response.content_length().is_some_and(|n| n != release.size)
     {
@@ -550,7 +533,7 @@ pub fn preview() -> Release {
     let (notes, truncated) = notes(concat!(
         "**重要提示**：应用内更新仍会核对 `SHA-256`、签名及插件握手。\n\n",
         "> [!NOTE]\n",
-        "> 支持在更新弹窗中直接查看 Markdown 说明并切换「跟随系统代理」。\n\n",
+        "> 支持在更新弹窗中直接查看 Markdown 说明，下载完成后可原地断开 VPN 并重启安装。\n\n",
         "### 体验优化\n",
         "- 在连接概览拖动整张 VPN 卡片即可排序，支持 **实时让位预览** 与 `Esc` 取消。\n",
         "- 优化 `aTrust` 收发缓冲复用和资源匹配。\n",
@@ -575,7 +558,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "explicit opt-in: checks only public GitHub metadata without credentials"]
     async fn public_release_endpoint() {
-        match check(false).await.unwrap() {
+        match check().await.unwrap() {
             Check::Unpublished => println!("No published GitHub stable release"),
             Check::Current => println!("Installed version is current"),
             Check::Available(release) => println!("Available {}", release.tag),
@@ -585,15 +568,13 @@ mod tests {
     #[tokio::test]
     async fn both_clients_enforce_https_before_connecting() {
         for download in [false, true] {
-            for use_proxy in [false, true] {
-                let err = client(download, use_proxy)
-                    .unwrap()
-                    .get("http://127.0.0.1:1/")
-                    .send()
-                    .await
-                    .unwrap_err();
-                assert!(err.is_builder());
-            }
+            let err = client(download)
+                .unwrap()
+                .get("http://127.0.0.1:1/")
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_builder());
         }
     }
     const ASSET: &str = "pagalink_v0.10.0_macos_arm64.dmg";
@@ -654,7 +635,6 @@ mod tests {
             let result = download_with(
                 &release,
                 "unused".into(),
-                false,
                 watch::channel(api::Progress::default()).0,
                 client,
             )

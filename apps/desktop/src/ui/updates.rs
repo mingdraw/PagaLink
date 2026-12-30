@@ -69,7 +69,98 @@ fn update_steps(phase: UpdatePhase, c: Colors) -> Div {
         .child(step_chip(3, "重启安装", s3_active, false, c))
 }
 
+fn update_status_chip(status: &pagalink_app_core::update::Status, c: Colors) -> Option<Div> {
+    match status.phase {
+        UpdatePhase::Checking => Some(state_chip("检查中", c.cyan, c)),
+        UpdatePhase::Available if status.error => Some(state_chip("下载失败", c.bad, c)),
+        UpdatePhase::Available => Some(state_chip("有可用更新", c.cyan, c)),
+        UpdatePhase::Downloading(p) => Some(state_chip(format!("下载中 {p}%"), c.cyan, c)),
+        UpdatePhase::Ready if status.error => Some(state_chip("安装受阻", c.warn, c)),
+        UpdatePhase::Ready => Some(state_chip("待安装", c.good, c)),
+        UpdatePhase::Installing => Some(state_chip("验证中", c.blue, c)),
+        UpdatePhase::Restarting => Some(state_chip("正在重启", c.blue, c)),
+        UpdatePhase::Idle if status.error => Some(state_chip("检查失败", c.bad, c)),
+        UpdatePhase::Idle if status.message == "当前已是最新版本。" => {
+            Some(state_chip("已是最新", c.good, c))
+        }
+        UpdatePhase::Idle if !status.message.is_empty() => {
+            Some(state_chip("暂无正式版", c.muted, c))
+        }
+        UpdatePhase::Idle => None,
+    }
+}
+
+fn update_subtitle(status: &pagalink_app_core::update::Status) -> String {
+    let base = format!("当前版本  {}", crate::version_label());
+    if !status.error
+        && !status.message.is_empty()
+        && matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available)
+    {
+        format!("{base}  ·  {}", status.message.trim_end_matches('。'))
+    } else {
+        base
+    }
+}
+
 impl Dashboard {
+    fn update_header(&self, v: &View, c: Colors, in_dialog: bool, cx: &mut Ui) -> Div {
+        let status = &v.update;
+        let url = status
+            .release
+            .as_ref()
+            .map(|r| format!("{RELEASES}/tag/{}", r.tag))
+            .unwrap_or_else(|| RELEASES.to_owned());
+        let mut header_row = row()
+            .w_full()
+            .gap(px(10.))
+            .child(brand(36.))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(title("应用更新", if in_dialog { 17. } else { 16. }, c.ink))
+                            .when_some(update_status_chip(status, c), |r, chip| r.child(chip)),
+                    )
+                    .child(subtitle(update_subtitle(status), c).truncate()),
+            )
+            .child(btn(
+                cx,
+                c,
+                "open-releases",
+                "arrow-up-right",
+                "GitHub 发布页",
+                Style::Link,
+                move |_, _, cx| cx.open_url(&url),
+            ));
+        if matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available) {
+            header_row = header_row.child(btn(
+                cx,
+                c,
+                "check-update",
+                "refresh-cw",
+                "检查更新",
+                Style::Normal,
+                |s, _, _| s.send(Action::Update(Command::Check)),
+            ));
+        }
+        if in_dialog && status.phase != UpdatePhase::Restarting {
+            header_row = header_row.child(btn(
+                cx,
+                c,
+                "close-update-dialog",
+                "x",
+                "",
+                Style::Link,
+                Self::close_update_dialog,
+            ));
+        }
+        header_row
+    }
     pub(super) fn open_update_dialog(&mut self, w: &mut Window, cx: &mut Ui) {
         if self.batch.is_some() || self.certificate_dialog.is_some() {
             return;
@@ -164,11 +255,12 @@ impl Dashboard {
     fn update_controls(&self, v: &View, c: Colors, in_dialog: bool, cx: &mut Ui) -> Div {
         let status = &v.update;
         let automatic = status.automatic;
-        let use_proxy = status.use_system_proxy;
         let active_count = v.sessions.values().filter(|s| s.phase.active()).count();
         let mut body = col().w_full().gap(px(12.));
+        let mut has_middle = false;
 
         if let Some(release) = &status.release {
+            has_middle = true;
             let tag = release.tag.clone();
             let size_label = format!("{:.1} MB", release.size as f64 / 1_000_000.);
             let mut meta_row = row()
@@ -212,7 +304,7 @@ impl Dashboard {
                     cx,
                     c,
                     "download-update",
-                    "arrow-down-left",
+                    "download",
                     "下载更新",
                     Style::Primary,
                     move |s, _, _| s.send(Action::Update(Command::Download(tag.clone()))),
@@ -419,6 +511,7 @@ impl Dashboard {
             detail = detail.child(notes_box);
             body = body.child(detail);
         } else if matches!(status.phase, UpdatePhase::Checking) {
+            has_middle = true;
             body = body.child(
                 row()
                     .w_full()
@@ -435,30 +528,24 @@ impl Dashboard {
         }
 
         if status.error && !status.message.is_empty() {
+            has_middle = true;
             let retry_download = (status.phase == UpdatePhase::Available)
                 .then(|| status.release.as_ref().map(|r| r.tag.clone()))
                 .flatten();
             let can_retry = status.phase == UpdatePhase::Idle || retry_download.is_some();
-            let mut err_box = col()
+            let mut err_box = row()
                 .w_full()
-                .gap(px(8.))
+                .gap(px(10.))
                 .px(px(12.))
-                .py(px(10.))
+                .py(px(9.))
                 .rounded(px(8.))
                 .bg(rgb(c.soft(c.bad)))
                 .border_1()
                 .border_color(rgb(c.edge(c.bad)))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(8.))
-                        .child(icon("circle-alert", 15., c.bad))
-                        .child(text(status.message, 12.5, c.bad).flex_1().min_w_0()),
-                );
+                .child(icon("circle-alert", 15., c.bad))
+                .child(text(status.message, 12.5, c.bad).flex_1().min_w_0());
             if can_retry {
-                let mut err_actions = row().w_full().justify_end().gap(px(8.));
-                let dl_for_retry = retry_download.clone();
-                err_actions = err_actions.child(btn(
+                err_box = err_box.child(btn(
                     cx,
                     c,
                     "retry-update",
@@ -466,87 +553,66 @@ impl Dashboard {
                     "重试",
                     Style::Normal,
                     move |s, _, _| {
-                        if let Some(tag) = &dl_for_retry {
+                        if let Some(tag) = &retry_download {
                             s.send(Action::Update(Command::Download(tag.clone())));
                         } else {
                             s.send(Action::Update(Command::Check));
                         }
                     },
                 ));
-                if !use_proxy {
-                    let dl_for_proxy = retry_download;
-                    err_actions = err_actions.child(btn(
-                        cx,
-                        c,
-                        "update-retry-proxy",
-                        "globe",
-                        "开启系统代理并重试",
-                        Style::Primary,
-                        move |s, _, _| {
-                            s.send(Action::Update(Command::UseSystemProxy(true)));
-                            if let Some(tag) = &dl_for_proxy {
-                                s.send(Action::Update(Command::Download(tag.clone())));
-                            } else {
-                                s.send(Action::Update(Command::Check));
-                            }
-                        },
-                    ));
-                }
-                err_box = err_box.child(err_actions);
             }
             body = body.child(err_box);
-        } else if !status.message.is_empty()
-            && !matches!(status.phase, UpdatePhase::Checking | UpdatePhase::Ready)
-        {
-            body = body.child(text(status.message, 12.5, c.sub));
         }
 
-        let prefs = row()
-            .w_full()
-            .gap(px(16.))
-            .justify_between()
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_between()
-                    .child(text("启动时检查新版本", 13., c.ink))
-                    .child(btn(
-                        cx,
-                        c,
-                        "auto-update",
-                        if automatic {
-                            "toggle-right"
-                        } else {
-                            "toggle-left"
-                        },
-                        if automatic { "已开启" } else { "已关闭" },
-                        if automatic { Style::On } else { Style::Normal },
-                        move |s, _, _| s.send(Action::Update(Command::Automatic(!automatic))),
-                    )),
-            )
-            .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_between()
-                    .child(text("跟随系统代理", 13., c.ink))
-                    .child(btn(
-                        cx,
-                        c,
-                        "update-proxy",
-                        if use_proxy {
-                            "toggle-right"
-                        } else {
-                            "toggle-left"
-                        },
-                        if use_proxy { "已开启" } else { "已关闭" },
-                        if use_proxy { Style::On } else { Style::Normal },
-                        move |s, _, _| s.send(Action::Update(Command::UseSystemProxy(!use_proxy))),
-                    )),
-            );
-        body.child(line(c)).child(prefs)
+        let auto_btn = btn(
+            cx,
+            c,
+            "auto-update",
+            if automatic {
+                "toggle-right"
+            } else {
+                "toggle-left"
+            },
+            if automatic { "已开启" } else { "已关闭" },
+            if automatic { Style::On } else { Style::Normal },
+            move |s, _, _| s.send(Action::Update(Command::Automatic(!automatic))),
+        );
+        let prefs = if in_dialog {
+            row()
+                .w_full()
+                .gap(px(12.))
+                .justify_between()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(title("启动时检查新版本", 13., c.ink).flex_none())
+                        .child(text("仅检查通知，不自动下载或安装", 12., c.muted).truncate()),
+                )
+                .child(auto_btn)
+        } else {
+            row()
+                .w_full()
+                .gap(px(12.))
+                .justify_between()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0()
+                        .child(title("启动时检查新版本", 15., c.ink))
+                        .child(subtitle(
+                            "每次启动时自动检查 GitHub 正式版，不自动下载或安装。",
+                            c,
+                        )),
+                )
+                .child(auto_btn)
+        };
+        if has_middle {
+            body = body.child(line(c));
+        }
+        body.child(prefs)
     }
 
     pub(super) fn update_dialog_overlay(
@@ -556,55 +622,7 @@ impl Dashboard {
         cx: &mut Ui,
     ) -> Option<AnyElement> {
         let dialog = self.update_dialog.as_ref()?;
-        let status = &v.update;
-        let url = status
-            .release
-            .as_ref()
-            .map(|r| format!("{RELEASES}/tag/{}", r.tag))
-            .unwrap_or_else(|| RELEASES.to_owned());
-        let mut header_row = row()
-            .w_full()
-            .gap(px(10.))
-            .child(brand(36.))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0()
-                    .child(title("应用更新", 17., c.ink))
-                    .child(subtitle(format!("当前版本  {}", crate::version_label()), c)),
-            )
-            .child(btn(
-                cx,
-                c,
-                "open-releases",
-                "arrow-up-right",
-                "GitHub 发布页",
-                Style::Link,
-                move |_, _, cx| cx.open_url(&url),
-            ));
-        if matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available) {
-            header_row = header_row.child(btn(
-                cx,
-                c,
-                "check-update",
-                "refresh-cw",
-                "检查更新",
-                Style::Normal,
-                |s, _, _| s.send(Action::Update(Command::Check)),
-            ));
-        }
-        if status.phase != UpdatePhase::Restarting {
-            header_row = header_row.child(btn(
-                cx,
-                c,
-                "close-update-dialog",
-                "x",
-                "",
-                Style::Link,
-                Self::close_update_dialog,
-            ));
-        }
+        let header_row = self.update_header(v, c, true, cx);
         let panel = col()
             .id("update-dialog-panel")
             .w(px(620.))
@@ -631,12 +649,6 @@ impl Dashboard {
     }
 
     pub(super) fn update_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        let status = &v.update;
-        let url = status
-            .release
-            .as_ref()
-            .map(|r| format!("{RELEASES}/tag/{}", r.tag))
-            .unwrap_or_else(|| RELEASES.to_owned());
         if self.update_dialog.is_some() {
             return card(c).child(
                 row().child(brand(36.)).child(
@@ -655,36 +667,7 @@ impl Dashboard {
                 ),
             );
         }
-        let mut heading = row()
-            .child(brand(36.))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0()
-                    .child(title("应用更新", 16., c.ink))
-                    .child(subtitle(format!("当前版本  {}", crate::version_label()), c)),
-            )
-            .child(btn(
-                cx,
-                c,
-                "open-releases",
-                "arrow-up-right",
-                "GitHub 发布页",
-                Style::Link,
-                move |_, _, cx| cx.open_url(&url),
-            ));
-        if matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available) {
-            heading = heading.child(btn(
-                cx,
-                c,
-                "check-update",
-                "refresh-cw",
-                "检查更新",
-                Style::Normal,
-                |s, _, _| s.send(Action::Update(Command::Check)),
-            ));
-        }
+        let heading = self.update_header(v, c, false, cx);
         card(c)
             .child(heading)
             .child(line(c))

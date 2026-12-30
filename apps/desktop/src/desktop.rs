@@ -197,6 +197,15 @@ fn render_demo(
     capture("update-banner", Page::Home, Some(update));
     capture("update-dialog", Page::Home, None);
     capture("update", Page::Preferences, None);
+    let update_current = detached(Settings {
+        appearance: Appearance::Dark,
+        ..Default::default()
+    });
+    update_current.test_update(pagalink_app_core::update::Status {
+        message: "当前已是最新版本。",
+        ..Default::default()
+    });
+    capture("update-current", Page::Preferences, Some(update_current));
     let update_dark = detached(Settings {
         appearance: Appearance::Dark,
         ..Default::default()
@@ -1348,10 +1357,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
         }
         store.save(&settings)?;
     }
-    let updater = crate::update::Controller::with_proxy(
-        store.check_updates_on_startup()?,
-        store.update_use_system_proxy()?,
-    );
+    let updater = crate::update::Controller::new(store.check_updates_on_startup()?);
     let mut backend = Backend::with_updater(store, temp, &dir, updater)?;
     let client = backend.client.clone();
     if smoke.is_some() {

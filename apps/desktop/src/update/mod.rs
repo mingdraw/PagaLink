@@ -51,12 +51,11 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn with_proxy(automatic: bool, use_system_proxy: bool) -> Self {
+    pub fn new(automatic: bool) -> Self {
         Self {
             display: None,
             status: Status {
                 automatic,
-                use_system_proxy,
                 ..Default::default()
             },
             startup_checked: false,
@@ -66,11 +65,6 @@ impl Controller {
             archive: None,
             handoff: None,
         }
-    }
-
-    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
-    pub fn new(automatic: bool) -> Self {
-        Self::with_proxy(automatic, false)
     }
 
     fn phase(&mut self, phase: Phase, message: &'static str) {
@@ -110,7 +104,6 @@ impl Driver for Controller {
     fn status(&self) -> api::Status {
         api::Status {
             automatic: self.status.automatic,
-            use_system_proxy: self.status.use_system_proxy,
             phase: self.status.phase,
             release: self.display.clone(),
             prompt: self.status.prompt,
@@ -133,9 +126,6 @@ impl Driver for Controller {
                     }
                 }
             }
-            Command::UseSystemProxy(enabled) => {
-                self.status.use_system_proxy = enabled;
-            }
             Command::Dismiss => self.status.prompt = false,
             Command::Startup | Command::Check => {
                 let startup = matches!(command, Command::Startup);
@@ -152,17 +142,9 @@ impl Driver for Controller {
                 self.display = None;
                 self.status.release = None;
                 self.status.progress = None;
-                let use_proxy = self.status.use_system_proxy;
-                self.phase(
-                    Phase::Checking,
-                    if use_proxy {
-                        "正在经系统代理检查 GitHub 正式版…"
-                    } else {
-                        "正在检查 GitHub 正式版…"
-                    },
-                );
+                self.phase(Phase::Checking, "正在检查 GitHub 正式版…");
                 self.jobs
-                    .spawn(async move { release::check(use_proxy).await.map(Event::Checked) });
+                    .spawn(async move { release::check().await.map(Event::Checked) });
             }
             Command::Download(tag) if phase == Phase::Available => {
                 let Some(release) = self.status.release.clone().filter(|r| r.tag == tag) else {
@@ -178,10 +160,9 @@ impl Driver for Controller {
                 self.phase(Phase::Downloading(0), "");
                 let (progress, rx) = watch::channel(initial);
                 self.progress = rx;
-                let use_proxy = self.status.use_system_proxy;
                 self.jobs.spawn(async move {
                     let root = package::current()?;
-                    release::download(&release, root, use_proxy, progress)
+                    release::download(&release, root, progress)
                         .await
                         .map(Event::Downloaded)
                 });
@@ -383,26 +364,5 @@ mod tests {
         assert!(updater.archive.is_some() && updater.jobs.is_empty());
         updater.handle(Command::Cancel, true);
         assert!(updater.archive.is_none());
-    }
-    #[test]
-    fn toggling_system_proxy_preserves_ready_archive() {
-        let mut updater = Controller::with_proxy(true, false);
-        assert!(!updater.status().use_system_proxy);
-        updater.finish(
-            Ok(Event::Checked(Check::Available(release::preview()))),
-            true,
-        );
-        updater.finish(
-            Ok(Event::Downloaded(tempfile::tempfile().unwrap().into())),
-            true,
-        );
-        updater.handle(Command::UseSystemProxy(true), true);
-        assert!(updater.status().use_system_proxy);
-        assert_eq!(updater.status.phase, Phase::Ready);
-        assert!(updater.archive.is_some());
-        updater.handle(Command::UseSystemProxy(false), true);
-        assert!(!updater.status().use_system_proxy);
-        assert_eq!(updater.status.phase, Phase::Ready);
-        assert!(updater.archive.is_some());
     }
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 pub enum Command {
     Startup,
     Automatic(bool),
-    UseSystemProxy(bool),
     Check,
     Dismiss,
     Download(String),
@@ -45,7 +44,6 @@ pub struct Release {
 #[derive(Clone)]
 pub struct Status<R = Release> {
     pub automatic: bool,
-    pub use_system_proxy: bool,
     pub phase: Phase,
     pub release: Option<Arc<R>>,
     pub prompt: bool,
@@ -58,7 +56,6 @@ impl<R> Default for Status<R> {
     fn default() -> Self {
         Self {
             automatic: true,
-            use_system_proxy: false,
             phase: Phase::Idle,
             release: None,
             prompt: false,

@@ -65,6 +65,7 @@ fn shipping_assets_include_every_navigation_and_action_icon() {
         "clock",
         "copy",
         "database",
+        "download",
         "ellipsis",
         "flask-conical",
         "folder",
@@ -2423,9 +2424,7 @@ fn update_prompt_download_and_restart_are_separate_actions(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn update_dialog_supports_version_badge_proxy_toggle_and_in_place_disconnect(
-    cx: &mut TestAppContext,
-) {
+fn update_dialog_supports_version_badge_retry_and_in_place_disconnect(cx: &mut TestAppContext) {
     use crate::update::{Command, Phase as UpdatePhase};
     let mut cfg = Settings::default();
     let [a, _] = crate::desktop::demo(&mut cfg);
@@ -2440,25 +2439,16 @@ fn update_dialog_supports_version_badge_proxy_toggle_and_in_place_disconnect(
         w.click("version-badge", cx);
         assert!(w.find("close-update-dialog").visible());
         assert!(w.find("open-unified").visible());
+        assert!(w.try_find("update-proxy").is_none());
+        assert!(w.try_find("update-retry-proxy").is_none());
 
-        // Toggle system proxy preference.
-        w.click("update-proxy", cx);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Action::Update(Command::UseSystemProxy(true)))
-        ));
-
-        // Direct network error offers one-click enable-proxy-and-retry recovery.
+        // Network error offers single-click retry recovery without a system proxy toggle.
         status.error = true;
-        status.message = "无法直连 GitHub，请检查网络，或开启「跟随系统代理」后重试。";
-        status.use_system_proxy = false;
+        status.message = "无法连接 GitHub，请检查网络后重试。";
         client.test_update(status.clone());
         w.render_frame(cx);
-        w.click("update-retry-proxy", cx);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Action::Update(Command::UseSystemProxy(true)))
-        ));
+        assert!(w.try_find("update-retry-proxy").is_none());
+        w.click("retry-update", cx);
         assert!(matches!(
             rx.try_recv(),
             Ok(Action::Update(Command::Download(tag))) if tag == "v0.1.1"

@@ -57,7 +57,6 @@ fn update_changed(
         || old.prompt != new.prompt
         || old.error != new.error
         || old.automatic != new.automatic
-        || old.use_system_proxy != new.use_system_proxy
         || old.release.as_ref().map(|r| r.tag.as_str())
             != new.release.as_ref().map(|r| r.tag.as_str())
 }
