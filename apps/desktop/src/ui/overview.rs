@@ -1642,12 +1642,13 @@ impl Dashboard {
                 )),
             );
         if v.capabilities.supports_socks && v.capabilities.supports_tunnel {
-            let alternate = if v.tunnel_primary() {
-                self.socks_card(v, c, cx)
-            } else {
-                self.tunnel_card(v, c, cx)
-            };
-            panel = panel.child(div().w_full().h(px(156.)).flex_none().child(alternate));
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .h(px(156.))
+                    .flex_none()
+                    .child(self.socks_card(v, c, cx)),
+            );
         }
         panel = panel.child(self.update_card(v, c, cx)).child(prefs);
         const AUTO_COLLAPSE_THRESHOLD: usize = 3;

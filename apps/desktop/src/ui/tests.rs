@@ -2632,12 +2632,13 @@ fn service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppCon
         mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
             client.test_service(state);
             w.render_frame(cx);
-            if client.view().capabilities.supports_socks {
-                w.click("open-tunnel", cx);
-            }
             assert_eq!(
                 w.try_find("toggle-tunnel").is_some(),
                 state == ServiceState::Ready
+            );
+            assert_eq!(
+                w.try_find("install-service").is_some(),
+                matches!(state, ServiceState::Missing | ServiceState::Update)
             );
             assert_eq!(w.find(button).label(), Some(label));
             assert!(rx.try_recv().is_err());
@@ -2648,24 +2649,27 @@ fn service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppCon
     }
 }
 
+const DESKTOP_WITH_PROXY: pagalink_app_core::Capabilities = pagalink_app_core::Capabilities {
+    supports_socks: true,
+    supports_tunnel: true,
+    supports_service_install: true,
+    supports_plugin_upgrade: true,
+};
+
 #[gpui_kit::test]
-fn tunnel_and_loopback_proxy_are_independent_and_reachable_on_both_layouts(
-    cx: &mut TestAppContext,
-) {
+fn overview_keeps_tunnel_controls_and_settings_keeps_proxy_controls(cx: &mut TestAppContext) {
     use pagalink_tun::{ServiceState, Status};
     for (width, height) in [(860., 600.), (1080., 725.)] {
         mount(
             cx,
             width,
             height,
-            Settings::default(),
+            Settings {
+                profiles: vec![Profile::demo(false)],
+                ..Default::default()
+            },
             |w, client, rx, cx| {
-                client.test_capabilities(pagalink_app_core::Capabilities {
-                    supports_socks: true,
-                    supports_tunnel: true,
-                    supports_service_install: true,
-                    supports_plugin_upgrade: true,
-                });
+                client.test_capabilities(DESKTOP_WITH_PROXY);
                 client.test_service(ServiceState::Missing);
                 w.render_frame(cx);
                 let entry = client
@@ -2677,13 +2681,22 @@ fn tunnel_and_loopback_proxy_are_independent_and_reachable_on_both_layouts(
                     .unwrap()
                     .id;
                 let toggle = SharedString::from(format!("switch-{entry}"));
-                assert_eq!(w.find(toggle.clone()).label(), Some("启用"));
-                w.click("open-tunnel", cx);
+                assert!(w.try_find(toggle.clone()).is_none());
                 assert!(w.find("install-service").visible());
                 assert!(w.try_find("toggle-tunnel").is_none());
+                w.click("prefs", cx);
+                assert_eq!(w.find(toggle.clone()).label(), Some("启用"));
+                assert!(w.try_find("install-service").is_none());
+                w.click("layout-dashboard", cx);
                 client.test_service(ServiceState::Ready);
                 w.render_frame(cx);
                 assert!(rx.try_recv().is_err());
+                w.click("tun-all", cx);
+                apply(client, &rx, w, cx);
+                assert!(client.view().config.tunnel_all && !client.view().config.tunnel_enabled);
+                w.click("tun-split", cx);
+                apply(client, &rx, w, cx);
+                assert!(!client.view().config.tunnel_all);
                 w.click("toggle-tunnel", cx);
                 apply(client, &rx, w, cx);
                 assert!(client.view().config.tunnel_enabled);
@@ -2691,10 +2704,12 @@ fn tunnel_and_loopback_proxy_are_independent_and_reachable_on_both_layouts(
                 client.test_tunnel(Status::Running);
                 w.render_frame(cx);
                 assert_eq!(w.find("toggle-tunnel").label(), Some("停用"));
-                w.click("open-socks", cx);
+                w.click("prefs", cx);
+                assert!(w.try_find("toggle-tunnel").is_none());
                 assert!(w.find(toggle.clone()).visible());
                 w.click(toggle.clone(), cx);
                 apply(client, &rx, w, cx);
+                assert_eq!(w.find(toggle.clone()).label(), Some("停用"));
                 assert!(
                     client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
                 );
@@ -2703,7 +2718,10 @@ fn tunnel_and_loopback_proxy_are_independent_and_reachable_on_both_layouts(
                 apply(client, &rx, w, cx);
                 client.test_tunnel(Status::Off);
                 w.render_frame(cx);
-                assert_eq!(w.find(toggle.clone()).label(), Some("停用"));
+                assert_eq!(w.find("toggle-tunnel").label(), Some("启用"));
+                assert!(w.try_find(toggle.clone()).is_none());
+                w.click("prefs", cx);
+                assert_eq!(w.find(toggle).label(), Some("停用"));
                 assert!(
                     !client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
                 );
@@ -2774,7 +2792,6 @@ fn retry_full_capture_without_restarting_the_tunnel(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
 #[gpui_kit::test]
 fn unified_port_is_prefilled_and_rechecked_on_save(cx: &mut TestAppContext) {
     let p = Profile::demo(false);
@@ -2789,10 +2806,14 @@ fn unified_port_is_prefilled_and_rechecked_on_save(cx: &mut TestAppContext) {
         ..Default::default()
     };
     mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
+        client.test_capabilities(DESKTOP_WITH_PROXY);
+        w.click("prefs", cx);
         let id = client.view().config.entries[1].id;
         let button = |name: &str| SharedString::from(format!("{name}-{id}"));
         assert!(w.try_find("global").is_none() && w.try_find(button("del")).is_none());
         assert_eq!(w.find(button("switch")).label(), Some("启用"));
+        w.click(button("edit"), cx);
+        w.click("back-map", cx);
         w.click(button("edit"), cx);
         let suggested = w
             .find("本机监听端口")

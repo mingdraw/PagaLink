@@ -197,9 +197,10 @@ fn render_demo(
     capture("update-banner", Page::Home, Some(update));
     capture("update-dialog", Page::Home, None);
     capture("update", Page::Preferences, None);
-    let mut update_dark_cfg = Settings::default();
-    update_dark_cfg.appearance = Appearance::Dark;
-    let update_dark = detached(update_dark_cfg);
+    let update_dark = detached(Settings {
+        appearance: Appearance::Dark,
+        ..Default::default()
+    });
     update_dark.test_update(crate::update::preview());
     capture("update-dialog-dark", Page::Home, Some(update_dark));
     capture("welcome", Page::Home, Some(detached(Settings::default())));
@@ -742,17 +743,25 @@ fn render_demo(
     };
     {
         use pagalink_tun::{ServiceState, Status};
-        let inactive = portable(false, ServiceState::Missing, Status::Off);
-        capture("portable-socks", Page::Home, Some(inactive));
-        capture("portable-install", Page::Preferences, None);
+        capture(
+            "portable-install",
+            Page::Home,
+            Some(portable(false, ServiceState::Missing, Status::Off)),
+        );
+        capture("portable-socks", Page::Preferences, None);
+        capture(
+            "portable-ready",
+            Page::Home,
+            Some(portable(false, ServiceState::Ready, Status::Off)),
+        );
         capture(
             "portable-signature",
-            Page::Preferences,
+            Page::Home,
             Some(portable(false, ServiceState::UntrustedPackage, Status::Off)),
         );
         capture(
             "portable-dns",
-            Page::Preferences,
+            Page::Home,
             Some(portable(false, ServiceState::UnsupportedDns, Status::Off)),
         );
         let active = portable(true, ServiceState::Ready, Status::Running);
