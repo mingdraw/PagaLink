@@ -91,7 +91,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 ## 从源码构建
 
-使用 **Rust 1.100.1**、**GPUI Kit 1.1.0**、**Python 3.11+** 构建。macOS 建议 15+ 并安装 Xcode 命令行工具。Windows 需对应架构 MSVC、C++ 桌面工具、含 `fxc.exe` 的 Windows SDK 和 CMake。构建 AWS-LC 时，Windows ARM64 需 `clang-cl`，x64 可安装 NASM 或与 CI 一样设置 `AWS_LC_SYS_PREBUILT_NASM=1`。Linux 依赖清单见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
+使用 **Rust 1.100.1**、**GPUI Kit 1.1.0**、**Python 3.11+** 构建。macOS 建议 15+ 并安装 Xcode 命令行工具。Windows 需对应架构 MSVC、C++ 桌面工具、含 `fxc.exe` 的 Windows SDK 和 CMake。Windows 发布构建使用 `clang-cl` 隐去 AWS-LC 的本机源码路径。x64 需将 `clang-cl` 加入 PATH，并安装 NASM 或与 CI 一样设置 `AWS_LC_SYS_PREBUILT_NASM=1`。Linux 依赖清单见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
 
 完整构建和单独构建 Mihomo 还需要 **Go 1.25+** 及本机 C 编译器（CI 使用 Go 1.27.x）。Windows 另将 `PAGALINK_MIHOMO_LLVM` 指向含 `bin` 的 [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) 解压目录，Rust 仍使用 MSVC。直接在 Windows 运行下方的 `go test` 时，按[验证工作流](.github/workflows/verify.yml)设置 `CGO_ENABLED=1`，并将 `CC` 指向对应架构的 MinGW Clang。运行应用或单独构建其他插件无需 Go。
 

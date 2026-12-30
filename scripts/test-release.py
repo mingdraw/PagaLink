@@ -3,8 +3,9 @@ from configparser import ConfigParser
 import hashlib
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import runpy
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -15,6 +16,7 @@ from xml.etree import ElementTree
 import zipfile
 
 import archives
+import build_paths
 import network_release
 import release_notes
 from archives import expected_files, record, resource_list
@@ -211,6 +213,35 @@ class Releases(unittest.TestCase):
                 self.assertEqual(Target("windows", arch).release_dir(), self.work / triple / "release")
                 for system in ("linux", "macos"):
                     self.assertEqual(Target(system, arch).release_dir(), self.work / "release")
+
+    def test_windows_aws_lc_maps_long_and_short_source_paths(self):
+        home = PureWindowsPath(r"C:\Users\Example Builder")
+        short = PureWindowsPath(r"C:\Users\EXAMPL~1")
+        for arch in ("amd64", "arm64"):
+            env = {"AWS_LC_SYS_CFLAGS": "-DTEST"}
+            with patch.object(build_paths, "short_path", return_value=short):
+                build_paths.configure_aws_lc(env, [(home, "/builder")], arch)
+            self.assertNotIn("CC", env)
+            self.assertEqual(env.get("AWS_LC_SYS_CC"), "clang-cl" if arch == "amd64" else None)
+            self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+            self.assertCountEqual(shlex.split(env["AWS_LC_SYS_CFLAGS"]), ["-DTEST"] + [
+                f"/clang:-ffile-prefix-map={value}=/builder"
+                for value in (str(home), home.as_posix(), str(short), short.as_posix())])
+
+    def test_package_rejects_source_paths_and_canaries_without_echoing_them(self):
+        check = runpy.run_path(str(Path(__file__).with_name("verify-package.py")))["check_binary_paths"]
+        exe = self.work / "PagaLink.exe"
+        short = PureWindowsPath(r"C:\Users\EXAMPL~1")
+        with patch.object(build_paths, "short_path", return_value=short):
+            for marker, kind in [(str(Path.home()), "builder home"), (str(short), "builder home"),
+                                 (short.as_posix(), "builder home"), ("local-only-test-password", "test-only canary")]:
+                for encoding in ("utf-8", "utf-16le"):
+                    exe.write_bytes(b"MZ" + marker.encode(encoding))
+                    with self.assertRaises(RuntimeError) as error:
+                        check(exe)
+                    self.assertEqual(str(error.exception), f"PagaLink.exe: {kind} found in binary ({encoding})")
+            exe.write_bytes(b"MZ/cargo/registry/src/aws-lc/crypto/example.c")
+            check(exe)
 
     def test_linux_network_service_and_policy_are_limited_to_the_packaged_component(self):
         resources = Path(__file__).resolve().parents[1] / "packaging/linux"

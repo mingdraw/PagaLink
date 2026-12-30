@@ -13,6 +13,7 @@ import zipfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from archives import NETWORK_PROOF, NOTICES, RESOURCES, dependency_manifest, read_dependencies, validate_stage
+from build_paths import spellings
 from bundles import pack as pack_bundle, unpack_base
 from targets import desktop_tag, native
 from notices import TAILSCALE_PATCHES, shipping_packages
@@ -127,6 +128,21 @@ def check_network_proof(root, target, *, required=False, disposable=False):
     print("Verified the offline release attestation for the desktop and network service")
 
 
+def check_binary_paths(path):
+    data = path.read_bytes()
+    markers = {
+        "builder home": spellings(Path.home()),
+        "workspace": spellings(ROOT),
+        "test-only canary": ("pgl-test-do-not-persist-password",
+                             "synthetic-never-sent-over-http", "local-only-test-password"),
+    }
+    for kind, values in markers.items():
+        for value in values:
+            for encoding in ("utf-8", "utf-16le"):
+                require(value.encode(encoding) not in data,
+                        f"{path.name}: {kind} found in binary ({encoding})")
+
+
 def verify_app(pack=False, bundle_only=False, dist=DIST):
     target = native()
     mac = target.mac
@@ -158,11 +174,7 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
         if not path.is_file():
             continue
         if path.parent == exes:
-            data = path.read_bytes()
-            for value in (str(Path.home()), Path.home().as_posix(), str(ROOT), "pgl-test-do-not-persist-password",
-                          "synthetic-never-sent-over-http", "local-only-test-password"):
-                require(value.encode() not in data and value.encode("utf-16le") not in data,
-                        "local build path or test-only canary found in binary")
+            check_binary_paths(path)
         files[PurePosixPath(path.relative_to(dist).as_posix())] = path
     desktop = root / target.executable
     subprocess.run([desktop, "--check-update", desktop_tag()], check=True, timeout=60)

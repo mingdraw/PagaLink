@@ -3,6 +3,7 @@ import argparse
 import os
 import subprocess
 from pathlib import Path
+from build_paths import configure_aws_lc
 from plugins import PLUGINS
 from targets import native
 
@@ -19,6 +20,8 @@ args = [f"--remap-path-prefix={src}={label}" for src, label in mappings]
 targets = ["-p", "pagalink-session"]
 if os.name == "nt":
     args.extend(f"--remap-path-prefix={src.as_posix()}={label}" for src, label in mappings)
+    if not plugin:
+        configure_aws_lc(env, mappings, native().arch)
     # Keep the portable desktop and independently built plugins self-contained.
     # An explicit target keeps the static runtime flag off host proc macros.
     targets.extend(["--target", native().msvc])
