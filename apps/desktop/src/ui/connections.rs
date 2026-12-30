@@ -297,7 +297,12 @@ impl Dashboard {
         let pages = matches.len().div_ceil(PAGE).max(1);
         list.page = list.page.min(pages - 1);
         let page = list.page;
-        let note = if cfg!(target_os = "macos") {
+        let view = self.client.view();
+        let note = if view.capabilities.supports_tunnel && view.capabilities.supports_socks {
+            format!(
+                "仅记录虚拟网卡、本机代理和固定映射的连接，最多 {MAX_CONNECTIONS} 条。重新启用网卡时清空。"
+            )
+        } else if view.capabilities.supports_tunnel {
             format!(
                 "仅记录网卡接管的连接和固定映射，最多 {MAX_CONNECTIONS} 条。重新启用网卡时清空。"
             )
@@ -384,7 +389,7 @@ impl Dashboard {
         let mut table = card(c).p(px(14.)).gap(px(6.)).child(controls);
         if matches.is_empty() {
             let hint = if log.is_empty() {
-                if cfg!(target_os = "macos") {
+                if view.tunnel_primary() {
                     "暂无记录。启用虚拟网卡后，请在应用中发起新连接。"
                 } else {
                     "暂无记录。请通过统一代理或固定映射发起新连接。"

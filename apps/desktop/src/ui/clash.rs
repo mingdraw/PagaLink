@@ -298,7 +298,7 @@ impl Dashboard {
                 c.warn,
             ));
         }
-        if cfg!(target_os = "macos") && session.is_some() {
+        if self.client.view().capabilities.supports_tunnel && session.is_some() {
             panel = panel.child(subtitle(
                 "「仅 VPN 流量」接管可识别的域名和网段。要匹配其他目标，请选择「全部流量」。",
                 c,

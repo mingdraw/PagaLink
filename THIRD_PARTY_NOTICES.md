@@ -8,7 +8,8 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 | ec-compat 1.4.1 派生版 | [class-undefined/easy-connect @ fa6e744](https://github.com/class-undefined/easy-connect/tree/fa6e74409ea9597bb32185a504b2b7c6a5d0a9ed/vendor/ec-compat) | GPL-3.0-only **AND** AGPL-3.0-only。见 [上游声明](third_party/ec-compat/LICENSE)、[修改记录](third_party/ec-compat/PAGALINK.md)、[来源](third_party/ec-compat/PROVENANCE.md)。 |
 | geiserx_ts_netstack_smoltcp 0.43.0 | [上游版权与免责条款](third_party/ec-compat/LICENSES/BSD-3-Clause-GeiserX-tailscale-rs.txt) | BSD-3-Clause，EasyConnect、FortiClient 和 AnyConnect 的用户态网络栈。 |
 | geiserx_tailscale 0.70.0 及相关组件 | [GeiserX/tailscale-rs @ 8bfc64f](https://github.com/GeiserX/tailscale-rs/tree/8bfc64fb5aef18f6ca41de2d7dbad0c32e5940cb) | [BSD-3-Clause](third_party/tailscale-rs/LICENSE)，用于 Tailscale 与 Headscale 控制通道、节点通信及用户态 TCP。四个本地派生库见[修改记录](third_party/tailscale-rs/PAGALINK.md)。 |
-| netstack-smoltcp 0.2.5 派生版 | [cavivie/netstack-smoltcp @ 0dd8eac](https://github.com/cavivie/netstack-smoltcp/tree/0dd8eac384b3751b651c34eed5a6d74f14e26cea) | [MIT](third_party/netstack-smoltcp/LICENSE-MIT) OR [Apache-2.0](third_party/netstack-smoltcp/LICENSE-APACHE)，用于 macOS 虚拟网卡的 TCP 和 UDP 处理。见[修改记录](third_party/netstack-smoltcp/PAGALINK.md)。 |
+| netstack-smoltcp 0.2.5 派生版 | [cavivie/netstack-smoltcp @ 0dd8eac](https://github.com/cavivie/netstack-smoltcp/tree/0dd8eac384b3751b651c34eed5a6d74f14e26cea) | [MIT](third_party/netstack-smoltcp/LICENSE-MIT) OR [Apache-2.0](third_party/netstack-smoltcp/LICENSE-APACHE)，用于各端虚拟网卡的 TCP 和 UDP 处理。见[修改记录](third_party/netstack-smoltcp/PAGALINK.md)。 |
+| hyper-util 0.1.22 派生版 | [crates.io 源包](https://crates.io/crates/hyper-util/0.1.22) | [MIT](third_party/hyper-util/LICENSE)，在外层 HTTP 建连前调用物理出口保护。见[修改记录](third_party/hyper-util/PAGALINK.md)。 |
 | Mihomo v1.19.36 | [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.36) | [GPLv3](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/LICENSE)，仅静态链接到 `pagalink-session-mihomo`。版本和替换依赖见 [go.mod](adapters/mihomo/core/go.mod) 和 [go.sum](adapters/mihomo/core/go.sum)。 |
 | china-operator-ip 2026-12-28 | [gaoyifan/china-operator-ip @ aacde8b](https://github.com/gaoyifan/china-operator-ip/blob/aacde8b11d4b545105e5257817d3e5be64f07b23/china46.txt) | [MIT](adapters/mihomo/core/geoip/LICENSE-MIT)，仅 Mihomo 插件内置 `GEOIP,CN` 双栈网段表。见[来源与校验信息](adapters/mihomo/core/geoip/README.md)。 |
 | GPUI Kit、GPUI 与其他依赖 | [Cargo.lock](Cargo.lock) | 依赖版本以锁文件为准。打包时按目标平台生成组件清单与随包许可文件，部分为构建或测试依赖。 |
@@ -17,7 +18,9 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 
 [Go 依赖清单脚本](scripts/mihomo.py)按目标架构收集内核、Go 标准库、实际链接的 Go 模块和内置 CN 网段表。许可与版权说明随 `licenses.zip` 提供，依赖归属为 Mihomo 插件。离线源码包包含 `adapters/mihomo/core/vendor` 下的对应模块源码和 `geoip` 目录的网段表。运行时按需下载的[其他地理库](https://github.com/MetaCubeX/meta-rules-dat)不随应用分发。
 
-macOS 安装包在 `Resources/licenses.zip` 的 `netstack-smoltcp-0.2.5/` 目录中保留两份许可文本和修改记录 `PAGALINK.md`。
+桌面安装包的 `Resources/licenses.zip` 在 `netstack-smoltcp-0.2.5/` 和 `hyper-util-0.1.22/` 中分别保留原许可和修改记录 `PAGALINK.md`。Windows 和 Linux 网卡服务的依赖归入 `desktop`。移动端示例供开发验证，分发移动应用前须按实际 Rust 特性和原生依赖另行整理许可及对应源码。
+
+Windows 桌面包不附带 Wintun 二进制文件或第三方 Rust 绑定。用户手动授权[网卡安装](packaging/windows/network.ps1)后从 [Wintun 官方站点](https://www.wintun.net/)取得 [0.14.1 原包](https://www.wintun.net/builds/wintun-0.14.1.zip)，校验压缩包、对应架构的 DLL 和签名，将包内 `LICENSE.txt` 与 DLL 一起安装。上游源码和预编译签名文件有各自的使用条件。更改获取方式、镜像或随包再分发前需按实际文件核对原包许可、版权声明、签名及源码提供要求。
 
 整包包含上述强互惠组件，需保留 [GPLv3](third_party/ec-compat/LICENSES/GPL-3.0-only.txt) 与 [AGPLv3](third_party/ec-compat/LICENSES/AGPL-3.0-only.txt) 各自对对应部分的要求，并按二者第 13 条处理组合。不能把整包标为 MIT 或只标 GPL。保留 ec-compat 的 LICENSE、LICENSES 目录、NOTICE.md、PROVENANCE.md、THIRD_PARTY_NOTICES.md 及本项目的修改声明。可对照 [OSI 收录的 GPLv3](https://opensource.org/license/gpl-3-0) 和 [AGPLv3](https://opensource.org/license/agpl-3-0)。
 

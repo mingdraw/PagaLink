@@ -4,7 +4,7 @@
 
 | 组件 | 本地修改 |
 | --- | --- |
-| [geiserx_ts_netns](ts_netns/src) | macOS 使用 PagaLink 的 [egress](../../crates/transport/src/egress.rs)，Windows 通过 IP Helper 选择物理出口。即使节点使用用户态网络，也为具体外层目的地绑定直连物理接口或物理默认出口，拒绝虚拟池地址和未绑定回退。Linux 保留上游实现。 |
+| [geiserx_ts_netns](ts_netns/src) | macOS 使用 PagaLink 的 [egress](../../crates/transport/src/egress.rs)，Windows 通过 IP Helper 选择物理出口。Linux 在 TCP 建连前绑定物理源地址，接管期间另核对源地址策略路由。UDP 监听通过单播出口选项和对应的 oif 策略规则保留原绑定端口，netcheck 也只绑定一次。物理出口不可用时停止。控制和中继连接排除虚拟池。 |
 | [geiserx_ts_tls_util](ts_tls_util/src) | 不从环境变量引入额外根证书。每个 Headscale 会话完成预检后注册一次限于该 HTTPS 主机及端口的校验器，用于控制密钥获取、升级及重连。官方服务和 DERP 不继承例外。DERP 的 HostName 控制 TLS SNI。独立 CertName 交给 WebPKI 验证证书链、名称和有效期，TLS 签名仍由标准验证器核验。原有独立指纹模式要求匹配 DERP map 中的叶证书指纹并验证握手签名。 |
 | [geiserx_ts_derp](ts_derp/src) | 保留选中节点的主机名和 HTTPS 端口，拨号 IP 只用于建连。HTTP 升级使用实际中继的 Host，非 443 端口保留，IPv6 字面量加方括号。连接超时包含 ServerInfo。新增[中继重试限制](ts_derp/src/reconnect.rs)，保留握手、帧及原有数据限速逻辑。 |
 | [geiserx_ts_netcheck](ts_netcheck/src) | HTTPS 测速复用同一个主机名和端口，默认只发一次。预热遇错即停，测速失败后该端点 60 秒内不重复探测。中继退避期间跳过相应探测。可用的 80 端口网络检测也使用经验证的节点主机名。 |

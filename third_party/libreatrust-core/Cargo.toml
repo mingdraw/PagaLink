@@ -36,8 +36,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-uti
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
 pagalink-transport = { path = "../../crates/transport" }
+
+[patch.crates-io]
+hyper-util = { path = "../hyper-util" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

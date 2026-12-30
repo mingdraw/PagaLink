@@ -7,7 +7,6 @@ use pagalink_transport::mux::{self, Flow, Mux, Outbox};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, RandomState},
-    path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -24,6 +23,7 @@ mod nodes;
 mod plugin;
 mod reconnect;
 pub use nodes::NodeQuestion;
+pub use plugin::{InProcessLauncher, LaunchedSession, ProcessLauncher, SessionLauncher};
 
 const CLEANUP: Duration = Duration::from_secs(4);
 const MAX_SESSIONS: usize = 16;
@@ -652,7 +652,8 @@ pub struct Engine {
     sessions_source: Option<PasswordSource>,
     clash_cache_source: Option<ClashCacheSource>,
     certificate_prompts: bool,
-    plugin_dir: PathBuf,
+    launcher: Arc<dyn SessionLauncher>,
+    egress_gate: Arc<tokio::sync::RwLock<()>>,
 }
 #[derive(Debug)]
 pub struct Diagnosis {
@@ -679,6 +680,12 @@ pub struct PreparedConfig<'a> {
 
 impl Engine {
     pub fn new(config: &Settings) -> Result<Self> {
+        Self::with_launcher(config, ProcessLauncher::sibling()?)
+    }
+    pub fn with_launcher(
+        config: &Settings,
+        launcher: impl SessionLauncher + 'static,
+    ) -> Result<Self> {
         let (changes, _) = watch::channel(0);
         let engine = Self {
             state: Arc::default(),
@@ -689,11 +696,8 @@ impl Engine {
             sessions_source: None,
             clash_cache_source: None,
             certificate_prompts: false,
-            plugin_dir: std::env::current_exe()
-                .map_err(|_| Fault::MissingProcess)?
-                .parent()
-                .ok_or(Fault::MissingProcess)?
-                .to_owned(),
+            launcher: Arc::new(launcher),
+            egress_gate: Arc::default(),
         };
         engine.configure(config)?;
         Ok(engine)
@@ -723,8 +727,8 @@ impl Engine {
     /// Integration tests live in Cargo's hashed build directory. The actual
     /// desktop always uses its sibling and never reads a path from a profile.
     #[cfg(feature = "integration-tests")]
-    pub fn with_test_plugins(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.plugin_dir = directory.into();
+    pub fn with_test_plugins(mut self, directory: impl Into<std::path::PathBuf>) -> Self {
+        self.launcher = Arc::new(ProcessLauncher(directory.into()));
         self
     }
     pub fn with_password_source(mut self, source: PasswordSource) -> Self {
@@ -1402,12 +1406,7 @@ impl Engine {
             let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
             ipc.frame(request)?.write(&mut stdin).await?;
             let reply = ipc.read(&mut stdout).await?;
-            if !child
-                .wait()
-                .await
-                .map_err(|_| Fault::ProcessLost)?
-                .success()
-            {
+            if !child.wait().await? {
                 return Err(Fault::ProcessLost);
             }
             match (cfg.gateway_probe(), reply) {
@@ -1979,7 +1978,6 @@ impl Engine {
             .await;
         if let Err(error) = setup {
             let _ = child.kill().await;
-            let _ = child.wait().await;
             return Err(error);
         }
         self.notify_change();
@@ -2085,7 +2083,6 @@ impl Engine {
         };
         if timeout(CLEANUP, cleanup).await.is_err() {
             let _ = child.kill().await;
-            let _ = child.wait().await;
         }
         result
     }

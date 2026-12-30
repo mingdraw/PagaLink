@@ -1,8 +1,7 @@
 //! Business traffic and DNS are session-local. Only outer gateway connections
-//! may use the original network while the macOS packet tunnel is running.
+//! may use the original network while transparent routing is running.
 #![forbid(unsafe_code)]
 pub mod dns;
-#[cfg(target_os = "macos")]
 pub mod egress;
 pub mod mux;
 pub use mux::Udp;

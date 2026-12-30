@@ -121,6 +121,16 @@ impl ksni::Tray for Indicator {
             Self::item(&self.state.entrance, None),
             Self::item(&self.state.summary(), None),
         ];
+        if let Some(enabled) = self.state.tunnel {
+            items.push(Self::item(
+                if enabled {
+                    "停用虚拟网卡"
+                } else {
+                    "启用虚拟网卡"
+                },
+                Some(Command::ToggleTunnel(self.state.version)),
+            ));
+        }
         if let Some((id, port, enabled)) = self.state.socks {
             let label = if enabled {
                 format!("停用本机代理 (127.0.0.1:{port})")

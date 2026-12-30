@@ -33,7 +33,6 @@ pub struct Gateway {
 }
 
 async fn outer(endpoint: &Target) -> Result<TcpStream> {
-    #[cfg(target_os = "macos")]
     let socket = {
         let addr = endpoint.to_string();
         tokio::task::spawn_blocking(move || {
@@ -54,12 +53,7 @@ async fn outer(endpoint: &Target) -> Result<TcpStream> {
         .await
         .map_err(|_| Fault::ProcessLost)??
     };
-    #[cfg(target_os = "macos")]
     let socket = TcpStream::from_std(socket)?;
-    #[cfg(not(target_os = "macos"))]
-    let socket = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .map_err(connect_error)?;
     socket.set_nodelay(true)?;
     Ok(socket)
 }

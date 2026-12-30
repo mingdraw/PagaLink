@@ -522,7 +522,7 @@ impl Dashboard {
         )
     }
 
-    fn tunnel_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn tunnel_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
         use pagalink_tun::{ServiceAction, ServiceState, Status};
         let enabled = v.config.tunnel_enabled;
         let ready = v.service == ServiceState::Ready;
@@ -546,6 +546,7 @@ impl Dashboard {
         };
         let failed = matches!(v.tun, Status::Failed(_));
         let install_in_header = !(ready || enabled)
+            && v.capabilities.supports_service_install
             && !v.temporary
             && !v.service.busy()
             && !failed
@@ -614,8 +615,13 @@ impl Dashboard {
                 ("接管全部 TCP/UDP 流量，非 VPN 连接沿用原出口。", c.sub)
             }
             ServiceState::Ready => ("仅接管 VPN 路由和域名，普通外网沿用原网络。", c.sub),
-            ServiceState::Unavailable => (
-                "请从完整的 PagaLink.app 启动，检查网卡组件与应用签名。",
+            ServiceState::Unavailable => ("组件不可用，请检查安装包、系统网络服务与签名。", c.warn),
+            ServiceState::UntrustedPackage => (
+                "请使用签名有效的 Windows 完整包，或使用本机 SOCKS5。",
+                c.warn,
+            ),
+            ServiceState::UnsupportedDns => (
+                "分域 DNS 需要 systemd-resolved，可使用本机 SOCKS5。",
                 c.warn,
             ),
         };
@@ -637,7 +643,7 @@ impl Dashboard {
                 |s, _, _| s.send(Action::RetryTunnel),
             ));
         }
-        if !v.temporary && !v.service.busy() {
+        if v.capabilities.supports_service_install && !v.temporary && !v.service.busy() {
             if !install_in_header
                 && (matches!(v.service, ServiceState::Missing | ServiceState::Update) || failed)
             {
@@ -657,7 +663,12 @@ impl Dashboard {
                     |s, _, _| s.send(Action::TunnelService(ServiceAction::Install)),
                 ));
             }
-            if !enabled && matches!(v.service, ServiceState::Ready | ServiceState::Update) {
+            if !enabled
+                && matches!(
+                    v.service,
+                    ServiceState::Ready | ServiceState::Update | ServiceState::UnsupportedDns
+                )
+            {
                 footer = footer.child(btn(
                     cx,
                     c,
@@ -668,7 +679,12 @@ impl Dashboard {
                     |s, _, _| s.send(Action::TunnelService(ServiceAction::Remove)),
                 ));
             }
-            if v.service == ServiceState::Unavailable {
+            if matches!(
+                v.service,
+                ServiceState::Unavailable
+                    | ServiceState::UntrustedPackage
+                    | ServiceState::UnsupportedDns
+            ) {
                 footer = footer.child(btn(
                     cx,
                     c,
@@ -679,6 +695,17 @@ impl Dashboard {
                     |s, _, _| s.send(Action::TunnelService(ServiceAction::Check)),
                 ));
             }
+        }
+        if v.capabilities.supports_socks && self.page == Page::Home {
+            footer = footer.child(btn(
+                cx,
+                c,
+                "open-socks",
+                "",
+                "本机代理",
+                Style::Link,
+                |s, w, cx| s.go(Page::Preferences, w, cx),
+            ));
         }
         body = body.child(footer);
         match v.tun {
@@ -728,6 +755,24 @@ impl Dashboard {
     }
 
     pub(super) fn socks_card(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
+        let with_tunnel_link = |footer: Div, cx: &mut Ui| {
+            if v.capabilities.supports_tunnel
+                && v.capabilities.supports_socks
+                && self.page == Page::Home
+            {
+                footer.child(btn(
+                    cx,
+                    c,
+                    "open-tunnel",
+                    "",
+                    "虚拟网卡",
+                    Style::Link,
+                    |s, w, cx| s.go(Page::Preferences, w, cx),
+                ))
+            } else {
+                footer
+            }
+        };
         let Some(e) = v.config.entries.iter().find(|e| e.kind.profile().is_none()) else {
             let head = row()
                 .w_full()
@@ -768,10 +813,13 @@ impl Dashboard {
                         .gap(px(8.))
                         .justify_between()
                         .child(head)
-                        .child(text(
-                            "默认端口范围不可用，请手动指定回环监听端口。",
-                            11.5,
-                            c.sub,
+                        .child(with_tunnel_link(
+                            row().w_full().gap(px(6.)).child(
+                                text("默认端口范围不可用，请手动指定回环监听端口。", 11.5, c.sub)
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
+                            cx,
                         )),
                 );
         };
@@ -907,6 +955,7 @@ impl Dashboard {
                     .min_w_0(),
             );
         }
+        let footer = with_tunnel_link(footer, cx);
         col()
             .w_full()
             .h_full()
@@ -930,7 +979,7 @@ impl Dashboard {
     }
 
     pub(super) fn global_entry(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
-        if cfg!(target_os = "macos") {
+        if v.tunnel_primary() {
             self.tunnel_card(v, c, cx)
         } else {
             self.socks_card(v, c, cx)

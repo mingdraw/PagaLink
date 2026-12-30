@@ -1,0 +1,35 @@
+[Unit]
+Description=PagaLink local network component
+After=dbus.service systemd-resolved.service
+ConditionPathExists=/dev/net/tun
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/libexec/pagalink/pagalink-network-service serve
+RuntimeDirectory=pagalink
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+# SYS_PTRACE permits /proc/<pid>/exe inspection across user IDs.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+SystemCallFilter=~ptrace process_vm_writev process_vm_readv
+
+[Install]
+WantedBy=multi-user.target

@@ -5,42 +5,38 @@ use pagalink_core::{Engine, ProfileStatus};
 use std::collections::HashMap;
 use tokio::{sync::watch, task::JoinHandle};
 
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub use driver::manage_service;
+use pagalink_tun_core::{Power, dns};
+pub use pagalink_tun_core::{ServiceAction, ServiceState, Status};
+#[cfg(target_os = "linux")]
+use pagalink_tun_linux as driver;
 #[cfg(target_os = "macos")]
-mod dns;
-#[cfg(target_os = "macos")]
-mod forward;
-#[cfg(target_os = "macos")]
-mod macos;
-mod service;
-pub use service::{ServiceAction, ServiceState, manage_service};
-#[cfg(target_os = "macos")]
-mod split;
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    #[default]
-    Off,
-    Authorizing,
-    Recovering,
-    Running,
-    Full,
-    Fallback(&'static str),
-    Failed(&'static str),
+use pagalink_tun_macos as driver;
+pub use pagalink_tun_mobile as mobile;
+#[cfg(windows)]
+use pagalink_tun_windows as driver;
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub async fn manage_service(_: ServiceAction) -> (ServiceState, Option<&'static str>) {
+    (ServiceState::Unavailable, None)
 }
 
 #[derive(Default)]
 pub struct Controller {
+    mobile: Option<mobile::Bridge>,
     state: Option<watch::Receiver<Status>>,
     task: Option<JoinHandle<()>>,
-    #[cfg(target_os = "macos")]
     policy: Option<watch::Sender<dns::Policy>>,
-    #[cfg(target_os = "macos")]
     retry_full: std::sync::Arc<tokio::sync::Notify>,
-    #[cfg(target_os = "macos")]
-    power: Option<watch::Sender<macos::Power>>,
+    power: Option<watch::Sender<Power>>,
 }
 
 impl Controller {
+    pub fn hosted(bridge: mobile::Bridge) -> Self {
+        let mut controller = Self::default();
+        controller.mobile = Some(bridge);
+        controller
+    }
     pub fn status(&self) -> Status {
         let Some(state) = &self.state else {
             return Status::Off;
@@ -70,11 +66,8 @@ impl Controller {
         // Dropping the only status receiver cancels setup or forwarding.
         // Let the task release its control connection before returning.
         self.state = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.policy = None;
-            self.power = None;
-        }
+        self.policy = None;
+        self.power = None;
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
@@ -99,7 +92,6 @@ impl Controller {
         let Some(tx) = self.begin(engine, settings) else {
             return;
         };
-        #[cfg(target_os = "macos")]
         {
             let (rules, changes) = watch::channel(dns::Policy::new(
                 settings,
@@ -107,36 +99,54 @@ impl Controller {
                 &engine.local_networks(),
             ));
             self.policy = Some(rules);
-            let (power, wake) = watch::channel(macos::Power::Active);
+            let (power, wake) = watch::channel(Power::Active);
             self.power = Some(power);
             self.retry_full = Default::default();
             let retry = self.retry_full.clone();
             let engine = engine.clone();
+            let mobile = self.mobile.clone();
             self.task = Some(tokio::spawn(async move {
-                let result = macos::run(engine, changes, &tx, &retry, wake).await;
+                #[cfg(any(windows, target_os = "linux"))]
+                let _egress = if mobile.is_none() {
+                    match engine.reserve_tunnel_egress() {
+                        Ok(guard) => Some(guard),
+                        Err(_) => {
+                            tx.send_replace(Status::Failed(
+                                "当前会话插件不支持物理出口绑定，请断开旧会话并更新插件",
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let result = if let Some(bridge) = mobile {
+                    bridge.run(engine, changes, &tx, &retry, wake).await
+                } else {
+                    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+                    let result = driver::run(engine, changes, &tx, &retry, wake).await;
+                    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+                    let result: Result<(), &'static str> = {
+                        let _ = (engine, changes, retry, wake);
+                        Err("当前平台未注册虚拟网卡宿主")
+                    };
+                    result
+                };
                 tx.send_replace(Status::Failed(result.err().unwrap_or("虚拟网卡已停止")));
             }));
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (engine, settings, sessions);
-            tx.send_replace(Status::Failed("当前平台仅提供统一 SOCKS5 入口"));
-        }
     }
     pub fn suspend(&self) {
-        #[cfg(target_os = "macos")]
         if let Some(tx) = &self.power {
-            tx.send_replace(macos::Power::Sleeping);
+            tx.send_replace(Power::Sleeping);
         }
     }
     pub fn resume(&self) {
-        #[cfg(target_os = "macos")]
         if let Some(tx) = &self.power {
-            tx.send_replace(macos::Power::Waking(tokio::time::Instant::now()));
+            tx.send_replace(Power::Waking(tokio::time::Instant::now()));
         }
     }
     pub fn retry_full(&self) {
-        #[cfg(target_os = "macos")]
         if matches!(self.status(), Status::Fallback(_)) {
             self.retry_full.notify_one();
         }
@@ -147,7 +157,6 @@ impl Controller {
         sessions: &HashMap<Uuid, ProfileStatus>,
         local: &pagalink_core::LocalNetworks,
     ) {
-        #[cfg(target_os = "macos")]
         if let Some(tx) = &self.policy {
             let next = dns::Policy::new(settings, sessions, local);
             tx.send_if_modified(|current| {
@@ -158,8 +167,6 @@ impl Controller {
                 true
             });
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (settings, sessions, local);
     }
 }
 impl Drop for Controller {
@@ -168,6 +175,33 @@ impl Drop for Controller {
             task.abort();
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stop_waits_for_driver_cleanup_and_remains_idempotent() {
+    let (tx, rx) = watch::channel(Status::Running);
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let mut controller = Controller {
+        mobile: None,
+        state: Some(rx),
+        task: Some(tokio::spawn(async move {
+            tx.closed().await;
+            wait.await.unwrap();
+        })),
+        policy: None,
+        retry_full: Default::default(),
+        power: None,
+    };
+    let stop = tokio::spawn(async move {
+        controller.stop().await;
+        controller.stop().await;
+        controller.status()
+    });
+    tokio::task::yield_now().await;
+    assert!(!stop.is_finished());
+    done.send(()).unwrap();
+    assert_eq!(stop.await.unwrap(), Status::Off);
 }
 
 #[cfg(test)]
@@ -216,6 +250,7 @@ pub async fn test_packets(
     engine: Engine,
     settings: &Settings,
 ) -> std::io::Result<()> {
+    use pagalink_tun_core::forward;
     let policy = dns::Policy::new(settings, &engine.statuses(), &engine.local_networks());
     let names = std::sync::Arc::new(dns::Names::default());
     // Simulate a successful helper acknowledgement without changing system DNS.
@@ -223,5 +258,5 @@ pub async fn test_packets(
     let (_tx, rx) = watch::channel(policy);
     let (_l, link) = watch::channel(std::sync::Arc::new(forward::Link::default()));
     let (reports, _observations) = tokio::sync::mpsc::channel(1);
-    forward::run(device, engine, rx, link, reports, names).await
+    forward::run(driver::Utun(device), engine, rx, link, reports, names).await
 }

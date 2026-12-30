@@ -4,7 +4,10 @@ use pagalink_contracts::{Fault, Result, Target, wire::SessionId};
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
@@ -33,7 +36,9 @@ impl Resolved {
 pub struct Cache {
     session: SessionId,
     revision: u64,
-    records: HashMap<String, (Instant, Answer)>,
+    records: HashMap<String, (Instant, Answer, AtomicU64)>,
+    limit: usize,
+    clock: AtomicU64,
     pending: HashMap<String, Weak<OnceCell<Result<Answer>>>>,
 }
 impl Cache {
@@ -42,6 +47,12 @@ impl Cache {
             session,
             revision: 0,
             records: HashMap::new(),
+            limit: if cfg!(any(target_os = "ios", target_os = "android")) {
+                128
+            } else {
+                1024
+            },
+            clock: AtomicU64::new(0),
             pending: HashMap::new(),
         }
     }
@@ -79,8 +90,11 @@ impl Cache {
                 return Err(Fault::AccessDenied);
             }
             // Dead keys can remain when every waiter was cancelled.
-            if c.pending.len() >= 1024 {
+            if c.pending.len() >= c.limit {
                 c.pending.retain(|_, value| value.strong_count() > 0);
+                if c.pending.len() >= c.limit && !c.pending.contains_key(&target.host) {
+                    return Err(Fault::Busy);
+                }
             }
             let slot = c.pending.entry(target.host.clone()).or_default();
             slot.upgrade().unwrap_or_else(|| {
@@ -125,12 +139,16 @@ impl Cache {
         target: &Target,
         allowed: impl Fn(&Target) -> bool,
     ) -> Result<Option<Resolved>> {
-        let Some((end, answer)) = self.records.get(&target.host) else {
+        let Some((end, answer, tick)) = self.records.get(&target.host) else {
             return Ok(None);
         };
         if *end <= Instant::now() {
             return Ok(None);
         }
+        tick.store(
+            self.clock.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         verify(target, answer, allowed).map(Some)
     }
     pub fn insert(
@@ -145,11 +163,22 @@ impl Cache {
         }
         let ip = verify(target, &answer, allowed)?;
         if !answer.ttl.is_zero() {
-            if self.records.len() >= 1024 {
-                self.records.clear();
+            if self.records.len() >= self.limit && !self.records.contains_key(&target.host) {
+                let now = Instant::now();
+                self.records.retain(|_, (deadline, _, _)| *deadline > now);
+                if self.records.len() >= self.limit
+                    && let Some((name, _)) = self
+                        .records
+                        .iter()
+                        .min_by_key(|(_, (_, _, tick))| tick.load(Ordering::Relaxed))
+                {
+                    self.records.remove(&name.clone());
+                }
             }
             let deadline = Instant::now() + answer.ttl.min(Duration::from_secs(3600));
-            self.records.insert(target.host.clone(), (deadline, answer));
+            let tick = AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed));
+            self.records
+                .insert(target.host.clone(), (deadline, answer, tick));
         }
         Ok(ip)
     }
@@ -183,6 +212,38 @@ pub fn verify(
 mod tests {
     use super::*;
     use pagalink_contracts::Uuid;
+
+    #[test]
+    fn eviction_keeps_recent_records_without_extending_the_ttl() {
+        let mut cache = Cache::new(SessionId {
+            profile: Uuid::new_v4(),
+            generation: 1,
+            boot: Uuid::new_v4(),
+        });
+        cache.limit = 2;
+        let target = |name| Target::new(name, 443).unwrap();
+        let insert = |c: &mut Cache, name| {
+            c.insert(
+                0,
+                &target(name),
+                Answer {
+                    addresses: vec![[192, 0, 2, 1].into()],
+                    cnames: vec![],
+                    ttl: Duration::from_secs(60),
+                },
+                |_| true,
+            )
+            .unwrap()
+        };
+        insert(&mut cache, "a.test");
+        insert(&mut cache, "b.test");
+        let deadline = cache.records["a.test"].0;
+        cache.lookup(&target("a.test"), |_| true).unwrap();
+        insert(&mut cache, "c.test");
+        assert_eq!(cache.records.len(), 2);
+        assert_eq!(cache.records["a.test"].0, deadline);
+        assert!(!cache.records.contains_key("b.test"));
+    }
 
     #[tokio::test]
     async fn parallel_a_queries_share_only_the_answer_and_never_the_port_grant() {

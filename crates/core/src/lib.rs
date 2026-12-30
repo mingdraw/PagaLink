@@ -6,8 +6,9 @@ pub mod route;
 
 pub use listener::{DEFAULT_UNIFIED_PORT, Entrances, LocalAuth, suggest_unified_port};
 pub use manager::{
-    ClashUpdate, Diagnosis, Engine, IdleSchedule, NodeQuestion, PasswordSource, PathAttempt,
-    PathAttempt as TcpAttempt, PathVerification, PathVerification as TcpVerification,
-    PreparedConfig, ProfileStatus, SessionUpdate,
+    ClashUpdate, Diagnosis, Engine, IdleSchedule, InProcessLauncher, LaunchedSession, NodeQuestion,
+    PasswordSource, PathAttempt, PathAttempt as TcpAttempt, PathVerification,
+    PathVerification as TcpVerification, PreparedConfig, ProcessLauncher, ProfileStatus,
+    SessionLauncher, SessionUpdate,
 };
 pub use route::{Decision, LocalNetworks, Router, Source};

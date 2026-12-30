@@ -1,0 +1,23 @@
+[package]
+name = "pagalink-tun-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagalink-core.workspace = true
+pagalink-contracts.workspace = true
+pagalink-transport.workspace = true
+pagalink-tun-protocol.workspace = true
+async-trait.workspace = true
+pagalink-underlay.workspace = true
+ipnet.workspace = true
+tokio.workspace = true
+netstack-smoltcp = { path = "../../third_party/netstack-smoltcp" }
+futures-util = { version = "0.3", features = ["sink"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+etherparse = "0.16"
+nix = { version = "0.31", features = ["net"] }

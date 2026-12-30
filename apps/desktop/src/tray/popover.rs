@@ -939,7 +939,7 @@ fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>
         .px(px(12.))
         .gap(px(8.))
         .justify_between();
-    if cfg!(target_os = "macos") {
+    if v.tunnel_primary() {
         use pagalink_tun::{ServiceState, Status};
         let ready = v.service == ServiceState::Ready;
         let enabled = v.config.tunnel_enabled;
@@ -1194,7 +1194,7 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
             .px(px(12.))
             .gap(px(8.))
             .justify_between();
-        if cfg!(target_os = "macos") {
+        if view.tunnel_primary() {
             use pagalink_tun::{ServiceState, Status};
             let ready = view.service == ServiceState::Ready;
             let enabled = view.config.tunnel_enabled;

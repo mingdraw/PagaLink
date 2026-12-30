@@ -19,6 +19,9 @@ const CLASH: u64 = 1 << 2;
 const CLASH_DETAILS: u64 = 1 << 3;
 const CLASH_CONFIG: u64 = 1 << 4;
 const DATAGRAMS: u64 = 1 << 5;
+// No new frame or field. Older IPC 31 peers simply omit this bit. A host
+// must not infer physical egress support from the plugin's version string.
+const PHYSICAL_EGRESS: u64 = 1 << 6;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
 
@@ -42,7 +45,7 @@ impl IpcOffer {
     pub const CURRENT: Self = Self {
         min: BASELINE,
         max: VERSION,
-        supported: NOTICES | DATAGRAMS,
+        supported: NOTICES | DATAGRAMS | PHYSICAL_EGRESS,
         required: 0,
     };
     pub const ATRUST: Self = Self {
@@ -52,7 +55,7 @@ impl IpcOffer {
     pub const MIHOMO: Self = Self {
         min: 25,
         max: VERSION,
-        supported: CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS,
+        supported: CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS | PHYSICAL_EGRESS,
         required: CLASH,
     };
 
@@ -70,7 +73,15 @@ impl IpcOffer {
             return Err(Fault::PluginVersion);
         }
         let available = match version {
-            31.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS,
+            31.. => {
+                NOTICES
+                    | ATRUST_INITIAL_MAC
+                    | CLASH
+                    | CLASH_DETAILS
+                    | CLASH_CONFIG
+                    | DATAGRAMS
+                    | PHYSICAL_EGRESS
+            }
             27.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG,
             26 => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS,
             25 => NOTICES | ATRUST_INITIAL_MAC | CLASH,
@@ -134,6 +145,10 @@ impl IpcSession {
 
     pub fn supports_binding(self) -> bool {
         self.version() >= 22
+    }
+
+    pub fn physical_egress(self) -> bool {
+        self.agreement.enabled & PHYSICAL_EGRESS != 0
     }
 
     pub fn supports_terminal_selection(self) -> bool {

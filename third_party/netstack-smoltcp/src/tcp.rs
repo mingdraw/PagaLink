@@ -22,7 +22,7 @@ use spin::Mutex as SpinMutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{
-        mpsc::{unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender},
+        mpsc::{channel, Receiver, Sender},
         Notify,
     },
 };
@@ -42,7 +42,17 @@ enum TcpSocketState {
     Closed,
 }
 
+type Lease = Box<dyn Send + Sync>;
+type Admission = Box<dyn Fn(SocketAddr, SocketAddr) -> Option<Lease> + Send + Sync>;
+#[derive(Default)]
+pub(super) struct TcpOptions {
+    pub(super) admit: Option<Admission>,
+    pub(super) staging: Option<usize>,
+}
+
 struct TcpSocketControl {
+    _lease: Option<Lease>,
+    detached: Option<Instant>,
     send_buffer: RingBuffer<'static, u8>,
     send_waker: Option<Waker>,
     recv_buffer: RingBuffer<'static, u8>,
@@ -66,19 +76,20 @@ impl TcpListenerRunner {
     fn create(
         device: VirtualDevice,
         iface: Interface,
-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
+        iface_ingress_tx: Sender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
+        stream_tx: Sender<TcpStream>,
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        options: TcpOptions,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
-            let (socket_tx, socket_rx) = unbounded_channel::<TcpSocketCreation>();
+            let (socket_tx, socket_rx) = channel::<TcpSocketCreation>(tcp_rx.max_capacity());
             let res = tokio::select! {
-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
+                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size, options) => v,
                 v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
             };
             res?;
@@ -90,14 +101,16 @@ impl TcpListenerRunner {
     #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
         notify: SharedNotify,
-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
+        iface_ingress_tx: Sender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
-        socket_tx: UnboundedSender<TcpSocketCreation>,
+        stream_tx: Sender<TcpStream>,
+        socket_tx: Sender<TcpSocketCreation>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        options: TcpOptions,
     ) -> std::io::Result<()> {
+        let staging = options.staging.unwrap_or(usize::MAX);
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
                 Ok(p) => p,
@@ -111,6 +124,7 @@ impl TcpListenerRunner {
             if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
                 iface_ingress_tx
                     .send(frame)
+                    .await
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
                 iface_ingress_tx_avail.store(true, Ordering::Release);
                 notify.notify_one();
@@ -124,7 +138,7 @@ impl TcpListenerRunner {
             let packet = match TcpPacket::new_checked(payload) {
                 Ok(p) => p,
                 Err(err) => {
-                    error!("invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
+                    error!("invalid TCP segment: {err}");
                     continue;
                 }
             };
@@ -136,6 +150,13 @@ impl TcpListenerRunner {
 
             // TCP first handshake packet, create a new Connection
             if packet.syn() && !packet.ack() {
+                let lease = match &options.admit {
+                    Some(admit) => match admit(src_addr, dst_addr) {
+                        Some(lease) => Some(lease),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
@@ -157,9 +178,17 @@ impl TcpListenerRunner {
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
-                    send_buffer: RingBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
+                    _lease: lease,
+                    detached: None,
+                    send_buffer: RingBuffer::new(vec![
+                        0u8;
+                        staging.min(tcp_send_buffer_size as usize)
+                    ]),
                     send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
+                    recv_buffer: RingBuffer::new(vec![
+                        0u8;
+                        staging.min(tcp_recv_buffer_size as usize)
+                    ]),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
@@ -172,15 +201,18 @@ impl TcpListenerRunner {
                         notify: notify.clone(),
                         control: control.clone(),
                     })
+                    .await
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
                 socket_tx
                     .send(TcpSocketCreation { control, socket })
+                    .await
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             }
 
             // Pipeline tcp stream packet
             iface_ingress_tx
                 .send(frame)
+                .await
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             iface_ingress_tx_avail.store(true, Ordering::Release);
             notify.notify_one();
@@ -194,7 +226,7 @@ impl TcpListenerRunner {
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut sockets: HashMap<SocketHandle, SharedControl>,
-        mut socket_rx: UnboundedReceiver<TcpSocketCreation>,
+        mut socket_rx: Receiver<TcpSocketCreation>,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
         loop {
@@ -214,11 +246,21 @@ impl TcpListenerRunner {
 
             // Check all the sockets' status
             let mut sockets_to_remove = Vec::new();
+            let mut detached = false;
 
             for (socket_handle, control) in sockets.iter() {
                 let socket_handle = *socket_handle;
                 let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
                 let mut control = control.lock();
+
+                // A half-close still has a live TcpStream. Bound only orphans
+                // left after its owner exited, including an unanswered FIN.
+                if let Some(since) = control.detached {
+                    detached = true;
+                    if before_poll >= since + Duration::from_secs(30) {
+                        socket.abort();
+                    }
+                }
 
                 // Remove the socket only when it is in the closed state.
                 if socket.state() == TcpState::Closed {
@@ -357,9 +399,12 @@ impl TcpListenerRunner {
             if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             } else {
-                let next_duration = iface
+                let mut next_duration = iface
                     .poll_delay(before_poll, &socket_set)
                     .unwrap_or(Duration::from_millis(5));
+                if detached {
+                    next_duration = next_duration.min(Duration::from_secs(1));
+                }
                 if next_duration != Duration::ZERO {
                     let _ = tokio::time::timeout(
                         tokio::time::Duration::from(next_duration),
@@ -375,7 +420,7 @@ impl TcpListenerRunner {
 }
 
 pub struct TcpListener {
-    stream_rx: UnboundedReceiver<TcpStream>,
+    stream_rx: Receiver<TcpStream>,
 }
 
 impl TcpListener {
@@ -385,12 +430,13 @@ impl TcpListener {
         mtu: usize,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        options: TcpOptions,
     ) -> std::io::Result<(Runner, Self)> {
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
             VirtualDevice::new(stack_tx, mtu);
         let iface = Self::create_interface(&mut device)?;
 
-        let (stream_tx, stream_rx) = unbounded_channel();
+        let (stream_tx, stream_rx) = channel(tcp_rx.max_capacity());
 
         let runner = TcpListenerRunner::create(
             device,
@@ -402,6 +448,7 @@ impl TcpListener {
             HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
+            options,
         );
 
         Ok((runner, Self { stream_rx }))
@@ -462,6 +509,7 @@ pub struct TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         let mut control = self.control.lock();
+        control.detached = Some(Instant::now());
 
         if matches!(control.recv_state, TcpSocketState::Normal) {
             control.recv_state = TcpSocketState::Close;

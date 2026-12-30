@@ -428,6 +428,28 @@ fn terminal_binding_and_end_reasons_require_current_peers() {
 }
 
 #[test]
+fn egress_is_optional_and_requires_both_peers_even_at_the_same_version() {
+    for current in [IpcOffer::CURRENT, IpcOffer::MIHOMO, IpcOffer::ATRUST] {
+        let prior = IpcOffer {
+            supported: current.supported & !PHYSICAL_EGRESS,
+            ..current
+        };
+        for (a, b) in [(prior, current), (current, prior)] {
+            let ipc = a.negotiate(b).unwrap().session(session());
+            assert_eq!(ipc.version(), VERSION);
+            assert!(!ipc.physical_egress());
+        }
+        assert!(
+            current
+                .negotiate(current)
+                .unwrap()
+                .session(session())
+                .physical_egress()
+        );
+    }
+}
+
+#[test]
 fn highest_common_version_and_only_mutually_supported_features() {
     let host = IpcOffer::CURRENT;
     let extra = 1 << 63;

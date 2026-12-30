@@ -1,0 +1,17 @@
+[package]
+name = "pagalink-tun-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pagalink-core.workspace = true
+pagalink-tun-core.workspace = true
+pagalink-tun-protocol.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os="android")'.dependencies]
+pagalink-tun-fd = {path="../tun-fd"}
+libc = "0.2"

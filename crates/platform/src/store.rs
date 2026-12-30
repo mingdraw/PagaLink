@@ -24,6 +24,7 @@ const BINDINGS_VERSION: i64 = 12;
 const POLICY_VERSION: i64 = 13;
 const EXTENDED_POLICY_VERSION: i64 = 14;
 const CLASH_CACHE_VERSION: i64 = 15;
+pub(crate) const WRAPPED_VERSION: i64 = 16;
 
 // Keep the target in the profile's existing row, outside of the login
 // profile sent to the session process. Older rows have no opt-in.
@@ -106,17 +107,14 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        {
-            Self::open_using(dir, |path| {
-                Ok(Arc::new(crate::sealed::SharedVault::open(
-                    path,
-                    Arc::new(SystemVault),
-                )?))
-            })
-        }
-        #[cfg(not(target_os = "macos"))]
-        Self::with_vault(dir, Arc::new(SystemVault))
+        Self::with_wrapping_key(dir, Arc::new(SystemVault))
+    }
+    /// The OS vault only sees the per-database wrapping key (and legacy keys
+    /// during migration). Passwords and session envelopes remain independent.
+    pub fn with_wrapping_key(dir: &Path, vault: Arc<dyn Vault>) -> Result<Self> {
+        Self::open_using(dir, |path| {
+            Ok(Arc::new(crate::sealed::SharedVault::open(path, vault)?))
+        })
     }
     pub fn with_vault(dir: &Path, vault: Arc<dyn Vault>) -> Result<Self> {
         Self::open_using(dir, |_| Ok(vault))
@@ -147,6 +145,12 @@ impl Store {
         drop(private_file(&path)?);
         let mut db = Connection::open(&path).map_err(store_error)?;
         migrate(&mut db)?;
+        let journal: String = db
+            .query_one("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(store_error)?;
+        if !journal.eq_ignore_ascii_case("wal") {
+            return Err(Fault::Storage);
+        }
         let vault = create(&path)?;
         let references = |sql: &str| -> Result<Passwords> {
             let mut refs = HashMap::new();
@@ -466,7 +470,7 @@ impl Store {
         let current_version = tx
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .map_err(store_error)?;
-        if current_version > CLASH_CACHE_VERSION {
+        if current_version > WRAPPED_VERSION {
             return Err(Fault::NewerDatabase);
         }
         // total_changes covers writes through this connection; data_version
@@ -552,7 +556,9 @@ impl Store {
             Self::publish_policy(&tx, id, policy)?;
         }
         // Prevent older versions from silently dropping security-sensitive options.
-        let version = if tx
+        let version = if current_version == WRAPPED_VERSION {
+            WRAPPED_VERSION
+        } else if tx
             .query_row("SELECT EXISTS(SELECT 1 FROM clash_runtime)", [], |row| {
                 row.get::<_, bool>(0)
             })
@@ -907,7 +913,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
     let version = db
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .map_err(store_error)?;
-    if version > CLASH_CACHE_VERSION {
+    if version > WRAPPED_VERSION {
         return Err(Fault::NewerDatabase);
     }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")
@@ -1338,7 +1344,7 @@ mod tests {
         assert_eq!(db.save_shared(&cfg), Err(Fault::Stale));
         assert!(db.load().unwrap().rules.is_empty());
         other
-            .pragma_update(None, "user_version", CLASH_CACHE_VERSION + 1)
+            .pragma_update(None, "user_version", WRAPPED_VERSION + 1)
             .unwrap();
         assert_eq!(db.save_shared(&cfg), Err(Fault::NewerDatabase));
     }

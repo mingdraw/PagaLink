@@ -35,7 +35,7 @@ mod plugins;
 mod profiles;
 mod realm;
 mod routes;
-pub(crate) mod telemetry;
+pub(crate) use pagalink_app_core::telemetry;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -1088,7 +1088,11 @@ impl Dashboard {
         let view = self.client.view();
         let config = &view.config;
         match page {
-            Page::Plugins if !view.plugins.reading && view.plugins.read_at.is_none() => {
+            Page::Plugins
+                if view.capabilities.supports_plugin_upgrade
+                    && !view.plugins.reading
+                    && view.plugins.read_at.is_none() =>
+            {
                 self.send(Action::ReadPluginVersions);
             }
             Page::Edit(id) => {
@@ -1443,14 +1447,19 @@ impl Dashboard {
                 Page::Connections,
                 self.page == Page::Connections,
             ))
-            .child(nav_tab(
-                cx,
-                "blocks",
-                "blocks",
-                if compact { "插件" } else { "插件管理" },
-                Page::Plugins,
-                self.page == Page::Plugins,
-            ))
+            .when(
+                self.client.view().capabilities.supports_plugin_upgrade,
+                |tabs| {
+                    tabs.child(nav_tab(
+                        cx,
+                        "blocks",
+                        "blocks",
+                        if compact { "插件" } else { "插件管理" },
+                        Page::Plugins,
+                        self.page == Page::Plugins,
+                    ))
+                },
+            )
             .child(nav_tab(
                 cx,
                 "prefs",

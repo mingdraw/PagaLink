@@ -5,9 +5,9 @@ package main
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef int (*bind_callback)(int, const char *, int);
+typedef int (*bind_callback)(uintptr_t, const char *, int);
 typedef int (*lookup_callback)(const char *, uint8_t *, int);
-static int bind_socket(bind_callback fn, int fd, const char *address, int v6) {
+static int bind_socket(bind_callback fn, uintptr_t fd, const char *address, int v6) {
     return fn(fd, address, v6);
 }
 static int lookup_host(lookup_callback fn, const char *host, uint8_t *bytes, int count) {
@@ -47,7 +47,7 @@ func PLNetwork(bind C.bind_callback, resolve C.lookup_callback) {
 		addr := C.CString(address)
 		defer C.free(unsafe.Pointer(addr))
 		var status C.int
-		if err := c.Control(func(fd uintptr) { status = C.bind_socket(bind, C.int(fd), addr, v6) }); err != nil {
+		if err := c.Control(func(fd uintptr) { status = C.bind_socket(bind, C.uintptr_t(fd), addr, v6) }); err != nil {
 			return err
 		}
 		if status != 0 {

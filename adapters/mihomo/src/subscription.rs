@@ -149,6 +149,8 @@ impl Subscription {
             .map_err(|_| Fault::Certificate)?;
         let expected = self.site.clone();
         let builder = Client::builder()
+            .connector_layer(pagalink_transport::egress::GatewayLayer::default())
+            .dns_resolver(std::sync::Arc::new(pagalink_transport::egress::GatewayDns))
             .https_only(true)
             .no_proxy()
             .no_gzip()
@@ -168,23 +170,18 @@ impl Subscription {
         #[cfg(target_os = "macos")]
         let builder = {
             let site = self.site.clone();
-            let (ips, interface) = tokio::task::spawn_blocking(move || {
-                use pagalink_transport::egress::{control_addresses, interface};
+            let ips = tokio::task::spawn_blocking(move || {
+                use pagalink_transport::egress::control_addresses;
                 let mut ips = control_addresses(&site.to_string())?;
                 ips.retain(|a| !pagalink_transport::egress::virtual_ip(a.ip()));
-                Ok::<_, std::io::Error>((ips, interface(&site.host)?))
+                Ok::<_, std::io::Error>(ips)
             })
             .await
             .map_err(|_| Fault::ProcessLost)??;
             if ips.is_empty() {
                 return Err(Fault::GatewayConnect);
             }
-            let builder = builder.resolve_to_addrs(&self.site.host, &ips);
-            if let Some(device) = interface {
-                builder.interface(&device)
-            } else {
-                builder
-            }
+            builder.resolve_to_addrs(&self.site.host, &ips)
         };
         let client = builder.build().map_err(|_| Fault::GatewayTls)?;
         let mut response = client

@@ -1,4 +1,4 @@
-//! Runs exactly one profile on private inherited pipes. No arguments, no shared service.
+//! One profile per private transport, shared by desktop plugins and native hosts.
 #![forbid(unsafe_code)]
 #[cfg(test)]
 mod handshake_tests;
@@ -73,7 +73,7 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
     // The parent always supplies dedicated pipes. Register them directly with
     // the reactor so SSH-sized frames don't queue behind blocking gateway I/O.
     #[cfg(unix)]
-    let (mut stdin, mut stdout) = {
+    let (stdin, stdout) = {
         use std::os::fd::AsFd;
         use tokio::net::unix::pipe::{Receiver, Sender};
         (
@@ -82,13 +82,80 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
         )
     };
     #[cfg(not(unix))]
-    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let plugin = adapter.plugin();
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     let negotiate = match std::env::var_os(NEGOTIATION_ENV) {
         None => false,
         Some(v) if v == "1" => true,
         _ => return Err(Fault::PluginMismatch),
     };
+    serve_stream(adapter, stdin, stdout, negotiate, Some(parent_lost)).await
+}
+
+// This watchdog must only run in the disposable desktop child. A broken
+// mobile channel must never exit, park, or otherwise terminate the host.
+fn parent_lost() {
+    if std::thread::Builder::new()
+        .name("parent-lost".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(4));
+            std::process::exit(1);
+        })
+        .is_err()
+    {
+        std::process::exit(1);
+    }
+}
+
+/// Drive an adapter over a host-owned, bounded byte stream. This entry point
+/// does not read environment variables, use stdio or terminate the process.
+pub async fn serve_io(
+    adapter: &dyn Adapter,
+    reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    negotiate: bool,
+) -> Result<()> {
+    serve_stream(adapter, reader, writer, negotiate, None).await
+}
+
+/// Feature-selected adapter registry for native hosts. The desktop binaries
+/// still pass exactly one adapter to run and never depend on this registry.
+pub fn embedded(
+    protocol: Protocol,
+    channel: tokio::io::DuplexStream,
+) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+    let adapter = embedded_adapter(protocol).ok_or(Fault::Unsupported)?;
+    let (reader, writer) = tokio::io::split(channel);
+    Ok(serve_io(adapter, reader, writer, true))
+}
+
+pub fn embedded_adapter(protocol: Protocol) -> Option<&'static dyn Adapter> {
+    match protocol {
+        #[cfg(feature = "atrust")]
+        Protocol::ATrust => Some(&pagalink_atrust::ATrust),
+        #[cfg(feature = "easyconnect")]
+        Protocol::EasyConnect => Some(&pagalink_easyconnect::EasyConnect),
+        #[cfg(feature = "forticlient")]
+        Protocol::FortiClient => Some(&pagalink_forticlient::FortiClient),
+        #[cfg(feature = "anyconnect")]
+        Protocol::AnyConnect => Some(&pagalink_anyconnect::AnyConnect),
+        #[cfg(feature = "pagagateway")]
+        Protocol::PagaGateway => Some(&pagalink_pagagateway::PagaGateway),
+        #[cfg(feature = "demo")]
+        Protocol::DemoA | Protocol::DemoB => Some(&pagalink_fixtures::Demo),
+        // Mesh and Go runtimes assume process-local globals. They require
+        // their dedicated desktop plugins and are not advertised on mobile.
+        _ => None,
+    }
+}
+
+async fn serve_stream(
+    adapter: &dyn Adapter,
+    mut stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    mut stdout: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    negotiate: bool,
+    watchdog: Option<fn()>,
+) -> Result<()> {
+    let plugin = adapter.plugin();
     let ipc = timeout(
         Duration::from_secs(10),
         handshake(
@@ -214,19 +281,9 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
         return ipc.frame(reply)?.write(&mut stdout).await;
     }
     let inline = matches!(protocol, Protocol::ATrust | Protocol::PagaGateway);
-    let mut input = mux::inbox_with_failure(ipc, stdin, inline, || {
-        // Give normal logout and frame draining their 3 s + 500 ms budgets.
-        // If a protocol call has wedged the main thread and the parent can
-        // no longer reap us, the pipe reader provides the final deadline.
-        if std::thread::Builder::new()
-            .name("parent-lost".into())
-            .spawn(|| {
-                std::thread::sleep(Duration::from_secs(4));
-                std::process::exit(1);
-            })
-            .is_err()
-        {
-            std::process::exit(1);
+    let mut input = mux::inbox_with_failure(ipc, stdin, inline, move || {
+        if let Some(arm) = watchdog {
+            arm();
         }
     });
     let out = Outbox::start(ipc, stdout);
@@ -246,7 +303,7 @@ async fn serve(adapter: &dyn Adapter) -> Result<()> {
             let result = tokio::select! {
                 _=out.failed()=>Err(Fault::ProcessLost),
                 fault=tunnel.closed()=>Err(fault),
-                res=work(&tunnel,&mux,&mut input,protocol,save_session,ipc)=>res,
+                res=work(&tunnel,&mux,&mut input,protocol,save_session,ipc,watchdog.is_some())=>res,
             };
             mux.close();
             if let Err(err) = result
@@ -431,6 +488,7 @@ async fn work(
     protocol: Protocol,
     save_session: bool,
     ipc: IpcSession,
+    isolated: bool,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut last_material = None;
@@ -584,6 +642,9 @@ async fn work(
                     refresh_requested = true;
                 }
                 Message::Demo(action) if protocol.is_demo()=>{
+                    if !isolated && matches!(action, DemoAction::Exit | DemoAction::Stall) {
+                        return Err(Fault::ProcessLost);
+                    }
                     tunnel.demo(action)?;
                     refresh_requested=true;
                 }

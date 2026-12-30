@@ -1,0 +1,12 @@
+[package]
+name = "pagalink-network-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+pagalink-tun-windows = {path="../../crates/tun-windows",features=["service"]}
+
+[target.'cfg(target_os="linux")'.dependencies]
+pagalink-tun-linux = {path="../../crates/tun-linux",features=["service"]}

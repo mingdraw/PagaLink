@@ -1,5 +1,5 @@
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{ready, Context, Poll},
 };
@@ -14,7 +14,7 @@ use crate::{
     filter::{IpFilter, IpFilters},
     packet::{AnyIpPktFrame, IpPacket},
     runner::Runner,
-    tcp::TcpListener,
+    tcp::{TcpListener, TcpOptions},
     udp::UdpSocket,
 };
 
@@ -30,6 +30,7 @@ pub struct StackBuilder {
     // high-BDP hosts can raise it without recompiling.
     tcp_recv_buffer_size: u32,
     tcp_send_buffer_size: u32,
+    tcp_options: TcpOptions,
     mtu: usize,
     ip_filters: IpFilters<'static>,
 }
@@ -51,6 +52,7 @@ impl Default for StackBuilder {
             // `tcp_{recv,send}_buffer_size` for a high-BDP path.
             tcp_recv_buffer_size: 0x3FFF * 20,
             tcp_send_buffer_size: 0x3FFF * 20,
+            tcp_options: TcpOptions::default(),
             mtu: 1504, // 1500 for Ethernet + 4 for VLAN
             ip_filters: IpFilters::with_non_broadcast(),
         }
@@ -103,6 +105,25 @@ impl StackBuilder {
     /// `SocketBuffer` capacity). See [`Self::tcp_recv_buffer_size`].
     pub fn tcp_send_buffer_size(mut self, size: u32) -> Self {
         self.tcp_send_buffer_size = size;
+        self
+    }
+
+    /// A lease admitted before buffer allocation lives until both the stream
+    /// and the smoltcp socket are gone. Returning None discards this SYN.
+    pub fn tcp_admission<F, T>(mut self, reserve: F) -> Self
+    where
+        F: Fn(SocketAddr, SocketAddr) -> Option<T> + Send + Sync + 'static,
+        T: Send + Sync + 'static,
+    {
+        self.tcp_options.admit = Some(Box::new(move |src, dst| {
+            reserve(src, dst).map(|lease| Box::new(lease) as _)
+        }));
+        self
+    }
+
+    /// Cap the two async staging rings independently of the TCP windows.
+    pub fn tcp_stream_buffer_size(mut self, bytes: usize) -> Self {
+        self.tcp_options.staging = Some(bytes.max(1));
         self
     }
 
@@ -175,6 +196,7 @@ impl StackBuilder {
                 self.mtu,
                 self.tcp_recv_buffer_size,
                 self.tcp_send_buffer_size,
+                self.tcp_options,
             )?;
             (Some(tcp_runner), Some(tcp_listener))
         } else {

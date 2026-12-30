@@ -10,6 +10,42 @@ fn id() -> SessionId {
 }
 
 #[tokio::test]
+async fn tunnel_and_legacy_peers_cannot_race_past_identification() {
+    let engine = Engine::with_launcher(
+        &Settings::default(),
+        InProcessLauncher(|protocol: Protocol, mut stream: tokio::io::DuplexStream| {
+            Ok(async move {
+                let frame = Frame::read(&mut stream).await?;
+                let id = frame.session;
+                assert!(matches!(frame.accept(id)?, Message::Identify));
+                Frame::new(id, Message::Hello(protocol.plugin().info("1.0.0")))
+                    .write(&mut stream)
+                    .await?;
+                std::future::pending::<Result<()>>().await
+            })
+        }),
+    )
+    .unwrap();
+    let (legacy, _, ipc) = engine.launch(id(), Protocol::EasyConnect).await.unwrap();
+    assert!(!ipc.physical_egress());
+    assert!(engine.reserve_tunnel_egress().is_err());
+    drop(legacy);
+    let guard = engine.reserve_tunnel_egress().unwrap();
+    assert!(matches!(
+        engine.launch(id(), Protocol::EasyConnect).await,
+        Err(Fault::PluginCapability)
+    ));
+    let mut current = engine.launcher.launch(Protocol::EasyConnect).unwrap();
+    let ipc = IpcOffer::CURRENT
+        .negotiate(IpcOffer::CURRENT)
+        .unwrap()
+        .session(id());
+    engine.admit_plugin(&mut current, ipc).unwrap();
+    drop(guard);
+    assert!(engine.launch(id(), Protocol::EasyConnect).await.is_ok());
+}
+
+#[tokio::test]
 async fn legacy_and_extended_peers_choose_the_highest_common_version() {
     let spec = Protocol::Tailscale.plugin();
     for (offer, expected) in [

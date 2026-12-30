@@ -8,20 +8,9 @@ pub async fn secure_address(address: GatewayAddress) -> Result<GatewayAddress> {
     if address.scheme == Scheme::Https {
         return Ok(address);
     }
-    let builder = Client::builder();
-    #[cfg(target_os = "macos")]
-    let builder = {
-        let host = address.target.host.clone();
-        match tokio::task::spawn_blocking(move || pagalink_transport::egress::interface(&host))
-            .await
-            .map_err(|_| Fault::Gateway)?
-            .map_err(|_| Fault::Gateway)?
-        {
-            Some(name) => builder.interface(&name),
-            None => builder,
-        }
-    };
-    let client = builder
+    let client = Client::builder()
+        .connector_layer(pagalink_transport::egress::GatewayLayer::default())
+        .dns_resolver(std::sync::Arc::new(pagalink_transport::egress::GatewayDns))
         .no_proxy()
         .redirect(redirect::Policy::none())
         .retry(retry::never())

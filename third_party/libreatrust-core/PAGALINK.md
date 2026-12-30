@@ -1,5 +1,7 @@
 # PagaLink 对 libreatrust-core 的修改
 
+2026-12-29，PagaLink contributors 将登录、资源刷新和托管节点连接统一接入跨平台物理出口与解析策略。认证请求关闭库级自动重试，下载图形挑战时最多读取 512 KiB 加一个检测字节。TLS 名称和证书策略保持独立。
+
 上游为 [jsjtsty/libreatrust](https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1/crates/libreatrust-core) 的 `crates/libreatrust-core`，提交 `9719ec7622b8eefb39a89795cc93a79ebde525e1`，版本 0.3.6。保留上游仓库的 [AGPLv3 许可](LICENSE.txt) 和原作者权利。此版本由 PagaLink contributors 于 2026-12-26 修改，版本标记为 0.3.6-pagalink.1，不代表上游或网关厂商。
 
 - 将密码登录拆为读取配置和提交密码，沿用同一份会话、Cookie 和认证参数。适配器可以在提交前按网关返回的密码登录选项确定认证域。未选定域时保留原账号，选定后只追加一次相同的域后缀。登录选项的展示名称和跳转链接允许缺省。

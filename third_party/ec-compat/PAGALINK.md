@@ -1,5 +1,7 @@
 # PagaLink 的 ec-compat 运行库
 
+2026-12-29，PagaLink contributors 将 HTTPS 登录、资源请求、现代令牌和数据通道接入跨平台物理解析和套接字绑定。非 macOS 平台不保留跨网络变化的空闲 HTTPS 连接。证书、会话 Cookie 和隧道认证规则保持不变。
+
 上游为 [class-undefined/easy-connect 的 vendor/ec-compat](https://github.com/class-undefined/easy-connect/tree/fa6e74409ea9597bb32185a504b2b7c6a5d0a9ed/vendor/ec-compat)，固定提交 `fa6e74409ea9597bb32185a504b2b7c6a5d0a9ed`，版本 1.4.1。2026-12-23 由 PagaLink contributors 修改。
 
 仅保留认证、资源、数据面、会话状态、用户态网络栈及其必需模块。保留原 LICENSE、LICENSES、NOTICE.md、PROVENANCE.md 和 THIRD_PARTY_NOTICES.md。此目录仍按 GPL-3.0-only AND AGPL-3.0-only 提供。

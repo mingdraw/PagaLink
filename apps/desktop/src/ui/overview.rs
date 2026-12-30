@@ -1541,6 +1541,14 @@ impl Dashboard {
                     },
                 )),
             );
+        if v.capabilities.supports_socks && v.capabilities.supports_tunnel {
+            let alternate = if v.tunnel_primary() {
+                self.socks_card(v, c, cx)
+            } else {
+                self.tunnel_card(v, c, cx)
+            };
+            panel = panel.child(div().w_full().h(px(156.)).flex_none().child(alternate));
+        }
         panel = panel.child(self.update_card(v, c, cx)).child(prefs);
         const AUTO_COLLAPSE_THRESHOLD: usize = 3;
         let saved_profiles: Vec<_> = v
@@ -1586,11 +1594,7 @@ impl Dashboard {
                     }),
             )
             .child(subtitle(
-                if cfg!(target_os = "macos") {
-                    "各 VPN 的密码、订阅链接、访问令牌和设备身份独立加密，由系统钥匙串解锁。不会保存验证码或预授权密钥。"
-                } else {
-                    "按登录时的选择保存密码、访问令牌或会话。订阅链接和 Tailscale 设备身份自动保存。不会保存验证码或预授权密钥。"
-                },
+                "各 VPN 的密码、订阅链接、访问令牌和设备身份独立加密，由系统凭据库解锁。不会保存验证码或预授权密钥。",
                 c,
             ));
         if cred_count == 0 {

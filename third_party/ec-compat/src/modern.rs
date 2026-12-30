@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
 use std::fmt::{Debug, Formatter};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -729,10 +729,7 @@ pub fn parse_server_hello_session_id(records: &[u8]) -> Result<Zeroizing<Vec<u8>
 /// TCP keepalives keep common NAT/firewall state alive and turn a silently
 /// black-holed gateway into a socket error that the engine can reconnect from.
 pub(crate) fn connect_gateway_tcp(address: SocketAddr, timeout: Duration) -> Result<TcpStream> {
-    #[cfg(target_os = "macos")]
     let stream = pagalink_transport::egress::connect_gateway(address, timeout)?;
-    #[cfg(not(target_os = "macos"))]
-    let stream = TcpStream::connect_timeout(&address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
@@ -782,8 +779,8 @@ fn resolve_gateway(url: &Url) -> Result<(String, SocketAddr)> {
         .ok_or_else(|| Error("modern token endpoint has no host".into()))?
         .to_owned();
     let port = url.port_or_known_default().unwrap_or(443);
-    let address = (host.as_str(), port)
-        .to_socket_addrs()?
+    let address = pagalink_transport::egress::node_addresses(&format!("{host}:{port}"))?
+        .into_iter()
         .find(SocketAddr::is_ipv4)
         .ok_or_else(|| Error("modern token endpoint has no IPv4 address".into()))?;
     Ok((host, address))

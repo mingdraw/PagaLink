@@ -147,13 +147,10 @@ impl GatewaySession {
         jar: &Arc<reqwest::cookie::Jar>,
         _scope: Option<&str>,
     ) -> Result<Client> {
-        let builder = Client::builder();
-        #[cfg(target_os = "macos")]
-        let builder = match _scope {
-            Some(name) => builder.interface(name),
-            None => builder,
-        };
-        builder
+        Client::builder()
+            .connector_layer(pagalink_transport::egress::GatewayLayer::default())
+            .dns_resolver(Arc::new(pagalink_transport::egress::GatewayDns))
+            .pool_max_idle_per_host(if cfg!(target_os = "macos") { 1 } else { 0 })
             .use_preconfigured_tls(tls.clone())
             .timeout(Duration::from_secs(timeout))
             .connect_timeout(Duration::from_secs(timeout.min(8)))

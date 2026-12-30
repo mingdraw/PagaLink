@@ -5,6 +5,8 @@ mod release;
 
 pub use install::confirm_launch;
 pub use package::check_current_layout;
+use pagalink_app_core::update as api;
+pub use pagalink_app_core::update::{Command, Driver, Phase};
 pub use release::RELEASES;
 use release::{Check, Release};
 use std::{fs::File, sync::Arc};
@@ -13,60 +15,19 @@ use tokio::{sync::watch, task::JoinSet};
 type Result<T> = std::result::Result<T, &'static str>;
 pub const BUSY: &str = "请先断开 VPN，等待网关检查和网卡组件操作完成后再安装。";
 
-pub enum Command {
-    Startup,
-    Automatic(bool),
-    Check,
-    Dismiss,
-    Download(String),
-    Cancel,
-    Install(String),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Phase {
-    #[default]
-    Idle,
-    Checking,
-    Available,
-    Downloading(u8),
-    Ready,
-    Installing,
-    Restarting,
-}
-
-#[derive(Clone)]
-pub struct Status {
-    pub automatic: bool,
-    pub phase: Phase,
-    pub release: Option<Arc<Release>>,
-    pub prompt: bool,
-    pub message: &'static str,
-    pub error: bool,
-}
-
-impl Default for Status {
-    fn default() -> Self {
-        Self {
-            automatic: true,
-            phase: Phase::Idle,
-            release: None,
-            prompt: false,
-            message: "",
-            error: false,
-        }
-    }
-}
+type Status = api::Status<Release>;
 
 #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
-impl Status {
-    pub fn preview() -> Self {
-        Self {
-            phase: Phase::Available,
-            release: Some(Arc::new(release::preview())),
-            prompt: true,
-            ..Default::default()
-        }
+pub fn preview() -> api::Status {
+    let mut controller = Controller::new(true);
+    controller.finish(
+        Ok(Event::Checked(Check::Available(release::preview()))),
+        true,
+    );
+    api::Status {
+        phase: Phase::Available,
+        prompt: true,
+        ..controller.status()
     }
 }
 
@@ -79,6 +40,7 @@ pub enum Event {
 
 pub struct Controller {
     pub status: Status,
+    display: Option<Arc<api::Release>>,
     startup_checked: bool,
     automatic_check: bool,
     jobs: JoinSet<Result<Event>>,
@@ -90,6 +52,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(automatic: bool) -> Self {
         Self {
+            display: None,
             status: Status {
                 automatic,
                 ..Default::default()
@@ -121,8 +84,23 @@ impl Controller {
         self.phase(phase, message);
         self.status.error = true;
     }
+}
 
-    pub fn handle(&mut self, command: Command, can_install: bool) {
+impl Driver for Controller {
+    type Event = Result<Event>;
+
+    fn status(&self) -> api::Status {
+        api::Status {
+            automatic: self.status.automatic,
+            phase: self.status.phase,
+            release: self.display.clone(),
+            prompt: self.status.prompt,
+            message: self.status.message,
+            error: self.status.error,
+        }
+    }
+
+    fn handle(&mut self, command: Command, can_install: bool) {
         let phase = self.status.phase;
         match command {
             Command::Automatic(enabled) => {
@@ -148,6 +126,7 @@ impl Controller {
                     return;
                 }
                 self.automatic_check = startup;
+                self.display = None;
                 self.status.release = None;
                 self.phase(Phase::Checking, "正在检查 GitHub 正式版…");
                 self.jobs
@@ -194,7 +173,7 @@ impl Controller {
         }
     }
 
-    pub async fn next(&mut self) -> Result<Event> {
+    async fn next(&mut self) -> Result<Event> {
         if self.jobs.is_empty() {
             return std::future::pending().await;
         }
@@ -206,7 +185,7 @@ impl Controller {
     }
 
     /// Return true only when an explicitly confirmed, verified update can exit normally.
-    pub fn finish(&mut self, result: Result<Event>, can_install: bool) -> bool {
+    fn finish(&mut self, result: Result<Event>, can_install: bool) -> bool {
         match result {
             Err(message) => self.failed(message),
             Ok(Event::Checked(Check::Current)) => self.phase(Phase::Idle, "当前已是最新版本。"),
@@ -215,6 +194,11 @@ impl Controller {
             }
             Ok(Event::Checked(Check::Available(release))) => {
                 self.phase(Phase::Available, "");
+                self.display = Some(Arc::new(api::Release {
+                    tag: release.tag.clone(),
+                    notes: release.notes.clone(),
+                    size: release.size,
+                }));
                 self.status.release = Some(Arc::new(release));
                 self.status.prompt = self.automatic_check && self.status.automatic;
             }
@@ -233,7 +217,7 @@ impl Controller {
         false
     }
 
-    pub fn shutdown(&mut self) {
+    fn shutdown(&mut self) {
         self.jobs = JoinSet::new();
         self.archive = None;
         if let Some(handoff) = self.handoff.take()
@@ -268,7 +252,10 @@ mod tests {
         updater.handle(Command::Automatic(false), true);
         assert_eq!(updater.status.phase, Phase::Idle);
         assert!(updater.jobs.is_empty());
-        updater.status = Status::preview();
+        updater.finish(
+            Ok(Event::Checked(Check::Available(release::preview()))),
+            true,
+        );
         updater.handle(Command::Dismiss, true);
         assert!(!updater.status.prompt);
         updater.handle(Command::Download("v0.2.0".into()), true);
@@ -282,7 +269,10 @@ mod tests {
     #[test]
     fn only_matching_confirmed_download_can_prepare_and_never_with_active_sessions() {
         let mut updater = Controller::new(true);
-        updater.status = Status::preview();
+        updater.finish(
+            Ok(Event::Checked(Check::Available(release::preview()))),
+            true,
+        );
         updater.finish(Ok(Event::Downloaded(tempfile::tempfile().unwrap())), false);
         updater.handle(Command::Install("v0.1.1".into()), false);
         assert_eq!(updater.status.message, BUSY);

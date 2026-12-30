@@ -1,7 +1,10 @@
 //! A fresh child and handshake for every session generation and gateway probe.
 //! No PATH search, directory enumeration, profile-provided paths or fallback.
 use super::*;
-use std::{path::Path, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     process::{Child, Command},
@@ -11,6 +14,117 @@ const STARTUP: Duration = Duration::from_secs(8);
 
 #[cfg(test)]
 mod tests;
+
+/// Launching supplies only a fresh transport. All version, identity,
+/// capability and initialization checks happen in Engine on that transport.
+pub trait SessionLauncher: Send + Sync {
+    fn launch(&self, protocol: Protocol) -> Result<LaunchedSession>;
+}
+
+pub struct ProcessLauncher(pub(super) PathBuf);
+
+impl ProcessLauncher {
+    pub fn sibling() -> Result<Self> {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return Err(Fault::Unsupported);
+        }
+        Ok(Self(
+            std::env::current_exe()
+                .map_err(|_| Fault::MissingProcess)?
+                .parent()
+                .ok_or(Fault::MissingProcess)?
+                .to_owned(),
+        ))
+    }
+}
+
+impl SessionLauncher for ProcessLauncher {
+    fn launch(&self, protocol: Protocol) -> Result<LaunchedSession> {
+        let mut child = spawn(&self.0, protocol.plugin())?;
+        Ok(LaunchedSession {
+            stdin: Some(Box::new(child.stdin.take().ok_or(Fault::ProcessLost)?)),
+            stdout: Some(Box::new(child.stdout.take().ok_or(Fault::ProcessLost)?)),
+            execution: Execution::Child(Box::new(child)),
+            legacy_egress: None,
+        })
+    }
+}
+
+/// The embedding crate chooses its compiled adapters. No dependency from
+/// routing to vendor code, and never a fallback to a sibling executable.
+pub struct InProcessLauncher<F>(pub F);
+
+impl<F, T> SessionLauncher for InProcessLauncher<F>
+where
+    F: Fn(Protocol, tokio::io::DuplexStream) -> Result<T> + Send + Sync,
+    T: Future<Output = Result<()>> + Send + 'static,
+{
+    fn launch(&self, protocol: Protocol) -> Result<LaunchedSession> {
+        let (host, plugin) = tokio::io::duplex(64 * 1024);
+        let task = (self.0)(protocol, plugin)?;
+        let (rx, tx) = tokio::io::split(host);
+        Ok(LaunchedSession {
+            stdin: Some(Box::new(tx)),
+            stdout: Some(Box::new(rx)),
+            execution: Execution::Task(tokio::spawn(task)),
+            legacy_egress: None,
+        })
+    }
+}
+
+enum Execution {
+    Child(Box<Child>),
+    Task(tokio::task::JoinHandle<Result<()>>),
+}
+
+pub struct LaunchedSession {
+    pub(super) stdin: Option<Box<dyn AsyncWrite + Unpin + Send>>,
+    pub(super) stdout: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    execution: Execution,
+    // Released after the child/process handles. This includes gateway
+    // inspections and subscription previews, not only Ready sessions.
+    legacy_egress: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl LaunchedSession {
+    pub(super) fn id(&self) -> Option<u32> {
+        match &self.execution {
+            Execution::Child(child) => child.id(),
+            Execution::Task(_) => None,
+        }
+    }
+
+    pub(super) async fn wait(&mut self) -> Result<bool> {
+        match &mut self.execution {
+            Execution::Child(child) => Ok(child.wait().await?.success()),
+            Execution::Task(task) => Ok(task.await.is_ok_and(|r| r.is_ok())),
+        }
+    }
+
+    pub(super) async fn kill(&mut self) -> Result<()> {
+        match &mut self.execution {
+            Execution::Child(child) => {
+                child.kill().await?;
+            }
+            Execution::Task(task) => {
+                task.abort();
+                // A blocking adapter cannot be force-killed in the host.
+                let _ = timeout(Duration::from_millis(250), task).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LaunchedSession {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle detaches by default. Cancellation during
+        // identification, cache reads and gateway checks must abort instead.
+        if let Execution::Task(task) = &self.execution {
+            task.abort();
+        }
+    }
+}
 
 fn spawn(directory: &Path, spec: PluginSpec) -> Result<Child> {
     let binary = directory.join(spec.executable());
@@ -101,13 +215,39 @@ pub(super) async fn initialize(
 }
 
 impl Engine {
+    /// Hold until the platform driver has torn down routes and DNS. Excludes
+    /// old plugins atomically with negotiation in either startup order.
+    pub fn reserve_tunnel_egress(&self) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.egress_gate
+            .clone()
+            .try_write_owned()
+            .map_err(|_| Fault::PluginCapability)
+    }
+
+    fn admit_plugin(&self, child: &mut LaunchedSession, ipc: IpcSession) -> Result<()> {
+        if !ipc.physical_egress() {
+            let lease = self
+                .egress_gate
+                .clone()
+                .try_read_owned()
+                .map_err(|_| Fault::PluginCapability)?;
+            // The OS may still be recovering after a service failure.
+            #[cfg(any(windows, target_os = "linux"))]
+            if pagalink_transport::egress::tunnel_active().unwrap_or(true) {
+                return Err(Fault::PluginCapability);
+            }
+            child.legacy_egress = Some(lease);
+        }
+        Ok(())
+    }
+
     pub(super) async fn launch(
         &self,
         id: SessionId,
         protocol: Protocol,
-    ) -> Result<(Child, PluginInfo, IpcSession)> {
+    ) -> Result<(LaunchedSession, PluginInfo, IpcSession)> {
         let spec = protocol.plugin();
-        let mut child = spawn(&self.plugin_dir, spec)?;
+        let mut child = self.launcher.launch(protocol)?;
         let handshake = identify(
             id,
             spec,
@@ -115,7 +255,13 @@ impl Engine {
             child.stdout.as_mut().ok_or(Fault::ProcessLost)?,
         );
         match timeout(STARTUP, handshake).await {
-            Ok(Ok((info, ipc))) => Ok((child, info, ipc)),
+            Ok(Ok((info, ipc))) => {
+                if let Err(error) = self.admit_plugin(&mut child, ipc) {
+                    let _ = child.kill().await;
+                    return Err(error);
+                }
+                Ok((child, info, ipc))
+            }
             failure => {
                 let _ = child.kill().await;
                 match failure {
@@ -178,12 +324,7 @@ impl Engine {
                 cache.push(part)?;
                 reply = ipc.read(&mut stdout).await?;
             }
-            if !child
-                .wait()
-                .await
-                .map_err(|_| Fault::ProcessLost)?
-                .success()
-            {
+            if !child.wait().await? {
                 return Err(Fault::ProcessLost);
             }
             match reply {
@@ -221,7 +362,7 @@ impl Engine {
         let finish = async {
             let stdin = child.stdin.as_mut().ok_or(Fault::ProcessLost)?;
             ipc.frame(Message::Stop)?.write(stdin).await?;
-            if !child.wait().await?.success() {
+            if !child.wait().await? {
                 return Err(Fault::PluginMismatch);
             }
             if protocol == Protocol::Mihomo

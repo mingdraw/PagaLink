@@ -337,15 +337,10 @@ impl AuthSession {
         };
         let base_url = Url::parse(&format!("https://{}", base_host))?;
         let jar = Arc::new(Jar::default());
-        let builder = Client::builder();
-        // PagaLink creates a new AuthSession on resource refresh. Its HTTPS
-        // connection must stay outside our own default packet tunnel.
-        #[cfg(target_os = "macos")]
-        let builder = match pagalink_transport::egress::interface(&config.server_host)? {
-            Some(name) => builder.interface(&name),
-            None => builder,
-        };
-        let client = builder
+        let client = Client::builder()
+            .connector_layer(pagalink_transport::egress::GatewayLayer::default())
+            .dns_resolver(Arc::new(pagalink_transport::egress::GatewayDns))
+            .retry(reqwest::retry::never())
             .cookie_provider(jar.clone())
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
@@ -1518,6 +1513,7 @@ impl AuthSession {
     }
 
     fn fetch_captcha(&mut self) -> AtrResult<Vec<u8>> {
+        use std::io::Read;
         let mut url = self.base_url.join("/passport/v1/public/checkCode")?;
         {
             let mut qp = url.query_pairs_mut();
@@ -1526,15 +1522,18 @@ impl AuthSession {
             }
             qp.append_pair("rnd", &self.millis().to_string());
         }
-        let mut resp = self
+        let resp = self
             .client
             .get(url)
             .header("User-Agent", &self.config.user_agent)
             .header("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
             .send()?;
         self.capture_cookies(&resp)?;
+        const LIMIT: u64 = 512 * 1024;
         let mut buf = Vec::new();
-        resp.copy_to(&mut buf)?;
+        if resp.take(LIMIT + 1).read_to_end(&mut buf)? as u64 > LIMIT {
+            return Err(AtrError::Http(HttpFailure::PasswordResponse));
+        }
         Ok(buf)
     }
 

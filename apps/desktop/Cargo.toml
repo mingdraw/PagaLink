@@ -6,9 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-visual-check = ["gpui-kit/test-support"]
+visual-check = ["gpui-kit/test-support", "pagalink-app-core/visual-check"]
 
 [dependencies]
+pagalink-app-core.workspace = true
 pagalink-contracts.workspace = true
 pagalink-core.workspace = true
 pagalink-platform.workspace = true
@@ -48,6 +49,7 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+pagalink-app-core = { workspace = true, features = ["test-support"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

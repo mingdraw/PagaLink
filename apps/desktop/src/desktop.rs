@@ -185,7 +185,7 @@ fn render_demo(
     // command receiver, access to the user's store or ability to log in.
     let detached = |cfg| Client::for_test(cfg).0;
     let update = detached(Settings::default());
-    update.test_update(crate::update::Status::preview());
+    update.test_update(crate::update::preview());
     capture("update-banner", Page::Home, Some(update));
     capture("update", Page::Preferences, None);
     capture("welcome", Page::Home, Some(detached(Settings::default())));
@@ -709,6 +709,51 @@ fn render_demo(
     let offline = detached(offline_config);
     capture("offline-routes", Page::Details(id), Some(offline));
     capture("add-route", Page::Rule(id), None);
+    // Exercise the two-entry desktop layout with synthetic capabilities,
+    // without installing services or ever opening a real listener.
+    let portable = |enabled, service, status| {
+        let mut cfg = config.clone();
+        cfg.tunnel_enabled = enabled;
+        cfg.tunnel_all = matches!(status, pagalink_tun::Status::Fallback(_));
+        let client = detached(cfg);
+        client.test_capabilities(pagalink_app_core::Capabilities {
+            supports_socks: true,
+            supports_tunnel: true,
+            supports_service_install: true,
+            supports_plugin_upgrade: true,
+        });
+        client.test_service(service);
+        client.test_tunnel(status);
+        client
+    };
+    {
+        use pagalink_tun::{ServiceState, Status};
+        let inactive = portable(false, ServiceState::Missing, Status::Off);
+        capture("portable-socks", Page::Home, Some(inactive));
+        capture("portable-install", Page::Preferences, None);
+        capture(
+            "portable-signature",
+            Page::Preferences,
+            Some(portable(false, ServiceState::UntrustedPackage, Status::Off)),
+        );
+        capture(
+            "portable-dns",
+            Page::Preferences,
+            Some(portable(false, ServiceState::UnsupportedDns, Status::Off)),
+        );
+        let active = portable(true, ServiceState::Ready, Status::Running);
+        capture("portable-tunnel", Page::Home, Some(active));
+        capture("portable-proxy", Page::Preferences, None);
+        capture(
+            "portable-fallback",
+            Page::Home,
+            Some(portable(
+                true,
+                ServiceState::Ready,
+                Status::Fallback("全部流量检查失败，已恢复仅 VPN 流量"),
+            )),
+        );
+    }
     let shared = config
         .entries
         .iter_mut()
@@ -739,7 +784,7 @@ fn render_demo(
         let mut cfg = config.clone();
         cfg.appearance = appearance;
         cfg.profiles[0].auto_connect = true;
-        cfg.tunnel_enabled = cfg!(target_os = "macos");
+        cfg.tunnel_enabled = view.capabilities.supports_tunnel;
         let second = view.config.profiles[1].id;
         let mut easy = easy_config.profiles[0].clone();
         easy.id = second;
@@ -756,7 +801,7 @@ fn render_demo(
         }
         let client = detached(cfg);
         client.test_plugins(view.plugins.clone());
-        if cfg!(target_os = "macos") {
+        if view.capabilities.supports_tunnel {
             client.test_tunnel(pagalink_tun::Status::Running);
         }
         let route = |addr: &str, first, last, channel| Resource {
@@ -1165,13 +1210,7 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
 }
 
 #[cfg(test)]
-pub fn demo(cfg: &mut Settings) -> [pagalink_contracts::Uuid; 2] {
-    let profiles = [Profile::demo(false), Profile::demo(true)];
-    let ids = [profiles[0].id, profiles[1].id];
-    cfg.profiles.extend(profiles);
-    crate::backend::prepare_entries(cfg);
-    ids
-}
+pub use pagalink_app_core::demo;
 
 // The packaged acceptance scripts opt in twice. Neither a stale environment
 // variable nor a command-line argument alone may replace a user's profiles.
@@ -1272,7 +1311,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
     if let Some(count) = smoke {
         let mut settings = Settings::default();
         // The temporary store never starts the privileged system tunnel.
-        if !cfg!(target_os = "macos") && count > 0 {
+        if pagalink_app_core::Capabilities::native().supports_socks && count > 0 {
             settings
                 .entries
                 .push(Entry::socks(None, pagalink_core::DEFAULT_UNIFIED_PORT));
@@ -1286,7 +1325,8 @@ pub fn run() -> pagalink_contracts::Result<()> {
         }
         store.save(&settings)?;
     }
-    let mut backend = Backend::start(store, temp, &dir)?;
+    let updater = crate::update::Controller::new(store.check_updates_on_startup()?);
+    let mut backend = Backend::with_updater(store, temp, &dir, updater)?;
     let client = backend.client.clone();
     if smoke.is_some() {
         for profile in &client.view().config.profiles {
@@ -1466,7 +1506,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         return true;
                     }
                     if !reported && let Some(count) = smoke
-                        && tray_ok && main_window.get().is_some() && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0)
+                        && tray_ok && main_window.get().is_some() && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0)
                         && view.sessions.len() == count && view.ports.is_empty()
                         && view.sessions.values().all(|s|s.phase == pagalink_contracts::Phase::Ready) {
                         reported = true;
@@ -1548,7 +1588,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         if ready == count && verified || start.elapsed() > Duration::from_secs(12) {
                             checked = tray_ok && ready == count && view.ports.is_empty()
                                 && verified
-                                && view.socks.len() == usize::from(!cfg!(target_os = "macos") && count > 0) && main_window.get().is_some()
+                                && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0) && main_window.get().is_some()
                                 && (!verify_reopen || (reopened && live_before.iter().all(|(key, pid)|
                                     view.sessions.get(&key.profile).is_some_and(|s| s.id == *key && s.pid == *pid))));
                             if checked && verify_reopen {

@@ -61,24 +61,22 @@ unsafe extern "C" {
     fn PLStop();
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
+mod network {
     use super::*;
     use pagalink_transport::egress;
     use std::{
         ffi::CStr,
         net::{IpAddr, SocketAddr},
-        os::fd::BorrowedFd,
         sync::Once,
     };
     unsafe extern "C" {
         fn PLNetwork(
-            bind: extern "C" fn(c_int, *const c_char, c_int) -> c_int,
+            bind: extern "C" fn(usize, *const c_char, c_int) -> c_int,
             lookup: extern "C" fn(*const c_char, *mut u8, c_int) -> c_int,
         );
     }
 
-    extern "C" fn bind(fd: c_int, address: *const c_char, v6: c_int) -> c_int {
+    extern "C" fn bind(fd: usize, address: *const c_char, v6: c_int) -> c_int {
         // SAFETY: Go passes a fresh C string and borrows the live descriptor
         // inside syscall.RawConn.Control. Never close or retain either one.
         let addr = unsafe { CStr::from_ptr(address) }
@@ -95,7 +93,10 @@ mod mac {
         if egress::virtual_ip(addr.ip()) {
             return -1;
         }
-        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        #[cfg(unix)]
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd as _) };
+        #[cfg(windows)]
+        let borrowed = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(fd as _) };
         let socket = socket2::SockRef::from(&borrowed);
         if egress::bind_underlay(&socket, addr).is_ok() {
             0
@@ -188,8 +189,7 @@ pub async fn load(
 ) -> Result<Publication> {
     spawn_blocking(move || {
         start_runtime();
-        #[cfg(target_os = "macos")]
-        mac::setup();
+        network::setup();
         let home =
             CString::new(dir.path().to_str().ok_or(Fault::Storage)?).map_err(|_| Fault::Storage)?;
         let mut out = Zeroizing::new(vec![0u8; 4 * 1024 * 1024]);

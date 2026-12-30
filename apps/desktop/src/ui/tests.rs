@@ -2385,9 +2385,9 @@ fn http_origin_round_trips_without_adding_an_explicit_default_port(cx: &mut Test
 
 #[gpui_kit::test]
 fn update_prompt_download_and_restart_are_separate_actions(cx: &mut TestAppContext) {
-    use crate::update::{Command, Phase as UpdatePhase, Status};
+    use crate::update::{Command, Phase as UpdatePhase};
     mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
-        let mut status = Status::preview();
+        let mut status = crate::update::preview();
         client.test_update(status.clone());
         w.render_frame(cx);
         w.click("view-update", cx);
@@ -2507,9 +2507,9 @@ fn appearance_resolution_matches_mode_and_system_setting() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[gpui_kit::test]
-fn mac_service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppContext) {
+fn service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppContext) {
     use pagalink_tun::{ServiceAction, ServiceState};
     for (state, button, label, action) in [
         (
@@ -2536,10 +2536,31 @@ fn mac_service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAp
             "重新检查",
             ServiceAction::Check,
         ),
+        (
+            ServiceState::UntrustedPackage,
+            "inspect-service",
+            "重新检查",
+            ServiceAction::Check,
+        ),
+        (
+            ServiceState::UnsupportedDns,
+            "remove-service",
+            "卸载组件",
+            ServiceAction::Remove,
+        ),
+        (
+            ServiceState::UnsupportedDns,
+            "inspect-service",
+            "重新检查",
+            ServiceAction::Check,
+        ),
     ] {
         mount(cx, 860., 600., Settings::default(), |w, client, rx, cx| {
             client.test_service(state);
             w.render_frame(cx);
+            if client.view().capabilities.supports_socks {
+                w.click("open-tunnel", cx);
+            }
             assert_eq!(
                 w.try_find("toggle-tunnel").is_some(),
                 state == ServiceState::Ready
@@ -2550,6 +2571,71 @@ fn mac_service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAp
             assert!(matches!(rx.try_recv(),Ok(Action::TunnelService(op)) if op==action));
             assert!(!client.view().config.tunnel_enabled);
         });
+    }
+}
+
+#[gpui_kit::test]
+fn tunnel_and_loopback_proxy_are_independent_and_reachable_on_both_layouts(
+    cx: &mut TestAppContext,
+) {
+    use pagalink_tun::{ServiceState, Status};
+    for (width, height) in [(860., 600.), (1080., 725.)] {
+        mount(
+            cx,
+            width,
+            height,
+            Settings::default(),
+            |w, client, rx, cx| {
+                client.test_capabilities(pagalink_app_core::Capabilities {
+                    supports_socks: true,
+                    supports_tunnel: true,
+                    supports_service_install: true,
+                    supports_plugin_upgrade: true,
+                });
+                client.test_service(ServiceState::Missing);
+                w.render_frame(cx);
+                let entry = client
+                    .view()
+                    .config
+                    .entries
+                    .iter()
+                    .find(|e| e.kind.profile().is_none())
+                    .unwrap()
+                    .id;
+                let toggle = SharedString::from(format!("switch-{entry}"));
+                assert_eq!(w.find(toggle.clone()).label(), Some("启用"));
+                w.click("open-tunnel", cx);
+                assert!(w.find("install-service").visible());
+                assert!(w.try_find("toggle-tunnel").is_none());
+                client.test_service(ServiceState::Ready);
+                w.render_frame(cx);
+                assert!(rx.try_recv().is_err());
+                w.click("toggle-tunnel", cx);
+                apply(client, &rx, w, cx);
+                assert!(client.view().config.tunnel_enabled);
+                assert!(!client.view().config.entries[0].enabled);
+                client.test_tunnel(Status::Running);
+                w.render_frame(cx);
+                assert_eq!(w.find("toggle-tunnel").label(), Some("停用"));
+                w.click("open-socks", cx);
+                assert!(w.find(toggle.clone()).visible());
+                w.click(toggle.clone(), cx);
+                apply(client, &rx, w, cx);
+                assert!(
+                    client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
+                );
+                w.click("layout-dashboard", cx);
+                w.click("toggle-tunnel", cx);
+                apply(client, &rx, w, cx);
+                client.test_tunnel(Status::Off);
+                w.render_frame(cx);
+                assert_eq!(w.find(toggle.clone()).label(), Some("停用"));
+                assert!(
+                    !client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
+                );
+                assert!(rx.try_recv().is_err());
+            },
+        );
     }
 }
 

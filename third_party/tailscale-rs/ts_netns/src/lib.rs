@@ -46,7 +46,7 @@ pub fn set_control_endpoint(host: &str, port: u16) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn is_control(host: &str, port: u16) -> bool {
     CONTROL.get().is_some_and(|(name, service)| *service == port && name.eq_ignore_ascii_case(host))
 }
@@ -128,10 +128,8 @@ pub mod test_hooks {
 /// `net/netns/netns_darwin.go:44-46`), because binding a loopback socket to an
 /// external interface breaks localhost delivery on macOS and is unnecessary on Linux.
 ///
-/// - **Linux**: sets `SO_MARK = LINUX_BYPASS_MARK` (`0x80000`). If the process
-///   lacks permission (`EPERM`/`EACCES` or non-root `geteuid() != 0`), the error
-///   is ignored so unprivileged / netstack-mode callers keep working
-///   (Go `net/netns/netns_linux.go:75-81,108-112`).
+/// - **Linux**: pin the original source before capture can start. An active
+///   PagaLink device also requires a verified policy rule.
 /// - **macOS**: binds to the interface of the unscoped `/0` default route via
 ///   `IP_BOUND_IF` (v4) or `IPV6_BOUND_IF` (v6). The TUN's own exit-node routes are
 ///   `/1` halves, so they never count as the default. The routing table is read again
@@ -148,12 +146,15 @@ pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result
     #[cfg(any(test, feature = "test-util"))]
     test_hooks::run(addr)?;
 
-    if (!cfg!(any(target_os = "macos", windows)) && !is_enabled()) || addr.ip().is_loopback() {
+    if (!cfg!(any(target_os = "macos", target_os = "linux", windows)) && !is_enabled()) || addr.ip().is_loopback() {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        linux::apply_bypass_mark(sock)
+        if is_enabled() && sock.r#type()? != Type::DGRAM && !pagalink_underlay::tunnel_active()? {
+            linux::apply_bypass_mark(sock)?;
+        }
+        pagalink_transport::egress::bind_underlay(sock, addr)
     }
     #[cfg(target_os = "macos")]
     {
@@ -161,7 +162,11 @@ pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result
     }
     #[cfg(windows)]
     {
-        windows::bind_to_default_interface(sock, addr)
+        if sock.r#type()? == Type::DGRAM {
+            pagalink_transport::egress::bind_underlay(sock, addr)
+        } else {
+            windows::bind_to_default_interface(sock, addr)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -218,7 +223,7 @@ pub async fn connect_tcp_host_where(
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos",target_os = "linux"))]
     let addrs = {
         let address = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
@@ -241,9 +246,11 @@ pub async fn connect_tcp_host_where(
         tokio::task::spawn_blocking(move || windows::control_addresses(&host, port))
             .await.map_err(io::Error::other)??
     } else {
-        tokio::net::lookup_host((host, port)).await?.collect::<Vec<_>>()
+        let address = format!("{host}:{port}");
+        tokio::task::spawn_blocking(move || pagalink_transport::egress::node_addresses(&address))
+            .await.map_err(io::Error::other)??
     }.into_iter();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let addrs = tokio::net::lookup_host((host, port)).await?;
     let mut last_err = None;
     for addr in addrs.filter(wanted) {

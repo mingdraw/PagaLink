@@ -76,6 +76,10 @@ required-features = ["atrust", "easyconnect", "forticlient", "anyconnect", "tail
 name = "soak"
 required-features = ["demo"]
 
+[[example]]
+name = "mobile-memory"
+required-features = ["demo"]
+
 [dependencies]
 pagalink-contracts.workspace = true
 pagalink-gateway-tls.workspace = true
@@ -103,6 +107,7 @@ ts_netcheck = { package = "geiserx_ts_netcheck", version = "=0.70.0" }
 tailscale.workspace = true
 ts_tls_util.workspace = true
 pagalink-core = { workspace = true, features = ["integration-tests"] }
+pagalink-tun-core.workspace = true
 rcgen = "0.14"
 rsa = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -1,0 +1,25 @@
+[package]
+name = "pagalink-tun-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+client = ["dep:pagalink-tun-core","dep:pagalink-core","dep:pagalink-tun-fd"]
+service = ["dep:ipnet","dep:pagalink-underlay","dep:netlink-packet-core","dep:netlink-packet-route","dep:zbus","dep:serde_json","dep:uuid"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pagalink-tun-protocol.workspace = true
+pagalink-core = {workspace=true,optional=true}
+pagalink-tun-core = {workspace=true,optional=true}
+pagalink-tun-fd = {path="../tun-fd",optional=true}
+pagalink-underlay = {workspace=true,optional=true}
+ipnet = {workspace=true,optional=true}
+netlink-packet-core = {version="0.9", optional=true}
+netlink-packet-route = {version="0.34", optional=true}
+zbus = {version="5.19", optional=true}
+serde_json = {workspace=true,optional=true}
+uuid = {workspace=true,optional=true}
+nix = {version="0.31",features=["fs","socket","uio","net","user"]}
+tokio.workspace = true

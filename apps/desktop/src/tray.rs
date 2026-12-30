@@ -154,6 +154,8 @@ enum Command {
     Stop(SessionId),
     #[cfg(any(target_os = "linux", test))]
     ToggleSocks(Uuid, u64),
+    #[cfg(target_os = "linux")]
+    ToggleTunnel(u64),
     StopAll,
     Exit,
 }
@@ -193,6 +195,8 @@ struct MenuState {
     conflicts: usize,
     #[cfg(any(target_os = "linux", test))]
     socks: Option<(Uuid, u16, bool)>,
+    #[cfg(target_os = "linux")]
+    tunnel: Option<bool>,
     vpns: Vec<Vpn>,
 }
 
@@ -210,7 +214,7 @@ impl MenuState {
                 .filter(|item| item.selected.is_none())
                 .count(),
             #[cfg(any(target_os = "linux", test))]
-            socks: if cfg!(target_os = "macos") {
+            socks: if !view.capabilities.supports_socks {
                 None
             } else {
                 view.config
@@ -219,6 +223,11 @@ impl MenuState {
                     .find(|e| e.kind.profile().is_none())
                     .map(|e| (e.id, e.port, e.enabled))
             },
+            #[cfg(target_os = "linux")]
+            tunnel: (view.capabilities.supports_tunnel
+                && (view.service == pagalink_tun::ServiceState::Ready
+                    || view.config.tunnel_enabled))
+                .then_some(view.config.tunnel_enabled),
             vpns: view
                 .config
                 .profiles
@@ -344,6 +353,19 @@ fn dispatch(
                     if client.send(Action::Save(version, cfg)).is_err() {
                         *show = Some(Destination::Main);
                     }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::ToggleTunnel(version) => {
+            if view.version == version
+                && view.capabilities.supports_tunnel
+                && (view.config.tunnel_enabled || view.service == pagalink_tun::ServiceState::Ready)
+            {
+                let mut cfg = view.copy_config();
+                cfg.tunnel_enabled = !cfg.tunnel_enabled;
+                if client.send(Action::Save(version, cfg)).is_err() {
+                    *show = Some(Destination::Main);
                 }
             }
         }

@@ -1,0 +1,31 @@
+[package]
+name = "pagalink-tun-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+client = ["dep:pagalink-tun-core","dep:pagalink-core"]
+service = ["dep:ipnet","dep:libloading","dep:uuid","dep:serde_json","dep:pagalink-underlay","dep:winreg"]
+
+[target.'cfg(windows)'.dependencies]
+pagalink-tun-protocol.workspace = true
+pagalink-core = {workspace=true,optional=true}
+pagalink-tun-core = {workspace=true,optional=true}
+pagalink-underlay = {workspace=true,optional=true}
+ipnet = {workspace=true,optional=true}
+libloading = {version="0.8",optional=true}
+uuid = {workspace=true,optional=true}
+serde_json = {workspace=true,optional=true}
+tokio.workspace = true
+windows-service = "=0.8.0"
+winreg = {version="0.56",optional=true}
+windows-sys = { version="0.61", features=[
+    "Win32_Foundation","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_Dns","Win32_Networking_WinSock","Win32_System_Pipes",
+    "Win32_System_Threading","Win32_System_RemoteDesktop","Win32_System_SystemInformation",
+    "Win32_System_Registry","Win32_Security","Win32_Security_Authorization",
+    "Win32_Security_WinTrust","Win32_Security_Cryptography","Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Storage_FileSystem",
+] }

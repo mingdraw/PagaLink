@@ -3,7 +3,14 @@ use if_addrs::Interface;
 use ipnet::Ipv4Net;
 use std::{collections::BTreeSet, net::IpAddr, num::NonZeroU32};
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct NetworkEvent {
+    pub sleeping: bool,
+    /// None selects native sampling. An explicit empty snapshot means offline.
+    pub network: Option<Network>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Network {
     links: BTreeSet<(Option<u32>, IpAddr)>,
     lan: BTreeSet<(Ipv4Net, NonZeroU32)>,
@@ -11,6 +18,27 @@ pub struct Network {
 }
 
 impl Network {
+    pub fn from_host(
+        has_link: bool,
+        interfaces: impl IntoIterator<Item = (Ipv4Net, NonZeroU32)>,
+    ) -> Self {
+        let lan = interfaces
+            .into_iter()
+            .filter(|(net, _)| {
+                has_link
+                    && net.prefix_len() > 0
+                    && !net.addr().is_loopback()
+                    && !net.addr().is_link_local()
+                    && !net.addr().is_multicast()
+            })
+            .map(|(net, id)| (net.trunc(), id))
+            .collect();
+        Self {
+            links: BTreeSet::new(),
+            lan,
+            has_link,
+        }
+    }
     pub fn read() -> Option<Self> {
         Some(Self::from_links(if_addrs::get_if_addrs().ok()?))
     }
@@ -22,14 +50,13 @@ impl Network {
             .filter(|link| link.is_oper_up() && !link.is_loopback() && !link.is_link_local())
             // Bringing up our own temporary interface must not invalidate
             // every authenticated session or cause a spurious login prompt.
-            .filter(|link| !cfg!(target_os = "macos") || !link.name.starts_with("utun")
-                || !matches!(link.ip(), IpAddr::V4(ip) if ip.octets()==[198,19,0,1])
+            .filter(|link| !matches!(link.ip(), IpAddr::V4(ip) if ip.octets()==[198,19,0,1])
                    && !matches!(link.ip(), IpAddr::V6(ip) if ip.segments()==[0xfd7a,0x7061,0x6761,0x6c69,0,0,0,1]))
         {
             links.insert((link.index, link.ip()));
             // Another VPN's utun can remain up while Wi-Fi is still waiting
             // for DHCP. Keep tracking it for changes, not as a wake signal.
-            has_link |= !cfg!(target_os = "macos") || pagalink_underlay::physical(&link);
+            has_link |= pagalink_underlay::physical(&link);
             if let Some(net) = pagalink_underlay::ipv4(&link)
                 && let Some(index) = link.index.and_then(NonZeroU32::new)
             {

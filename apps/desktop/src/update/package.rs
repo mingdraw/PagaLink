@@ -73,8 +73,12 @@ fn files(layout: Layout) -> HashMap<String, bool> {
         files.insert("Contents/MacOS/PagaLinkTunnel".into(), true);
         ("Contents/MacOS/", "")
     } else if layout == Layout::Windows {
+        files.insert("pagalink-network-service.exe".into(), true);
         ("", ".exe")
     } else {
+        files.insert("pagalink-network-service".into(), true);
+        files.insert("Resources/pagalink-network.service".into(), false);
+        files.insert("Resources/app.pagalink.network.policy".into(), false);
         files.insert("Resources/PagaLink.png".into(), false);
         ("", "")
     };

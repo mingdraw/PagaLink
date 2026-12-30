@@ -1,21 +1,141 @@
-//! macOS network selection for VPN gateways and their outer TLS nodes only.
+//! Physical network selection for VPN gateways and their outer TLS nodes only.
 //! This module is never used to dial a business target or resolve a VPN rule.
+#[cfg(target_os = "macos")]
 use crate::dns::packet;
+#[cfg(target_os = "macos")]
 use nix::net::if_::if_nametoindex;
-use socket2::{Domain, Socket, Type};
+use socket2::Socket;
+#[cfg(target_os = "macos")]
+use socket2::{Domain, Type};
 use std::{
     io::{self, ErrorKind},
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, SocketAddr},
     num::NonZeroU32,
+};
+#[cfg(target_os = "macos")]
+use std::{
+    net::{TcpStream, ToSocketAddrs, UdpSocket},
     process::Command,
     sync::Mutex,
     time::{Duration, Instant},
 };
+mod http;
+pub use http::{GatewayDns, GatewayLayer};
+#[cfg(any(windows, target_os = "linux"))]
+pub use pagalink_underlay::tunnel_active;
+pub mod mobile;
+#[cfg(not(target_os = "macos"))]
+mod portable;
+#[cfg(any(windows, target_os = "linux"))]
+pub use portable::physical_resolvers;
+#[cfg(not(target_os = "macos"))]
+pub use portable::{bind_underlay, connect_gateway, control_addresses, node_addresses};
+
+/// A gateway socket can outlive a later switch to full capture. Windows and
+/// Linux pin it before the initial connect, even with capture currently off.
+/// Lookup or bind failure is always final for that address.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum EgressPolicy {
+    System,
+    Physical(NonZeroU32),
+}
+
+impl EgressPolicy {
+    pub fn gateway(ip: IpAddr) -> io::Result<Self> {
+        if virtual_ip(ip) || ip.is_unspecified() || ip.is_multicast() || ip.to_canonical() != ip {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if ip.is_loopback() {
+            return Ok(Self::System);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match interface(&ip.to_string())? {
+                Some(name) => Ok(Self::Physical(index(&name)?)),
+                None => Ok(Self::System),
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            pagalink_underlay::outbound_index(ip).map(Self::Physical)
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            mobile::interface(ip.is_ipv6()).map(Self::Physical)
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "ios"
+        )))]
+        {
+            Ok(Self::System)
+        }
+    }
+    pub fn apply(self, socket: &Socket, v6: bool) -> io::Result<()> {
+        match self {
+            Self::System => Ok(()),
+            Self::Physical(index) => bind_interface(socket, v6, index),
+        }
+    }
+}
+
+pub fn bind_interface(socket: &Socket, v6: bool, index: NonZeroU32) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        bound(socket, v6, index)
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        pagalink_underlay::bind_interface(socket, v6, index)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        mobile::bind(socket, v6, index)
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
+        let _ = (socket, v6, index);
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+pub fn bind_gateway(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
+    EgressPolicy::gateway(addr.ip())?.apply(socket, addr.is_ipv6())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn outer_tcp_does_not_depend_on_capture_being_started_first() {
+    for target in ["192.0.2.7", "2001:db8::7"] {
+        // Route lookup only. A CI host may have no physical uplink at all.
+        assert!(!matches!(
+            EgressPolicy::gateway(target.parse().unwrap()),
+            Ok(EgressPolicy::System)
+        ));
+    }
+    assert_eq!(
+        EgressPolicy::gateway([127, 0, 0, 1].into()).unwrap(),
+        EgressPolicy::System
+    );
+    assert!(EgressPolicy::gateway([198, 19, 0, 77].into()).is_err());
+}
+#[cfg(target_os = "macos")]
 mod control;
+#[cfg(target_os = "macos")]
 pub use control::control_addresses;
 
 // A sample destination may be a VPN route. Use the unscoped default for
 // the outer tunnel, including when the gateway falls in a managed subnet.
+#[cfg(target_os = "macos")]
 pub fn default_name(table: &str) -> Option<&str> {
     table.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -31,12 +151,14 @@ pub fn default_name(table: &str) -> Option<&str> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn own_interface(name: &str, ip: IpAddr) -> bool {
     name.starts_with("utun")
         && (ip == IpAddr::from([198, 19, 0, 1])
             || matches!(ip, IpAddr::V6(v6) if v6.segments() == [0xfd7a,0x7061,0x6761,0x6c69,0,0,0,1]))
 }
 
+#[cfg(target_os = "macos")]
 fn output(command: &str, args: &[&str]) -> io::Result<String> {
     let result = Command::new(command).args(args).output()?;
     if !result.status.success() {
@@ -45,12 +167,14 @@ fn output(command: &str, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
+#[cfg(target_os = "macos")]
 struct CachedRoute {
     tunnel: String,
     interface: String,
     at: Instant,
 }
 
+#[cfg(target_os = "macos")]
 fn original(table: &str, tunnel: &str) -> io::Result<String> {
     default_name(table)
         .filter(|name| *name != tunnel && *name != "lo0")
@@ -58,10 +182,20 @@ fn original(table: &str, tunnel: &str) -> io::Result<String> {
         .ok_or(ErrorKind::NetworkUnreachable.into())
 }
 
+#[cfg(target_os = "macos")]
+static CACHE: Mutex<[Option<CachedRoute>; 2]> = Mutex::new([None, None]);
+
+pub fn invalidate() {
+    #[cfg(target_os = "macos")]
+    {
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn route(tunnel: &str, v6: bool) -> io::Result<String> {
     // A node can open many channels concurrently. Bound the lifetime of the
     // lookup, but always recheck that our own utun exists before consulting it.
-    static CACHE: Mutex<[Option<CachedRoute>; 2]> = Mutex::new([None, None]);
     let mut routes = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let slot = &mut routes[usize::from(v6)];
     if let Some(r) = slot
@@ -84,6 +218,7 @@ fn route(tunnel: &str, v6: bool) -> io::Result<String> {
     Ok(interface)
 }
 
+#[cfg(target_os = "macos")]
 fn tunnel_name() -> io::Result<Option<String>> {
     Ok(if_addrs::get_if_addrs()?
         .into_iter()
@@ -93,6 +228,7 @@ fn tunnel_name() -> io::Result<Option<String>> {
 
 /// Only return None if normal OS routing is appropriate. An active tunnel
 /// without a usable original route must never trigger an unbound retry.
+#[cfg(target_os = "macos")]
 pub fn interface(host: &str) -> io::Result<Option<String>> {
     let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
     if ip.is_some_and(|i| i.is_loopback())
@@ -113,10 +249,12 @@ pub fn interface(host: &str) -> io::Result<Option<String>> {
     .map(Some)
 }
 
+#[cfg(target_os = "macos")]
 fn index(name: &str) -> io::Result<NonZeroU32> {
     NonZeroU32::new(if_nametoindex(name)?).ok_or(ErrorKind::NetworkUnreachable.into())
 }
 
+#[cfg(target_os = "macos")]
 fn bound(socket: &Socket, v6: bool, device: NonZeroU32) -> io::Result<()> {
     if v6 {
         socket.bind_device_by_index_v6(Some(device))
@@ -127,10 +265,12 @@ fn bound(socket: &Socket, v6: bool, device: NonZeroU32) -> io::Result<()> {
 
 /// Persistent outer UDP and relay sockets can outlive activation of the
 /// desktop utun. Bind from the start, including in userspace device mode.
+#[cfg(target_os = "macos")]
 pub fn bind_underlay(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
     bind_underlay_with(socket, addr, control::physical_default)
 }
 
+#[cfg(target_os = "macos")]
 fn bind_underlay_with(
     socket: &Socket,
     addr: SocketAddr,
@@ -163,6 +303,7 @@ fn bind_underlay_with(
     bound(socket, addr.is_ipv6(), device)
 }
 
+#[cfg(target_os = "macos")]
 fn connect_on(addr: SocketAddr, timeout: Duration, name: &str) -> io::Result<TcpStream> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     bound(&socket, addr.is_ipv6(), index(name)?)?;
@@ -170,7 +311,11 @@ fn connect_on(addr: SocketAddr, timeout: Duration, name: &str) -> io::Result<Tcp
     Ok(socket.into())
 }
 
+#[cfg(target_os = "macos")]
 pub fn connect_gateway(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    if virtual_ip(addr.ip()) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     match interface(&addr.ip().to_string())? {
         Some(name) => connect_on(addr, timeout, &name),
         None => TcpStream::connect_timeout(&addr, timeout),
@@ -178,7 +323,7 @@ pub fn connect_gateway(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStr
 }
 
 pub fn virtual_ip(ip: IpAddr) -> bool {
-    matches!(ip,IpAddr::V4(a) if a.octets()[..2] == [198,19])
+    matches!(ip.to_canonical(),IpAddr::V4(a) if a.octets()[..2] == [198,19])
 }
 
 /// The supplemental macOS resolver can also receive e.g. the parent of a
@@ -254,6 +399,28 @@ pub fn resolvers(config: &str) -> Vec<Resolver> {
     result
 }
 impl Resolver {
+    pub fn physical(server: IpAddr, interface: NonZeroU32) -> io::Result<Self> {
+        if server.is_loopback()
+            || virtual_ip(server)
+            || server.is_unspecified()
+            || server.is_multicast()
+            || server.to_canonical() != server
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let mut server = SocketAddr::new(server, 53);
+        if let SocketAddr::V6(addr) = &mut server
+            && addr.ip().is_unicast_link_local()
+        {
+            addr.set_scope_id(interface.get());
+        }
+        Ok(Self {
+            domain: String::new(),
+            server,
+            interface: Some(interface),
+            order: 0,
+        })
+    }
     pub fn matches(&self, name: &str) -> bool {
         self.domain.is_empty()
             || self.domain == name
@@ -267,14 +434,13 @@ impl Resolver {
 // wildcard. The virtual A record only makes sense for tunneled business TCP.
 // Resolve that specific node on the original OS resolver, keeping TLS identity
 // and pin checks tied to the original host. Never use a public DNS fallback.
+#[cfg(target_os = "macos")]
 pub fn node_addresses(addr: &str) -> io::Result<Vec<SocketAddr>> {
     let addresses: Vec<_> = addr.to_socket_addrs()?.collect();
     if !addresses.iter().any(|a| virtual_ip(a.ip())) {
         return Ok(addresses);
     }
-    let Some(tunnel) = tunnel_name()? else {
-        return Ok(addresses);
-    };
+    let tunnel = tunnel_name()?.ok_or(ErrorKind::PermissionDenied)?;
     original_addresses(addr, addresses, |host, port| {
         let config = output("/usr/sbin/scutil", &["--dns"])?;
         let resolver = resolvers(&config)
@@ -285,6 +451,7 @@ pub fn node_addresses(addr: &str) -> io::Result<Vec<SocketAddr>> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn original_addresses(
     addr: &str,
     mut addresses: Vec<SocketAddr>,
@@ -303,6 +470,7 @@ fn original_addresses(
     lookup(&host, port)
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_node(
     host: &str,
     port: u16,
@@ -341,7 +509,7 @@ fn resolve_node(
     Ok(addresses)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::net::TcpListener;

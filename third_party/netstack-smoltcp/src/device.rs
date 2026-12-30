@@ -7,13 +7,13 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use tokio::sync::mpsc::{unbounded_channel, Permit, Sender, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, Permit, Receiver, Sender};
 
 use crate::packet::AnyIpPktFrame;
 
 pub(super) struct VirtualDevice {
     in_buf_avail: Arc<AtomicBool>,
-    in_buf: UnboundedReceiver<Vec<u8>>,
+    in_buf: Receiver<Vec<u8>>,
     out_buf: Sender<AnyIpPktFrame>,
     mtu: usize,
 }
@@ -22,9 +22,9 @@ impl VirtualDevice {
     pub(super) fn new(
         iface_egress_tx: Sender<AnyIpPktFrame>,
         mtu: usize,
-    ) -> (Self, UnboundedSender<Vec<u8>>, Arc<AtomicBool>) {
+    ) -> (Self, Sender<Vec<u8>>, Arc<AtomicBool>) {
         let iface_ingress_tx_avail = Arc::new(AtomicBool::new(false));
-        let (iface_ingress_tx, iface_ingress_rx) = unbounded_channel();
+        let (iface_ingress_tx, iface_ingress_rx) = channel(iface_egress_tx.max_capacity());
         (
             Self {
                 in_buf_avail: iface_ingress_tx_avail.clone(),
@@ -120,7 +120,11 @@ mod tests {
         out_tx.try_send(vec![0u8; 4]).unwrap();
 
         // Queue an in_buf packet and mark it available, as handle_packet would.
-        ingress_tx.send(b"payload".to_vec()).unwrap();
+        ingress_tx.try_send(b"payload".to_vec()).unwrap();
+        assert!(matches!(
+            ingress_tx.try_send(vec![0; 4]),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
         in_buf_avail.store(true, Ordering::Release);
 
         // out_buf is full: receive() must yield nothing this poll...

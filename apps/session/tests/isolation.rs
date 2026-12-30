@@ -47,6 +47,9 @@ impl Lab {
         Self::setup(false, Ingress::Unified).await
     }
     async fn setup(mfa: bool, ingress: Ingress) -> Self {
+        Self::launch(mfa, ingress, false).await
+    }
+    async fn launch(mfa: bool, ingress: Ingress, embedded: bool) -> Self {
         let _guard = LAB.lock().await;
         let mut profiles = vec![Profile::demo(false), Profile::demo(true)];
         let (a, b) = (profiles[0].id, profiles[1].id);
@@ -90,9 +93,17 @@ impl Lab {
             entries,
             ..Default::default()
         };
-        let engine = Engine::new(&cfg)
+        let engine = if embedded {
+            Engine::with_launcher(
+                &cfg,
+                pagalink_core::InProcessLauncher(pagalink_session::embedded),
+            )
             .unwrap()
-            .with_test_plugins(support::plugin_dir());
+        } else {
+            Engine::new(&cfg)
+                .unwrap()
+                .with_test_plugins(support::plugin_dir())
+        };
         drop(reserved);
         let mut entries = Entrances::default();
         entries.synchronize(&cfg, &engine).await.unwrap();
@@ -236,7 +247,15 @@ async fn closed(s: &mut TcpStream) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn t04_two_orders_each_100_requests_per_project() {
-    let lab = Lab::new(false).await;
+    check_markers(Lab::new(false).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn embedded_two_orders_400_same_address_and_half_close() {
+    check_markers(Lab::launch(false, Ingress::Mixed, true).await).await;
+}
+
+async fn check_markers(lab: Lab) {
     for order in [[lab.a, lab.b], [lab.b, lab.a]] {
         for id in order {
             lab.start(id).await;
@@ -540,6 +559,19 @@ async fn t14_virtual_dns_to_tunnel_and_failover_without_system_routes() {
 async fn t06_t07_one_sided_faults_revocation_and_crash_preserve_other_streams() {
     let lab = Lab::new(false).await;
     lab.both().await;
+    revoke_and_reconnect(lab).await;
+}
+
+#[tokio::test]
+async fn embedded_revocation_and_failed_task_leave_peer_and_host_running() {
+    let lab = Lab::launch(false, Ingress::Mixed, true).await;
+    let (a, b) = tokio::join!(lab.start(lab.a), lab.start(lab.b));
+    assert!(a.pid.is_none() && b.pid.is_none());
+    assert_eq!(a.plugin_version.unwrap().ipc, b.plugin_version.unwrap().ipc);
+    revoke_and_reconnect(lab).await;
+}
+
+async fn revoke_and_reconnect(lab: Lab) {
     let mut b = lab.socket(1).await;
     greeting(&mut b, "B 10.0.0.8:5432\n").await;
     let mut a = lab.socket(0).await;

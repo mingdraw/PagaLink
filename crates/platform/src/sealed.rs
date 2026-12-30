@@ -45,7 +45,8 @@ impl SharedVault {
                     payload BLOB, legacy INTEGER NOT NULL CHECK(legacy IN (0,1)),
                     CHECK(legacy=1 OR payload IS NOT NULL), PRIMARY KEY(profile,credential));
                 INSERT INTO sealed_credentials SELECT id,credential,NULL,1 FROM profiles WHERE credential IS NOT NULL;
-                INSERT INTO sealed_credentials SELECT id,credential,NULL,1 FROM saved_sessions;").map_err(store_error)?;
+                INSERT INTO sealed_credentials SELECT id,credential,NULL,1 FROM saved_sessions;
+                INSERT INTO sealed_credentials SELECT id,credential,NULL,1 FROM clash_policies;").map_err(store_error)?;
             if tx
                 .table_exists(None, "retired_credentials")
                 .map_err(store_error)?
@@ -60,7 +61,11 @@ impl SharedVault {
             tx.pragma_update(
                 None,
                 "user_version",
-                version.max(crate::store::TERMINAL_VERSION),
+                version.max(if cfg!(target_os = "macos") {
+                    crate::store::TERMINAL_VERSION
+                } else {
+                    crate::store::WRAPPED_VERSION
+                }),
             )
             .map_err(store_error)?;
             tx.commit().map_err(store_error)?;
@@ -389,6 +394,57 @@ mod tests {
         ));
         assert_eq!(os.reads.load(SeqCst), 2);
         assert!(os.items.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn injected_host_uses_wal_and_exclusive_ownership_and_only_exports_the_wrapping_key() {
+        use pagalink_contracts::{Profile, Settings};
+        let temp = tempfile::tempdir().unwrap();
+        let os = Arc::new(Fake::default());
+        let host = crate::PlatformHost {
+            data_dir: temp.path().to_owned(),
+            vault: os.clone(),
+            network: Default::default(),
+        };
+        let mut store = host.open().unwrap();
+        assert!(matches!(host.open(), Err(Fault::AlreadyRunning)));
+        let mut p = Profile::demo(false);
+        p.protocol = pagalink_contracts::Protocol::ATrust;
+        p.gateway = "https://vpn.example.test".into();
+        p.username = "local-test".into();
+        let id = p.id;
+        store
+            .save(&Settings {
+                profiles: vec![p],
+                ..Default::default()
+            })
+            .unwrap();
+        store.remember(id, &Secret::new("fixture-only")).unwrap();
+        assert_eq!(os.items.lock().unwrap().len(), 1);
+        assert!(
+            os.items
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(profile, _)| profile.is_nil())
+        );
+        let db = Connection::open(temp.path().join("config.sqlite")).unwrap();
+        let mode: String = db
+            .query_one("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let version: i64 = db
+            .query_one("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        if !cfg!(target_os = "macos") {
+            assert_eq!(version, crate::store::WRAPPED_VERSION);
+        }
+        drop(store);
+        let mut reopened = host.open().unwrap();
+        let passwords = reopened.passwords();
+        assert_eq!(passwords.get(id).unwrap().expose(), "fixture-only");
+        reopened.forget(id).unwrap();
+        assert!(matches!(passwords.get(id), Err(Fault::Reauthenticate)));
     }
 
     #[test]

@@ -494,13 +494,9 @@ pub(crate) fn connect_tcp_bound(
     timeout: Duration,
     config: &crate::types::ClientConfig,
 ) -> AtrResult<TcpStream> {
-    #[cfg(target_os = "macos")]
-    if config.bind_interface.is_none()
-        && !config.auto_detect_interface
-        && let Some(name) = pagalink_transport::egress::interface(&addr.ip().to_string())?
-    {
-        let index = interface_index_by_name(&name)?;
-        return connect_tcp_bound_once(addr, timeout, index).and_then(configure_connected_tcp);
+    if config.bind_interface.is_none() && !config.auto_detect_interface {
+        let stream = pagalink_transport::egress::connect_gateway(*addr, timeout)?;
+        return configure_connected_tcp(stream);
     }
     let manual_index = config
         .bind_interface
@@ -2237,14 +2233,8 @@ enum DataMode {
 }
 
 fn resolve_node(addr: &str) -> AtrResult<Vec<SocketAddr>> {
-    #[cfg(target_os = "macos")]
     let socket_addrs =
         pagalink_transport::egress::node_addresses(addr).map_err(|_| TcpFailure::Resolve)?;
-    #[cfg(not(target_os = "macos"))]
-    let socket_addrs: Vec<SocketAddr> = addr
-        .to_socket_addrs()
-        .map_err(|_| TcpFailure::Resolve)?
-        .collect();
     if socket_addrs.is_empty() {
         return Err(TcpFailure::Resolve.into());
     }

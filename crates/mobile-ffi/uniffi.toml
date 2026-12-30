@@ -1,0 +1,11 @@
+[bindings.kotlin]
+package_name = "app.pagalink.core"
+cdylib_name = "pagalink_mobile"
+android = true
+# Keep the Android 8 hosts on the UniFFI lifetime guard that predates API 28.
+java_8_compatible = true
+
+[bindings.swift]
+module_name = "PagaLinkCore"
+ffi_module_name = "PagaLinkCoreFFI"
+generate_module_map = true

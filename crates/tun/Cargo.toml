@@ -11,18 +11,15 @@ integration-tests = []
 [dependencies]
 pagalink-core.workspace = true
 pagalink-contracts.workspace = true
+pagalink-tun-core.workspace = true
+pagalink-tun-mobile = { path = "../tun-mobile" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ipnet.workspace = true
-pagalink-platform.workspace = true
-pagalink-transport.workspace = true
-netstack-smoltcp = { path = "../../third_party/netstack-smoltcp" }
-futures-util = { version = "0.3", features = ["sink"] }
-socket2 = { version = "0.6", features = ["all"] }
-nix = { version = "0.31", features = ["socket", "net", "uio", "fs"] }
+pagalink-tun-macos = { path = "../tun-macos" }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-tempfile = "3"
-etherparse = "0.16"
+[target.'cfg(windows)'.dependencies]
+pagalink-tun-windows = { path = "../tun-windows", features = ["client"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+pagalink-tun-linux = { path = "../tun-linux", features = ["client"] }

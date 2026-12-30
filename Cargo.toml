@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["apps/*", "crates/*", "adapters/*", "tests/fixtures", "third_party/ec-compat"]
-exclude = ["vendor", "third_party/libreatrust-core", "third_party/tailscale-rs", "third_party/netstack-smoltcp"]
+exclude = ["vendor", "third_party/libreatrust-core", "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/hyper-util"]
 
 [patch.crates-io]
+hyper-util = { path = "third_party/hyper-util" }
 geiserx_ts_derp = { path = "third_party/tailscale-rs/ts_derp" }
 geiserx_ts_netcheck = { path = "third_party/tailscale-rs/ts_netcheck" }
 # Even a userspace tailnet must respect the *desktop's* existing utun.
@@ -30,9 +31,12 @@ pagalink-pagagateway = { path = "adapters/pagagateway" }
 pagalink-mihomo = { path = "adapters/mihomo" }
 pagalink-fixtures = { path = "tests/fixtures" }
 pagalink-core = { path = "crates/core" }
+pagalink-app-core = { path = "crates/app-core" }
 pagalink-underlay = { path = "crates/underlay" }
 pagalink-platform = { path = "crates/platform" }
 pagalink-tun = { path = "crates/tun" }
+pagalink-tun-core = { path = "crates/tun-core" }
+pagalink-tun-protocol = { path = "crates/tun-protocol" }
 async-channel = "2"
 async-trait = "0.1"
 directories = "6"

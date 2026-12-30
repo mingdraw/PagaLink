@@ -1,0 +1,25 @@
+[package]
+name = "pagalink-app-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+test-support = []
+visual-check = ["test-support"]
+
+[dependencies]
+pagalink-contracts.workspace = true
+pagalink-core.workspace = true
+pagalink-platform.workspace = true
+pagalink-tun.workspace = true
+pagalink-transport.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+tempfile = "3"
+sha2 = "0.10"
+time = { version = "0.3", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

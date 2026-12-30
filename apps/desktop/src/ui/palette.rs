@@ -242,7 +242,7 @@ impl Dashboard {
             });
         }
 
-        if cfg!(target_os = "macos")
+        if v.capabilities.supports_tunnel
             && v.service == pagalink_tun::ServiceState::Ready
             && matches("虚拟网卡 utun tunnel 开关", "启用 停用")
         {
@@ -313,6 +313,9 @@ impl Dashboard {
                 Page::Preferences,
             ),
         ] {
+            if page == Page::Plugins && !v.capabilities.supports_plugin_upgrade {
+                continue;
+            }
             if matches(label, detail) {
                 items.push(PaletteItem {
                     id: SharedString::from(id),
