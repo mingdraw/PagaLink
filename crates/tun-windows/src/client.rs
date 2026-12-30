@@ -8,7 +8,7 @@ use pagalink_tun_core::{
     driver::{self, CLOSED, Outcome},
     service::Service,
 };
-use pagalink_tun_protocol::{self as wire, Reply, Request, VERSION};
+use pagalink_tun_protocol::{self as wire, Reply, VERSION, release::Hello};
 use std::{
     io,
     num::NonZeroU32,
@@ -121,7 +121,7 @@ pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'st
 async fn probe_service() -> (ServiceState, Option<&'static str>) {
     let probe = async {
         let mut stream = connect(PROBE)?;
-        wire::write(&mut stream, &Request::Probe(VERSION)).await?;
+        Hello::send(&mut stream, false).await?;
         wire::read::<Reply>(&mut stream).await
     };
     match timeout(Duration::from_secs(5), probe).await {
@@ -160,9 +160,7 @@ pub async fn run(
 ) -> Outcome<()> {
     let open = async {
         let mut stream = connect(PIPE).map_err(|_| REPAIR)?;
-        wire::write(&mut stream, &Request::Start(VERSION))
-            .await
-            .map_err(|_| CLOSED)?;
+        Hello::send(&mut stream, true).await.map_err(|_| CLOSED)?;
         let Reply::Started { index, channel } =
             wire::read(&mut stream).await.map_err(|_| REPAIR)?
         else {

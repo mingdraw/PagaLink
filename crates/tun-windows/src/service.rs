@@ -6,7 +6,7 @@ use crate::{
     network::{self, Network},
     wintun::{Adapter, Packets},
 };
-use pagalink_tun_protocol::{self as wire, Reply, Request, VERSION};
+use pagalink_tun_protocol::{self as wire, Reply, VERSION, release::Hello};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -62,11 +62,10 @@ async fn commands(pipe: &mut NamedPipeServer, net: &mut Network) -> io::Result<R
 }
 
 async fn session(mut pipe: NamedPipeServer, dir: &Path) -> io::Result<()> {
-    let owner = peer::verify(&pipe, dir)?;
-    match timeout(WAIT, wire::read(&mut pipe)).await?? {
-        Request::Probe(VERSION) => return wire::write(&mut pipe, &Reply::Ready(VERSION)).await,
-        Request::Start(VERSION) => (),
-        _ => return wire::write(&mut pipe, &Reply::Invalid).await,
+    let hello = timeout(WAIT, Hello::receive(&mut pipe)).await??;
+    let owner = peer::verify(&pipe, dir, hello.proof.as_deref())?;
+    if !hello.start {
+        return wire::write(&mut pipe, &Reply::Ready(VERSION)).await;
     }
     let (adapter, packets) = Adapter::start(dir).await?;
     let index = adapter.index;
@@ -75,7 +74,7 @@ async fn session(mut pipe: NamedPipeServer, dir: &Path) -> io::Result<()> {
     let data = peer::create(&crate::data_pipe(channel))?;
     wire::write(&mut pipe, &Reply::Started { index, channel }).await?;
     timeout(WAIT, data.connect()).await??;
-    if peer::verify(&data, dir)? != owner {
+    if peer::verify(&data, dir, hello.proof.as_deref())? != owner {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // Effective NRPT verification may wait for DNS Client. It must not
@@ -104,11 +103,11 @@ async fn accept(dir: &Path, mut pipe: NamedPipeServer) -> io::Result<()> {
 async fn probes(dir: &Path, mut pipe: NamedPipeServer) -> io::Result<()> {
     loop {
         pipe.connect().await?;
-        if peer::verify(&pipe, dir).is_ok() {
-            let request = timeout(WAIT, wire::read(&mut pipe)).await;
-            if matches!(request, Ok(Ok(Request::Probe(VERSION)))) {
-                let _ = wire::write(&mut pipe, &Reply::Ready(VERSION)).await;
-            }
+        if let Ok(Ok(hello)) = timeout(WAIT, Hello::receive(&mut pipe)).await
+            && !hello.start
+            && peer::verify(&pipe, dir, hello.proof.as_deref()).is_ok()
+        {
+            let _ = wire::write(&mut pipe, &Reply::Ready(VERSION)).await;
         }
         drop(pipe);
         pipe = peer::create(PROBE)?;

@@ -77,7 +77,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 2. **连接与证书信任**：点击「连接」按提示完成认证。Clash 直接加载本地缓存。「编辑分流」在输入框内显示完整订阅链接，修改链接或首次补齐早期测试版缺少的缓存时，请重新拉取并保存。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任，详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。
 3. **启用网络入口**：
    - **虚拟网卡**在 macOS、Windows 和 Linux 上都位于「连接概览」。首次使用时点击「安装组件」并完成授权，在同一张卡片选择「仅 VPN 流量」（默认）或「全部流量」，然后点击「启用」。停用后卡片仍保留在原位。
-   - **安装条件**见[组件安装与验证](docs/headless-and-tun.md)。请完整解压带发布证明的官方 Windows / Linux 包，保留程序同目录下的网卡组件和 `Resources`。Windows 通过 UAC 授权，安装时需联网下载并校验 Wintun。Linux 通过 polkit 授权，需要 systemd、TUN 和支持分域 DNS 的 systemd-resolved。旧包没有这份证明时请更新完整应用。
+   - **安装条件**见[组件安装与验证](docs/headless-and-tun.md)。请完整解压带发布证明的官方 Windows / Linux 包，保留程序同目录下的网卡组件和 `Resources`。Windows 通过 UAC 授权，首次安装或本地驱动校验失败时需联网下载并校验 Wintun。Linux 通过 polkit 授权，需要 systemd、TUN 和支持分域 DNS 的 systemd-resolved。旧包没有这份证明时请更新完整应用。
    - **本机代理**在 Windows 和 Linux 的「设置」中独立启停。回环 SOCKS5 默认关闭，从 `28080` 起避让占用，用户名为 `pagalink`，每次重建监听时更换随机密码。按域名分流请使用 SOCKS5h。macOS 不监听 SOCKS5 端口，请取消指向旧端口的系统或浏览器代理。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
 

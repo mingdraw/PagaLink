@@ -23,7 +23,7 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 
 桌面安装包的 `Resources/licenses.zip` 在 `netstack-smoltcp-0.2.5/` 和 `hyper-util-0.1.22/` 中分别保留原许可和修改记录 `PAGALINK.md`。Windows 和 Linux 网卡服务的依赖归入 `desktop`。移动端示例供开发验证，分发移动应用前须按实际 Rust 特性和原生依赖另行整理许可及对应源码。
 
-Windows 桌面包不附带 Wintun 二进制文件或第三方 Rust 绑定。用户手动授权[网卡安装](packaging/windows/network.ps1)后从 [Wintun 官方站点](https://www.wintun.net/)取得 [0.14.1 原包](https://www.wintun.net/builds/wintun-0.14.1.zip)，校验压缩包、对应架构的 DLL 和签名，将包内 `LICENSE.txt` 与 DLL 一起安装。上游源码和预编译签名文件有各自的使用条件。更改获取方式、镜像或随包再分发前需按实际文件核对原包许可、版权声明、签名及源码提供要求。
+Windows 桌面包不附带 Wintun 二进制文件或第三方 Rust 绑定。用户手动授权[网卡安装](packaging/windows/network.ps1)后，先核对已安装 DLL 的架构、摘要、签名和许可文件摘要，全部符合时直接复用。缺失或校验失败时从 [Wintun 官方站点](https://www.wintun.net/)取得 [0.14.1 原包](https://www.wintun.net/builds/wintun-0.14.1.zip)，校验压缩包、对应架构的 DLL 和签名，将包内 `LICENSE.txt` 与 DLL 一起安装。上游源码和预编译签名文件有各自的使用条件。更改获取方式、镜像或随包再分发前需按实际文件核对原包许可、版权声明、签名及源码提供要求。
 
 整包包含上述强互惠组件，需保留 [GPLv3](third_party/ec-compat/LICENSES/GPL-3.0-only.txt) 与 [AGPLv3](third_party/ec-compat/LICENSES/AGPL-3.0-only.txt) 各自对对应部分的要求，并按二者第 13 条处理组合。不能把整包标为 MIT 或只标 GPL。保留 ec-compat 的 LICENSE、LICENSES 目录、NOTICE.md、PROVENANCE.md、THIRD_PARTY_NOTICES.md 及本项目的修改声明。可对照 [OSI 收录的 GPLv3](https://opensource.org/license/gpl-3-0) 和 [AGPLv3](https://opensource.org/license/agpl-3-0)。
 

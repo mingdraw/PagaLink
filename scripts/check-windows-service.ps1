@@ -14,12 +14,29 @@ foreach ($file in @($checker, (Join-Path $windows 'network.ps1'), (Join-Path $PS
         $checks = $ast.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Require-Hash','Require-Signature','Assert-AppPair'
+                $node.Name -in 'Require-Hash','Require-Signature','Assert-AppPair','Test-InstalledDriver'
         }, $false)
-        if ($checks.Count -ne 3) { throw 'Missing staging checks' }
+        if ($checks.Count -ne 4) { throw 'Missing staging checks' }
         foreach ($check in $checks) { . ([scriptblock]::Create($check.Extent.Text)) }
     }
 }
+
+function Test-DriverReuse {
+    function Get-FileHash([string]$LiteralPath,[string]$Algorithm) {
+        [pscustomobject]@{Hash=$hashes[$LiteralPath]}
+    }
+    function Get-AuthenticodeSignature([string]$LiteralPath) {
+        [pscustomobject]@{Status=$status;SignerCertificate=@{Thumbprint='fixture'}}
+    }
+    $hashes = @{driver='a' * 64;license='b' * 64}
+    $status = 'Valid'
+    if (!(Test-InstalledDriver driver license $hashes.driver $hashes.license)) { throw 'Expected reuse' }
+    if (Test-InstalledDriver driver license $hashes.license $hashes.license) { throw 'Wrong driver' }
+    if (Test-InstalledDriver driver license $hashes.driver $hashes.driver) { throw 'Wrong license' }
+    $status = 'HashMismatch'
+    if (Test-InstalledDriver driver license $hashes.driver $hashes.license) { throw 'Invalid signature' }
+}
+Test-DriverReuse
 
 function Test-PagaLinkStaging([string]$scenario,[bool]$accept) {
     $hashes = @{client='a' * 64;service='b' * 64;proof='c' * 64}

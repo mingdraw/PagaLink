@@ -34,11 +34,21 @@ Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network
 - 原进程正常交接并退出后，脚本将旧目录移入临时目录的 `previous`，再移入新版。新程序在主窗口打开前退出时尝试恢复原版本。收到启动回执才清理备份。若进程存活但 60 秒内没有回执，脚本保留同级 `.pagalink-update-*.noindex/previous`，不强行终止应用。
 - 替换只处理程序目录。回退不恢复配置、凭据或系统组件。重要升级前应备份[本机数据](../README.md#本机数据与回滚)。如果替换期间系统断电或文件被占用，请先退出全部实例，核对原目录和备份，再手动还原完整程序。
 
+### 组件版本和增量更新
+
+生产插件各自使用 `adapters/<id>/Cargo.toml` 的版本，演示插件使用 `tests/fixtures/Cargo.toml` 的版本。网卡助手使用独立的 [network-version.txt](../packaging/network-version.txt)，初始版本为 `1.0.0`。修改某个组件的对外行为时递增对应版本。网络服务的通信协议另用 `pagalink_tun_protocol::VERSION` 标记。仅桌面版本递增时无需连带修改组件版本。
+
+[构建脚本](../scripts/components.py)按平台记录组件版本、源码、依赖和构建输入的摘要。正式桌面构建先检查上一份较低版本的 Latest 正式包，核对 GitHub 文件摘要、清单与解包后的组件。只有输入和产物校验均通过才原样复用。缺少可用基线时从源码编译。共享代码或依赖变化可导致同版本插件重编译。新包仍检查每个正式插件的握手版本和网卡助手版本。
+
+每个完整安装包另有同名加 `.json` 的清单和加 `.parts` 的分段文件。清单绑定完整包和分段文件的 SHA-256，每条记录包含相对路径、原始大小、SHA-256、压缩偏移和长度。分段文件由逐文件独立的 gzip 数据流组成。两份附件与完整包共用 GitHub 正式发布的信任边界。只需手工安装时仍下载完整安装包。
+
+首次从旧版升级使用完整包。支持增量下载的客户端核对清单后按摘要复制本地匹配文件到匿名临时文件，仅通过 HTTP Range 获取变化部分，合并相邻区间。缺少增量附件、清单不匹配、服务器不支持分段、数据损坏或下载量不小于整包时改用完整包。若安装阶段未通过预检，下次点击下载会改用完整包。两种方式都要检查目录、架构、插件握手和版本，macOS 还检查签名。旧目录只在交接后整体替换，运行中的插件不被覆盖。
+
 ### 新增随包资源
 
 Windows / Linux 的服务程序按独立 Cargo 构建生成，与主程序同目录分发。Linux 包另带 systemd unit 和 polkit 策略。完整清单由[打包脚本](../scripts/archives.py)和[客户端](../apps/desktop/src/update/package.rs)逐项核对。服务及策略归入桌面组件，不能通过单插件更新替换。请从已包含这些文件的兼容底包制作单插件升级。
 
-Windows / Linux 正式桌面标签构建另带一个生成的数据文件 `Resources/packaging/assets/network-release.json`，不增加发布附件。[发布工作流](../.github/workflows/release.yml)调用[验证工作流](../.github/workflows/verify.yml)，用 [GitHub Actions 的构建证明](https://github.com/actions/attest)签署[两份程序的有序摘要清单](../scripts/network_release.py)。清单还包含仓库、桌面版本、系统和架构。无需另存签名私钥。手动验证和单插件构建不签发新证明。单插件构建保留原桌面底包的证明，不能为没有证明的旧版本补签。
+Windows / Linux 正式桌面包内包含 `Resources/packaging/assets/network-release.json`。[发布工作流](../.github/workflows/release.yml)调用[验证工作流](../.github/workflows/verify.yml)，用 [GitHub Actions 的构建证明](https://github.com/actions/attest)签署[两份程序的有序摘要清单](../scripts/network_release.py)。清单还包含仓库、桌面版本、网卡组件版本、系统和架构。每个正式桌面版本都生成新证明，即使网卡服务字节完全相同。无需另存签名私钥。手动验证和单插件构建不签发新证明。单插件构建保留原桌面底包的证明，不能为没有证明的旧版本补签。
 
 [离线校验器](../crates/tun-protocol/src/release.rs)仅信任内置的 Sigstore 生产信任根，核对证书链、时间戳、透明日志、GitHub Actions 身份、仓库和所有者 ID、标签、工作流和 GitHub 托管运行环境。正式包在归档前和解压后均执行 `pagalink-network-service --verify-release`（Windows 加 `.exe`），另在临时副本中检查文件改动被拒绝。核验失败时停止打包，不安装服务。更新器允许没有证明的老目录升级，缺少证明的无签名包不能安装网卡。
 
@@ -118,7 +128,7 @@ python3 scripts/release_notes.py v0.1.6
 4. 六个平台全部成功后，`publish` 根据完整提交历史生成更新说明，只下载本轮的六个 `bundle-*` 产物。[发布脚本](../scripts/release_assets.py)使用已推送的标签创建草稿，核对 GitHub 上的附件数量、文件名、大小和摘要后才发布。创建或接续草稿前、正式发布前，脚本都会确认远端标签仍指向构建提交。标签缺失或指向其他提交时停止发布。创建草稿时省略 `target_commitish`，避免打包期间默认分支的工作流变更触发 [GitHub 的额外权限检查](https://docs.github.com/en/rest/releases/releases#create-a-release)。
 5. 较旧的补发版本不设为 Latest。未通过检查的草稿不会推送给客户端。可以重跑同一提交的工作流，脚本只接续符合本次标记、标题、说明和附件范围的 Actions 草稿。已经发布的版本和其他草稿不会被接管。
 
-主程序和独立插件发布都只上传六个安装包和一份 `checksums.txt`，其中列出六个安装包的 SHA-256。GitHub 根据标签自动提供 `Source code (zip)` 和 `Source code (tar.gz)`。获取锁定版本的依赖源码和制作离线归档见[从源码构建](../README.md#从源码构建)。从旧标签创建维护分支时，打标签前请同步当前发布工作流和脚本。
+主程序正式版上传六个安装包及每包两份增量附件，独立插件预发布保留六个完整副本。两种发布都用 `checksums.txt` 列出所有上传产物的 SHA-256。GitHub 根据标签自动提供 `Source code (zip)` 和 `Source code (tar.gz)`。获取锁定版本的依赖源码和制作离线归档见[从源码构建](../README.md#从源码构建)。从旧标签创建维护分支时，打标签前请同步当前发布工作流和脚本。
 
 ### macOS Intel 构建
 

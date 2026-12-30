@@ -2,6 +2,7 @@
 from configparser import ConfigParser
 import hashlib
 import io
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import runpy
@@ -315,7 +316,8 @@ class Releases(unittest.TestCase):
             service.write_bytes(self.binary(target) + b"service")
             subject = network_release.subject(root, target, self.app.tag)
             self.assertEqual(subject, (
-                f"PagaLink network release 1\nhttps://github.com/mingdraw/PagaLink\n{self.app.tag}\n"
+                f"PagaLink network release 2\nhttps://github.com/mingdraw/PagaLink\n{self.app.tag}\n"
+                f"{network_release.NETWORK_VERSION}\n"
                 f"{target.os}_{target.arch}\n{assets.digest(client)}\n{assets.digest(service)}\n"
             ).encode("ascii"))
             proof = root / archives.NETWORK_PROOF
@@ -371,7 +373,8 @@ class Releases(unittest.TestCase):
                 network_release.main()
             client.write_bytes(self.binary(target))
             network_release.main()
-            self.assertEqual((root / archives.NETWORK_PROOF).read_bytes(), bundle.read_bytes())
+            self.assertEqual(json.loads((root / archives.NETWORK_PROOF).read_bytes()),
+                             {"tag": self.app.tag, "bundle": bundle.read_text(encoding="utf-8")})
 
     def test_native_proof_gate_is_read_only_until_testing_a_disposable_copy(self):
         check = runpy.run_path(str(Path(__file__).with_name("verify-package.py")))["check_network_proof"]

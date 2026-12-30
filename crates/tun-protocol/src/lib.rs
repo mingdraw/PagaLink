@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(any(windows, target_os = "linux", test))]
 pub mod release;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Service-side watchdog. The client normally reports health every five seconds.
 pub const LEASE: std::time::Duration = std::time::Duration::from_secs(45);
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -37,8 +37,6 @@ pub struct Plan {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub enum Request {
-    Probe(u32),
-    Start(u32),
     Apply(Plan),
     Check,
     KeepAlive,

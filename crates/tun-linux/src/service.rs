@@ -8,7 +8,10 @@ use nix::{
     sys::socket::{ControlMessage, MsgFlags, sendmsg},
     unistd::Uid,
 };
-use pagalink_tun_protocol::{self as wire, Plan, Reply, Request, VERSION};
+use pagalink_tun_protocol::{
+    self as wire, Plan, Reply, VERSION,
+    release::{Hello, Pair},
+};
 use std::{
     fs,
     io::{self, ErrorKind, IoSlice},
@@ -61,7 +64,7 @@ impl Peer {
         Ok(())
     }
 }
-async fn authorize(stream: &UnixStream, client: &Client) -> io::Result<Peer> {
+async fn authorize(stream: &mut UnixStream, client: &Client) -> io::Result<(Peer, bool)> {
     let creds = stream.peer_cred()?;
     let denied = ErrorKind::PermissionDenied;
     let pid = creds.pid().filter(|p| *p > 0).ok_or(denied)?;
@@ -97,12 +100,23 @@ async fn authorize(stream: &UnixStream, client: &Client) -> io::Result<Peer> {
     if !status.success() {
         return Err(denied.into());
     }
+    let hello = timeout(WAIT, Hello::receive(stream)).await??;
     let image = peer.image.try_clone()?;
-    if tokio::task::spawn_blocking(move || wire::digest_file(image)).await?? != client.hash {
-        return Err(denied.into());
+    let hash = tokio::task::spawn_blocking(move || wire::digest_file(image)).await??;
+    if hash != client.hash {
+        // Measure the running service, never a replacement in the portable directory.
+        let floor = client.tag.clone().ok_or(denied)?;
+        tokio::task::spawn_blocking(move || {
+            Pair {
+                client: hash,
+                service: wire::digest(Path::new("/proc/self/exe"))?,
+            }
+            .verify_upgrade(&floor, hello.proof.as_deref())
+        })
+        .await??;
     }
     peer.verify(client)?;
-    Ok(peer)
+    Ok((peer, hello.start))
 }
 async fn send_fd(stream: &UnixStream, dev: &Interface) -> io::Result<()> {
     stream
@@ -167,15 +181,11 @@ impl wire::Network for Network {
     }
 }
 async fn session(mut stream: UnixStream, client: &Client, owner: &Mutex<()>) -> io::Result<()> {
-    let peer = authorize(&stream, client).await?;
-    let req = timeout(WAIT, wire::read(&mut stream)).await??;
-    if !matches!(req, Request::Start(VERSION) | Request::Probe(VERSION)) {
-        return wire::write(&mut stream, &Reply::Invalid).await;
-    }
+    let (peer, start) = authorize(&mut stream, client).await?;
     let Ok(resolver) = tokio::task::spawn_blocking(Resolver::new).await? else {
         return wire::write(&mut stream, &Reply::UnsupportedDns).await;
     };
-    if matches!(req, Request::Probe(_)) {
+    if !start {
         return wire::write(&mut stream, &Reply::Ready(VERSION)).await;
     }
     let Ok(_owner) = owner.try_lock() else {

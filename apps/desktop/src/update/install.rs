@@ -238,12 +238,16 @@ impl Handoff {
     }
 }
 
-pub async fn prepare(file: File, tag: String) -> Result<Handoff> {
+pub async fn prepare(file: package::Archive, tag: String) -> Result<Handoff> {
     let target = package::current()?;
     prepare_at(file, tag, target).await
 }
 
-async fn prepare_at(file: File, tag: String, target: std::path::PathBuf) -> Result<Handoff> {
+async fn prepare_at(
+    file: package::Archive,
+    tag: String,
+    target: std::path::PathBuf,
+) -> Result<Handoff> {
     let stage = tokio::task::spawn_blocking(move || package::stage(file, target))
         .await
         .map_err(|_| INVALID)??;
@@ -398,9 +402,13 @@ mod tests {
             std::path::PathBuf::from(std::env::var_os("PAGALINK_UPDATE_TEST_DIR").unwrap());
         let tag = concat!("v", env!("CARGO_PKG_VERSION"));
         let archive = folder.join(asset_name(tag, HOST).unwrap());
-        let mut handoff = prepare_at(File::open(archive).unwrap(), tag.into(), folder.join(ROOT))
-            .await
-            .unwrap();
+        let mut handoff = prepare_at(
+            File::open(&archive).unwrap().into(),
+            tag.into(),
+            folder.join(ROOT),
+        )
+        .await
+        .unwrap();
         assert!(
             probe(&handoff.stage.work.path().join(ROOT), "v999.0.0")
                 .await
@@ -411,5 +419,28 @@ mod tests {
         assert!(handoff.child.wait().unwrap().success());
         assert!(handoff.stage.target.join(EXE).is_file());
         assert!(handoff.stage.work.path().join(ROOT).join(EXE).is_file());
+        if std::env::var_os("PAGALINK_COMPONENTS").is_some() {
+            use sha2::{Digest, Sha256};
+            let digest = |path: &Path| {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut File::open(path).unwrap(), &mut hash).unwrap();
+                format!("{:x}", hash.finalize())
+            };
+            let name = asset_name(tag, HOST).unwrap();
+            let parts = folder.join(format!("{name}.parts"));
+            let index = fs::read(folder.join(format!("{name}.json"))).unwrap();
+            let plan = package::incremental::Plan::new(
+                &folder.join(ROOT),
+                &index,
+                &name,
+                &digest(&archive),
+                &digest(&parts),
+                fs::metadata(&parts).unwrap().len(),
+            )
+            .unwrap();
+            let assembled = plan.exercise_all(File::open(&parts).unwrap()).unwrap();
+            let staged = package::stage(assembled, folder.join(ROOT)).unwrap();
+            preflight(&staged, tag).await.unwrap();
+        }
     }
 }

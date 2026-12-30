@@ -18,6 +18,8 @@ pub struct Package {
     pub desktop: std::path::PathBuf,
     #[cfg(feature = "service")]
     pub pair: Pair,
+    #[cfg(feature = "service")]
+    pub tag: String,
 }
 
 fn open(path: &Path) -> io::Result<File> {
@@ -57,7 +59,9 @@ impl Package {
             return Err(DENIED.into());
         }
         let pair = Pair::from_files(client, service.try_clone()?)?;
-        pair.verify_file(open(&proof_path(root)?)?)?;
+        let (_, tag) = pair.verify_file(open(&proof_path(root)?)?)?;
+        #[cfg(not(feature = "service"))]
+        let _ = tag;
         Ok(Self {
             #[cfg(feature = "client")]
             service,
@@ -65,6 +69,8 @@ impl Package {
             desktop,
             #[cfg(feature = "service")]
             pair,
+            #[cfg(feature = "service")]
+            tag,
         })
     }
 }

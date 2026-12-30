@@ -17,6 +17,7 @@ pagalink-tun.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 async-channel.workspace = true
 tempfile = "3"
+flate2 = "1"
 
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "assets", "component", "x11"] }
 image-codec = { package = "image", version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
@@ -45,13 +46,11 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.9"
-flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 pagalink-app-core = { workspace = true, features = ["test-support"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
-flate2 = "1"
 tar = { version = "0.4", default-features = false }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "assets", "component", "test-support"] }
 

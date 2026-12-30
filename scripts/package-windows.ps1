@@ -28,7 +28,12 @@ try {
     $stage = Join-Path $root $folder
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-desktop.exe') -Destination (Join-Path $stage 'PagaLink.exe') -Force
-    Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-network-service.exe') -Destination $stage -Force
+    $helper = Join-Path $binaries 'pagalink-network-service.exe'
+    if ($env:PAGALINK_COMPONENTS) {
+        $cached = Join-Path $env:PAGALINK_COMPONENTS 'pagalink-network-service.exe'
+        if (Test-Path -LiteralPath $cached -PathType Leaf) { $helper = $cached }
+    }
+    Copy-Item -LiteralPath $helper -Destination $stage -Force
     if ($env:PAGALINK_WINDOWS_SIGNER) {
         $thumbprint = $env:PAGALINK_WINDOWS_SIGNER
         if ($thumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'Bad signing certificate thumbprint.' }

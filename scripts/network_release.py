@@ -1,9 +1,11 @@
 """Prepare the tagged network-component subject or attach its Sigstore bundle."""
 import argparse
+import json
 import os
 from pathlib import Path
 
 from archives import NETWORK_PROOF, validate_stage
+from components import NETWORK_VERSION
 from plugins import ROOT
 from release_assets import digest
 from release_notes import REPO
@@ -16,7 +18,7 @@ def subject(root, target, tag):
         raise ValueError("macOS uses its own signed component")
     desktop = digest(root / target.executable)
     service = digest(root / ("pagalink-network-service" + target.suffix))
-    return (f"PagaLink network release 1\n{REPO}\n{tag}\n{target.os}_{target.arch}\n"
+    return (f"PagaLink network release 2\n{REPO}\n{tag}\n{NETWORK_VERSION}\n{target.os}_{target.arch}\n"
             f"{desktop}\n{service}\n").encode("ascii")
 
 
@@ -44,8 +46,14 @@ def main():
         raise ValueError("missing or oversized network attestation")
     proof = root / NETWORK_PROOF
     proof.parent.mkdir(parents=True, exist_ok=True)
+    # The tag selects a verification policy. It must also be present in the
+    # signed subject, the certificate claims and the workflow identity.
+    data = json.dumps({"tag": tag, "bundle": args.bundle.read_text(encoding="utf-8")},
+                      separators=(",", ":")).encode()
+    if len(data) > 128 * 1024:
+        raise ValueError("oversized network proof")
     with proof.open("xb") as stream:
-        stream.write(args.bundle.read_bytes())
+        stream.write(data)
     # verify-package.py runs the native offline verifier before packing.
 
 

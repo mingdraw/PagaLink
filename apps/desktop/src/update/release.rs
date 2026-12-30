@@ -1,5 +1,8 @@
 //! Public releases only. A gateway, login challenge or release body cannot choose the update URL.
-use super::Result;
+use super::{
+    Result,
+    package::{Archive, incremental::Plan},
+};
 use pagalink_app_core::update as api;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use semver::Version;
@@ -31,7 +34,7 @@ fn network_error(use_system_proxy: bool) -> &'static str {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Release {
     pub tag: String,
     pub notes: String,
@@ -40,6 +43,14 @@ pub struct Release {
     pub truncated: bool,
     digest: String,
     url: String,
+    pub(super) incremental: Option<Box<Incremental>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Incremental {
+    name: String,
+    index: Asset,
+    parts: Asset,
 }
 
 #[derive(Deserialize)]
@@ -52,13 +63,38 @@ struct Metadata {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Asset {
     name: String,
     state: String,
     size: u64,
     browser_download_url: String,
     digest: Option<String>,
+}
+
+fn supplement(meta: &[Asset], tag: &str, name: &str) -> Option<Box<Incremental>> {
+    let asset = |suffix: &str, max: u64| {
+        let wanted = format!("{name}.{suffix}");
+        let mut candidates = meta.iter().filter(|a| a.name == wanted);
+        let mut item = candidates.next()?.clone();
+        let hash = item.digest.as_deref()?.strip_prefix("sha256:")?;
+        if candidates.next().is_some()
+            || item.state != "uploaded"
+            || item.browser_download_url != format!("{RELEASES}/download/{tag}/{wanted}")
+            || !(1..=max).contains(&item.size)
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        item.digest = Some(hash.to_ascii_lowercase());
+        Some(item)
+    };
+    Some(Box::new(Incremental {
+        name: name.into(),
+        index: asset("json", MAX_JSON as u64)?,
+        parts: asset("parts", MAX_ARCHIVE)?,
+    }))
 }
 
 #[derive(Debug)]
@@ -113,6 +149,7 @@ fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
         return Ok(Check::Current);
     }
     let name = asset_name(&tag, host)?;
+    let incremental = supplement(&meta.assets, &tag, &name);
     let mut matching = meta.assets.into_iter().filter(|a| a.name == name);
     let asset = matching
         .next()
@@ -141,6 +178,7 @@ fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
         truncated,
         digest,
         url,
+        incremental,
     }))
 }
 
@@ -300,15 +338,126 @@ pub async fn check(use_system_proxy: bool) -> Result<Check> {
 
 pub async fn download(
     release: &Release,
+    root: std::path::PathBuf,
     use_system_proxy: bool,
     progress: watch::Sender<api::Progress>,
+) -> Result<Archive> {
+    let http = client(true, use_system_proxy)?;
+    download_with(release, root, use_system_proxy, progress, http).await
+}
+
+async fn download_with(
+    release: &Release,
+    root: std::path::PathBuf,
+    use_system_proxy: bool,
+    progress: watch::Sender<api::Progress>,
+    http: Client,
+) -> Result<Archive> {
+    if let Some(extra) = &release.incremental
+        && let Ok(Ok(archive)) = tokio::time::timeout(
+            Duration::from_secs(900),
+            extra.download(release, &http, root, &progress),
+        )
+        .await
+    {
+        return Ok(archive);
+    }
+    full(release, &http, use_system_proxy, &progress)
+        .await
+        .map(Into::into)
+}
+
+impl Incremental {
+    async fn download(
+        &self,
+        release: &Release,
+        http: &Client,
+        root: std::path::PathBuf,
+        progress: &watch::Sender<api::Progress>,
+    ) -> Result<Archive> {
+        let mut response = http
+            .get(&self.index.browser_download_url)
+            .send()
+            .await
+            .map_err(|_| TRANSFER)?;
+        if response.status() != StatusCode::OK {
+            return Err(TRANSFER);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
+            if (bytes.len() + chunk.len()) as u64 > self.index.size {
+                return Err(TRANSFER);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != self.index.size
+            || format!("{:x}", Sha256::digest(&bytes))
+                != *self.index.digest.as_ref().ok_or(INVALID)?
+        {
+            return Err(INVALID);
+        }
+        let length = self.parts.size;
+        let (name, digest, blob_hash) = (
+            self.name.clone(),
+            release.digest.clone(),
+            self.parts.digest.clone().ok_or(INVALID)?,
+        );
+        let plan = tokio::task::spawn_blocking(move || {
+            Plan::new(&root, &bytes, &name, &digest, &blob_hash, length)
+        })
+        .await
+        .map_err(|_| INVALID)??;
+        let total = self.index.size + plan.ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        if total >= release.size {
+            return Err(TRANSFER);
+        }
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| IO)?);
+        let mut meter = Meter::new(total, progress);
+        meter.record(self.index.size, progress)?;
+        for range in &plan.ranges {
+            let interval = format!("{}-{}", range.start, range.end - 1);
+            let mut response = http
+                .get(&self.parts.browser_download_url)
+                .header("Accept-Encoding", "identity")
+                .header("Range", format!("bytes={interval}"))
+                .send()
+                .await
+                .map_err(|_| TRANSFER)?;
+            if response.status() != StatusCode::PARTIAL_CONTENT
+                || response
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|s| s.to_str().ok())
+                    != Some(format!("bytes {interval}/{length}").as_str())
+            {
+                return Err(TRANSFER);
+            }
+            let mut left = range.end - range.start;
+            while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
+                left = left.checked_sub(chunk.len() as u64).ok_or(TRANSFER)?;
+                file.write_all(&chunk).await.map_err(|_| IO)?;
+                meter.record(chunk.len() as u64, progress)?;
+            }
+            if left != 0 {
+                return Err(TRANSFER);
+            }
+        }
+        file.flush().await.map_err(|_| IO)?;
+        let changed = file.into_std().await;
+        tokio::task::spawn_blocking(move || plan.assemble(changed, total))
+            .await
+            .map_err(|_| INVALID)?
+    }
+}
+
+async fn full(
+    release: &Release,
+    http: &Client,
+    use_system_proxy: bool,
+    progress: &watch::Sender<api::Progress>,
 ) -> Result<File> {
     let net_err = network_error(use_system_proxy);
-    let mut response = client(true, use_system_proxy)?
-        .get(&release.url)
-        .send()
-        .await
-        .map_err(|_| net_err)?;
+    let mut response = http.get(&release.url).send().await.map_err(|_| net_err)?;
     if response.status() != StatusCode::OK
         || response.content_length().is_some_and(|n| n != release.size)
     {
@@ -317,32 +466,56 @@ pub async fn download(
     // Anonymous scratch file. Cancelling or quitting drops the last handle.
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| IO)?);
     let mut hash = Sha256::new();
-    let mut received = 0u64;
-    let started = Instant::now();
-    let mut last_emit = started;
-    progress.send_replace(api::Progress {
-        percent: 0,
-        downloaded: 0,
-        total: release.size,
-        bytes_per_sec: 0,
-    });
+    let mut meter = Meter::new(release.size, progress);
     while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
-        received += chunk.len() as u64;
-        if received > release.size {
-            return Err(TRANSFER);
-        }
+        meter.record(chunk.len() as u64, progress)?;
         file.write_all(&chunk).await.map_err(|_| IO)?;
         hash.update(&chunk);
-        let percent = (received * 100 / release.size) as u8;
-        let elapsed = started.elapsed().as_secs_f64();
+    }
+    file.flush().await.map_err(|_| IO)?;
+    verify(release, meter.received, hash)?;
+    Ok(file.into_std().await)
+}
+
+struct Meter {
+    received: u64,
+    total: u64,
+    started: Instant,
+    last_emit: Instant,
+}
+
+impl Meter {
+    fn new(total: u64, progress: &watch::Sender<api::Progress>) -> Self {
+        let started = Instant::now();
+        progress.send_replace(api::Progress {
+            percent: 0,
+            downloaded: 0,
+            total,
+            bytes_per_sec: 0,
+        });
+        Self {
+            received: 0,
+            total,
+            started,
+            last_emit: started,
+        }
+    }
+    fn record(&mut self, amount: u64, progress: &watch::Sender<api::Progress>) -> Result<()> {
+        self.received += amount;
+        let received = self.received;
+        if received > self.total {
+            return Err(TRANSFER);
+        }
+        let percent = (received * 100 / self.total) as u8;
+        let elapsed = self.started.elapsed().as_secs_f64();
         let bytes_per_sec = if elapsed >= 0.05 {
             (received as f64 / elapsed) as u64
         } else {
             0
         };
         let now = Instant::now();
-        let should_emit =
-            received == release.size || now.duration_since(last_emit) >= Duration::from_millis(120);
+        let should_emit = received == self.total
+            || now.duration_since(self.last_emit) >= Duration::from_millis(120);
         let emitted = progress.send_if_modified(|previous| {
             if !should_emit && previous.percent == percent {
                 return false;
@@ -350,18 +523,16 @@ pub async fn download(
             *previous = api::Progress {
                 percent,
                 downloaded: received,
-                total: release.size,
+                total: self.total,
                 bytes_per_sec,
             };
             true
         });
         if emitted {
-            last_emit = now;
+            self.last_emit = now;
         }
+        Ok(())
     }
-    file.flush().await.map_err(|_| IO)?;
-    verify(release, received, hash)?;
-    Ok(file.into_std().await)
 }
 
 fn verify(release: &Release, received: u64, hash: Sha256) -> Result<()> {
@@ -392,6 +563,7 @@ pub fn preview() -> Release {
         truncated,
         url: String::new(),
         digest: String::new(),
+        incremental: None,
         notes,
     }
 }
@@ -434,6 +606,100 @@ mod tests {
     }
     fn read(value: &Value) -> Result<Check> {
         parse(value.to_string().as_bytes(), "0.9.99", MAC_ARM)
+    }
+
+    #[tokio::test]
+    async fn invalid_index_retries_the_full_package_and_still_checks_its_hash() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            for path in ["/index", "/archive", "/index", "/archive"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert!(headers.len() < 4096);
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(format!("GET {path} ").as_bytes()));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let Check::Available(mut release) = read(&fixture()).unwrap() else {
+            panic!()
+        };
+        let mut index: Asset = serde_json::from_value(fixture()["assets"][0].clone()).unwrap();
+        index.browser_download_url = format!("{base}/index");
+        index.digest = Some("0".repeat(64));
+        release.incremental = Some(Box::new(Incremental {
+            name: ASSET.into(),
+            parts: index.clone(),
+            index,
+        }));
+        release.url = format!("{base}/archive");
+        for valid in [true, false] {
+            if !valid {
+                release.digest = "0".repeat(64);
+            }
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let result = download_with(
+                &release,
+                "unused".into(),
+                false,
+                watch::channel(api::Progress::default()).0,
+                client,
+            )
+            .await;
+            assert_eq!(result.is_ok(), valid);
+            if let Ok(archive) = result {
+                assert!(archive.files.is_none());
+            }
+        }
+        peer.await.unwrap();
+    }
+    #[test]
+    fn incremental_requires_both_unique_assets_and_falls_back_to_the_verified_package() {
+        let mut data = fixture();
+        let eligible = |v: &Value| {
+            let Check::Available(r) = read(v).unwrap() else {
+                panic!()
+            };
+            assert_eq!(r.size, 3);
+            r.incremental.is_some()
+        };
+        assert!(!eligible(&data));
+        for suffix in ["json", "parts"] {
+            let mut asset = data["assets"][0].clone();
+            asset["name"] = json!(format!("{ASSET}.{suffix}"));
+            asset["browser_download_url"] =
+                json!(format!("{RELEASES}/download/v0.10.0/{ASSET}.{suffix}"));
+            data["assets"].as_array_mut().unwrap().push(asset);
+            assert_eq!(eligible(&data), suffix == "parts");
+        }
+        for (key, value) in [
+            ("size", json!(0)),
+            ("digest", json!("sha256:wrong")),
+            (
+                "browser_download_url",
+                json!("https://example.invalid/data"),
+            ),
+        ] {
+            let mut invalid = data.clone();
+            invalid["assets"][1][key] = value;
+            assert!(!eligible(&invalid));
+        }
+        let duplicate = data["assets"][2].clone();
+        data["assets"].as_array_mut().unwrap().push(duplicate);
+        assert!(!eligible(&data));
     }
     #[test]
     fn selects_only_the_exact_tag_and_native_package() {

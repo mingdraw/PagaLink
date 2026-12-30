@@ -459,6 +459,10 @@ static int serve_connection(int channel, uid_t owner, const char *hash) {
 }
 
 int main(int argc, char **argv) {
+#ifdef PAGALINK_NETWORK_VERSION
+    if (argc == 3 && !strcmp(argv[1], "--check-component-version"))
+        return strcmp(argv[2], PAGALINK_NETWORK_VERSION) != 0;
+#endif
     if (argc == 2 && !strcmp(argv[1], "--self-test")) {
         return !(service_tests() && test_routes() && valid_domain("db.corp.test") && !valid_domain("") &&
                  !valid_domain("a..b") && !valid_domain("bad;value") && !valid_domain("a.b-"));

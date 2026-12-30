@@ -17,7 +17,7 @@ separator = "\x1f"
 flags = env.get("CARGO_ENCODED_RUSTFLAGS", separator.join(env.get("RUSTFLAGS","").split()))
 mappings = [(Path.home(), "/builder"), (Path(env.get("CARGO_HOME", Path.home()/".cargo")), "/cargo"), (root,"/PagaLink")]
 args = [f"--remap-path-prefix={src}={label}" for src, label in mappings]
-targets = ["-p", "pagalink-session"]
+targets = []
 if os.name == "nt":
     args.extend(f"--remap-path-prefix={src.as_posix()}={label}" for src, label in mappings)
     if not plugin:
@@ -27,14 +27,30 @@ if os.name == "nt":
     targets.extend(["--target", native().msvc])
     args.append("-Ctarget-feature=+crt-static")
 env["CARGO_ENCODED_RUSTFLAGS"] = separator.join(([flags] if flags else []) + args)
+def build(*packages):
+    subprocess.run(["cargo", "build", "--release", "--locked", "--quiet", *targets, *packages],
+                   cwd=root, env=env, check=True)
+
+
+def session(key):
+    build("-p", "pagalink-session", "--no-default-features", "--features", key,
+          "--bin", PLUGINS[key])
+
+
 if plugin:
-    targets.extend(["--no-default-features", "--features", plugin, "--bin", PLUGINS[plugin]])
+    session(plugin)
 else:
-    targets.extend(["-p", "pagalink-desktop"])
-subprocess.run(["cargo", "build", "--release", "--locked", "--quiet", *targets],
-               cwd=root, env=env, check=True)
-if not plugin and not native().mac:
-    # Do not unify the service's features with those of the desktop client.
-    target = ["--target", native().msvc] if os.name == "nt" else []
-    subprocess.run(["cargo", "build", "--release", "--locked", "--quiet",
-                    "-p", "pagalink-network-service", *target], cwd=root, env=env, check=True)
+    cache = env.get("PAGALINK_COMPONENTS")
+    if cache:
+        # A fresh directory is created only by the verified baseline step.
+        import json
+        reused = set(json.loads((Path(cache) / "reused.json").read_bytes()))
+        build("-p", "pagalink-desktop")
+        for key in PLUGINS:
+            if key not in reused:
+                session(key)
+    else:
+        reused = set()
+        build("-p", "pagalink-desktop", "-p", "pagalink-session")
+    if not native().mac and "network" not in reused:
+        build("-p", "pagalink-network-service")

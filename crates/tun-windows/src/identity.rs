@@ -153,7 +153,7 @@ impl Package {
         let proof_hash = if signed_pair(&client, &service)? {
             None
         } else {
-            Some(pair.verify_file(locked(&proof_path(dir)?)?)?)
+            Some(pair.verify_file(locked(&proof_path(dir)?)?)?.0)
         };
         #[cfg(not(feature = "service"))]
         let _ = proof_hash;
@@ -294,7 +294,7 @@ pub mod peer {
         }
         Ok(())
     }
-    pub fn verify(pipe: &NamedPipeServer, dir: &Path) -> io::Result<u32> {
+    pub fn verify(pipe: &NamedPipeServer, dir: &Path, candidate: Option<&str>) -> io::Result<u32> {
         let denied = io::ErrorKind::PermissionDenied;
         let mut pid = 0;
         let mut buffer = vec![0u16; 32768];
@@ -326,9 +326,7 @@ pub mod peer {
             return Err(denied.into());
         }
         let hash = pagalink_tun_protocol::digest_file(file.try_clone()?)?;
-        if hash != client["sha256"].as_str().ok_or(denied)? {
-            return Err(denied.into());
-        }
+        let pinned = hash == client["sha256"].as_str().ok_or(denied)?;
         let service = dir.join(crate::EXE);
         match client.get("release") {
             Some(proof) => {
@@ -336,11 +334,17 @@ pub mod peer {
                     client: hash,
                     service: pagalink_tun_protocol::digest(&service)?,
                 };
-                pair.verify(proof.as_str().ok_or(denied)?)?;
+                let installed = proof.as_str().ok_or(denied)?;
+                if pinned {
+                    pair.verify(installed)?;
+                } else {
+                    let floor = pagalink_tun_protocol::release::installed_tag(installed)?;
+                    pair.verify_upgrade(&floor, candidate)?;
+                }
             }
             None => {
                 // Also covers pre-attestation installations.
-                if !signed_pair(&image, &service)? {
+                if !pinned || !signed_pair(&image, &service)? {
                     return Err(denied.into());
                 }
             }

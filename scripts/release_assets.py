@@ -97,6 +97,19 @@ def build_plugin(spec, base, out):
 
 def inventory(spec, folder):
     names = {spec.asset(target) for target in TARGETS}
+    if not spec.plugin and (any(folder.glob("*.parts")) or any(folder.glob("*.json"))):
+        for target in TARGETS:
+            name = spec.asset(target)
+            names.update([name + ".json", name + ".parts"])
+            index = folder / (name + ".json")
+            parts = folder / (name + ".parts")
+            if not all(p.is_file() and not p.is_symlink() for p in (index, parts, folder / name)):
+                raise ValueError("incomplete incremental assets")
+            manifest = json.loads(index.read_bytes())
+            if (manifest["format"] != 1 or manifest["archive"] != name
+                    or manifest["archive_sha256"] != digest(folder / name)
+                    or manifest["parts_sha256"] != digest(parts)):
+                raise ValueError("incremental assets do not match release")
     if {p.name for p in folder.iterdir()} != names or any(
             p.is_symlink() or not p.is_file() or not p.stat().st_size for p in folder.iterdir()):
         raise ValueError("missing or unexpected release assets")

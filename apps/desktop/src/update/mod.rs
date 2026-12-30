@@ -4,12 +4,13 @@ mod package;
 mod release;
 
 pub use install::confirm_launch;
+use package::Archive;
 pub use package::check_current_layout;
 use pagalink_app_core::update as api;
 pub use pagalink_app_core::update::{Command, Driver, Phase, Progress};
 pub use release::RELEASES;
 use release::{Check, Release};
-use std::{fs::File, sync::Arc};
+use std::sync::Arc;
 use tokio::{sync::watch, task::JoinSet};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -34,7 +35,7 @@ pub fn preview() -> api::Status {
 pub enum Event {
     Checked(Check),
     Progress(Progress),
-    Downloaded(File),
+    Downloaded(Archive),
     Prepared(install::Handoff),
 }
 
@@ -45,7 +46,7 @@ pub struct Controller {
     automatic_check: bool,
     jobs: JoinSet<Result<Event>>,
     progress: watch::Receiver<Progress>,
-    archive: Option<File>,
+    archive: Option<Archive>,
     handoff: Option<install::Handoff>,
 }
 
@@ -73,6 +74,14 @@ impl Controller {
     }
 
     fn phase(&mut self, phase: Phase, message: &'static str) {
+        // Keep the displayed download size in sync without changing the trusted
+        // full-package length used by verification and fallback.
+        if let (Some(display), Some(full)) = (&mut self.display, &self.status.release) {
+            let size = self.status.progress.map_or(full.size, |p| p.total);
+            if display.size != size {
+                Arc::make_mut(display).size = size;
+            }
+        }
         self.status.phase = phase;
         self.status.message = message;
         self.status.error = false;
@@ -171,8 +180,8 @@ impl Driver for Controller {
                 self.progress = rx;
                 let use_proxy = self.status.use_system_proxy;
                 self.jobs.spawn(async move {
-                    package::current()?;
-                    release::download(&release, use_proxy, progress)
+                    let root = package::current()?;
+                    release::download(&release, root, use_proxy, progress)
                         .await
                         .map(Event::Downloaded)
                 });
@@ -219,7 +228,18 @@ impl Driver for Controller {
     /// Return true only when an explicitly confirmed, verified update can exit normally.
     fn finish(&mut self, result: Result<Event>, can_install: bool) -> bool {
         match result {
-            Err(message) => self.failed(message),
+            Err(message) => {
+                if self.status.phase == Phase::Installing
+                    && self.archive.as_ref().is_some_and(|a| a.files.is_some())
+                {
+                    // A retry must not keep selecting a candidate that failed native preflight.
+                    self.archive = None;
+                    if let Some(release) = &mut self.status.release {
+                        Arc::make_mut(release).incremental = None;
+                    }
+                }
+                self.failed(message);
+            }
             Ok(Event::Checked(Check::Current)) => {
                 self.status.progress = None;
                 self.phase(Phase::Idle, "当前已是最新版本。");
@@ -248,15 +268,24 @@ impl Driver for Controller {
             Ok(Event::Downloaded(file)) => {
                 if let Some(release) = &self.status.release {
                     let prev_speed = self.status.progress.map_or(0, |p| p.bytes_per_sec);
+                    let size = file.transferred.unwrap_or(release.size);
                     self.status.progress = Some(Progress {
                         percent: 100,
-                        downloaded: release.size,
-                        total: release.size,
+                        downloaded: size,
+                        total: size,
                         bytes_per_sec: prev_speed,
                     });
                 }
+                let incremental = file.files.is_some();
                 self.archive = Some(file);
-                self.phase(Phase::Ready, "下载完成，SHA-256 校验通过。");
+                self.phase(
+                    Phase::Ready,
+                    if incremental {
+                        "增量下载完成，已校验并复用未变文件。"
+                    } else {
+                        "下载完成，SHA-256 校验通过。"
+                    },
+                );
             }
             Ok(Event::Prepared(handoff)) if can_install => {
                 self.handoff = Some(handoff);
@@ -319,13 +348,34 @@ mod tests {
         assert!(updater.status.progress.is_none());
     }
     #[test]
+    fn displayed_size_tracks_incremental_progress_and_full_retry() {
+        let mut updater = Controller::new(true);
+        let release = release::preview();
+        let full = release.size;
+        updater.finish(Ok(Event::Checked(Check::Available(release))), true);
+        for size in [128, full, 128] {
+            let progress = Progress {
+                total: size,
+                ..Progress::default()
+            };
+            updater.finish(Ok(Event::Progress(progress)), true);
+            assert_eq!(updater.status().release.unwrap().size, size);
+            assert_eq!(updater.status.release.as_ref().unwrap().size, full);
+        }
+        updater.handle(Command::Cancel, true);
+        assert_eq!(updater.status().release.unwrap().size, full);
+    }
+    #[test]
     fn only_matching_confirmed_download_can_prepare_and_never_with_active_sessions() {
         let mut updater = Controller::new(true);
         updater.finish(
             Ok(Event::Checked(Check::Available(release::preview()))),
             true,
         );
-        updater.finish(Ok(Event::Downloaded(tempfile::tempfile().unwrap())), false);
+        updater.finish(
+            Ok(Event::Downloaded(tempfile::tempfile().unwrap().into())),
+            false,
+        );
         updater.handle(Command::Install("v0.1.1".into()), false);
         assert_eq!(updater.status.message, BUSY);
         updater.handle(Command::Install("v0.1.2".into()), true);
@@ -342,7 +392,10 @@ mod tests {
             Ok(Event::Checked(Check::Available(release::preview()))),
             true,
         );
-        updater.finish(Ok(Event::Downloaded(tempfile::tempfile().unwrap())), true);
+        updater.finish(
+            Ok(Event::Downloaded(tempfile::tempfile().unwrap().into())),
+            true,
+        );
         updater.handle(Command::UseSystemProxy(true), true);
         assert!(updater.status().use_system_proxy);
         assert_eq!(updater.status.phase, Phase::Ready);

@@ -1,5 +1,6 @@
 """Package only explicitly declared session targets, never glob target/."""
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -30,12 +31,15 @@ PLUGINS = targets()
 def stage(plugin, source, destination):
     name = PLUGINS[plugin] + (".exe" if sys.platform == "win32" else "")
     src, dst = source / name, destination / name
+    reused = os.environ.get("PAGALINK_COMPONENTS")
+    if reused and (Path(reused) / name).is_file():
+        src = Path(reused) / name
     if src.is_symlink() or not src.is_file() or dst.is_symlink():
         raise ValueError(f"expected a regular plugin file for {plugin}")
     shutil.copyfile(src, dst)
     if sys.platform != "win32":
         dst.chmod(0o755)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and src.parent == source:
         subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", dst], check=True)
 
 

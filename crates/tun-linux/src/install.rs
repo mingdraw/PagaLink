@@ -41,6 +41,7 @@ pub struct Client {
     pub uid: u32,
     pub path: PathBuf,
     pub hash: String,
+    pub tag: Option<String>,
 }
 pub fn client() -> io::Result<Client> {
     let file = Path::new(DIR).join(RECORD);
@@ -57,6 +58,7 @@ pub fn client() -> io::Result<Client> {
         uid,
         path: pin["path"].as_str().ok_or(ErrorKind::InvalidData)?.into(),
         hash: pin["sha256"].as_str().ok_or(ErrorKind::InvalidData)?.into(),
+        tag: pin["tag"].as_str().map(str::to_owned),
     })
 }
 
@@ -166,6 +168,7 @@ pub fn manage(install: bool) -> io::Result<()> {
         "uid": uid,
         "path": package.desktop.to_str().ok_or(denied)?,
         "sha256": package.pair.client,
+        "tag": package.tag,
     }))
     .map_err(io::Error::other)?;
     let mut changes = Vec::new();

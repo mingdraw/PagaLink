@@ -197,6 +197,8 @@ def notes(spec, root=ROOT):
     parts.extend(["<!-- pagalink:details -->", f"[查看提交记录]({REPO}/{history})"])
     if spec.plugin:
         parts.append(f"[主程序和其他插件的对应源码]({REPO}/archive/refs/tags/{spec.base}.zip)")
+    else:
+        parts.append("手动安装只需下载对应平台的完整包。`.json` 和 `.parts` 供应用内增量更新使用。")
     parts.append("请选择与处理器匹配的版本。Intel 和 AMD 选 amd64，Apple 芯片和其他 64 位 ARM 设备选 arm64。\n\n"
                  "- Linux 解压 tar.gz 后运行 PagaLink。\n"
                  "- macOS 打开 DMG，将 PagaLink 拖到「应用程序」。使用临时签名，未经公证。\n"

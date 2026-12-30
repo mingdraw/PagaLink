@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
+#[path = "incremental.rs"]
+pub mod incremental;
+pub use incremental::Archive;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Mac,
@@ -567,8 +570,9 @@ fn extract_image(mut file: File, work: &Path) -> Result<()> {
     Err("未能卸载更新映像，请在访达中推出 PagaLink 后重试。")
 }
 
-pub fn stage(mut file: File, target: PathBuf) -> Result<Staged> {
+pub fn stage(archive: Archive, target: PathBuf) -> Result<Staged> {
     check_installed(&target, HOST)?;
+    let mut file = archive.file;
     file.rewind().map_err(|_| INVALID)?;
     let work = tempfile::Builder::new()
         .prefix(".pagalink-update-")
@@ -581,12 +585,25 @@ pub fn stage(mut file: File, target: PathBuf) -> Result<Staged> {
         fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700))
             .map_err(|_| LOCATION)?;
     }
-    #[cfg(target_os = "macos")]
-    extract_image(file, work.path())?;
-    #[cfg(windows)]
-    extract_zip(file, work.path())?;
-    #[cfg(target_os = "linux")]
-    extract_tar(file, work.path())?;
+    if let Some(entries) = archive.files {
+        let mut output = Extractor::new(work.path(), HOST);
+        for entry in entries.iter() {
+            output.write(
+                &format!("{ROOT}/{}", entry.path),
+                entry.size,
+                false,
+                (&mut file).take(entry.size),
+            )?;
+        }
+        output.finish()?;
+    } else {
+        #[cfg(target_os = "macos")]
+        extract_image(file, work.path())?;
+        #[cfg(windows)]
+        extract_zip(file, work.path())?;
+        #[cfg(target_os = "linux")]
+        extract_tar(file, work.path())?;
+    }
     Ok(Staged { work, target })
 }
 
@@ -623,6 +640,91 @@ mod tests {
             ]),
         }
         data
+    }
+    #[test]
+    fn incremental_reuses_local_files_and_validates_the_changed_stream() {
+        use flate2::{Compression, write::GzEncoder};
+        use incremental::Plan;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(ROOT);
+        let mut entries = Vec::new();
+        let mut blob = Vec::new();
+        let mut requested = 0..0;
+        let mut new_desktop = vec![];
+        for (name, exe) in files(HOST) {
+            let path = root.join(&name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut data = if exe {
+                binary(HOST, ARM)
+            } else {
+                b"text".to_vec()
+            };
+            fs::write(&path, &data).unwrap();
+            let start = blob.len();
+            if name == EXE {
+                data.push(1);
+                new_desktop = data.clone();
+            }
+            let mut gzip = GzEncoder::new(&mut blob, Compression::fast());
+            gzip.write_all(&data).unwrap();
+            gzip.finish().unwrap();
+            if name == EXE {
+                requested = start as u64..blob.len() as u64;
+            }
+            entries.push(
+                json!({"path":name,"size":data.len(),"sha256":format!("{:x}",Sha256::digest(&data)),
+                               "offset":start,"length":blob.len()-start}),
+            );
+        }
+        let index = json!({"format":1,"archive":"app","archive_sha256":"full","parts_sha256":"blob","files":entries});
+        let plan = |index: &serde_json::Value| {
+            Plan::new(
+                &root,
+                &serde_json::to_vec(index).unwrap(),
+                "app",
+                "full",
+                "blob",
+                blob.len() as u64,
+            )
+        };
+        let valid = plan(&index).unwrap();
+        assert_eq!(valid.ranges, [requested.clone()]);
+        let changed = &blob[requested.start as usize..requested.end as usize];
+        let part = |bytes: &[u8]| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        };
+        assert!(
+            plan(&index)
+                .unwrap()
+                .assemble(part(&changed[..changed.len() - 1]), 1)
+                .is_err()
+        );
+        let mut corrupt = changed.to_vec();
+        corrupt[0] ^= 1;
+        assert!(plan(&index).unwrap().assemble(part(&corrupt), 1).is_err());
+        for (key, value) in [
+            ("path", json!("../escape")),
+            ("length", json!(0)),
+            ("offset", json!(u64::MAX)),
+            ("size", json!(MAX_EXPANDED)),
+        ] {
+            let mut bad = index.clone();
+            bad["files"][0][key] = value;
+            assert!(plan(&bad).is_err());
+        }
+        let archive = valid.assemble(part(changed), changed.len() as u64).unwrap();
+        let staged = stage(archive, root.clone()).unwrap();
+        assert_eq!(
+            fs::read(staged.work.path().join(ROOT).join(EXE)).unwrap(),
+            new_desktop
+        );
+        assert_eq!(fs::read(root.join(EXE)).unwrap(), binary(HOST, ARM));
+        fs::write(root.join(EXE), new_desktop).unwrap();
+        assert!(plan(&index).unwrap().ranges.is_empty());
     }
     fn archive(bad: Option<&str>) -> File {
         archive_with(bad, &[])

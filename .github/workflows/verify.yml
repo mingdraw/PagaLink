@@ -109,11 +109,21 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
       - run: python scripts/test-plugin-update.py
       - run: python scripts/test-release.py
+      - run: python scripts/test-components.py
       - run: python scripts/test-update-watcher.py
       - name: Check the Windows component scripts and simulated effective DNS policy
         if: steps.tag.outputs.plugin == '' && runner.os == 'Windows'
         shell: powershell
         run: ./scripts/check-windows-service.ps1
+      - name: Reuse unchanged components from the last verified desktop
+        if: &desktop-release inputs.release && steps.tag.outputs.plugin == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGALINK_COMPONENTS: ${{ runner.temp }}/pagalink-components
+        shell: bash
+        run: |
+          python scripts/components.py --prepare
+          echo "PAGALINK_COMPONENTS=$PAGALINK_COMPONENTS" >> "$GITHUB_ENV"
       - if: steps.tag.outputs.plugin == '' && runner.os == 'macOS'
         run: bash scripts/package-macos.sh release
       - if: steps.tag.outputs.plugin == '' && runner.os == 'Windows'
@@ -151,6 +161,9 @@ jobs:
           '
           xvfb-run -a -s "-screen 0 1366x900x24" dbus-run-session -- \
             /usr/bin/python3 scripts/linux-smoke.py python scripts/verify-package.py --app-only --pack --smoke
+      - name: Index verified files for incremental downloads
+        if: *desktop-release
+        run: python scripts/components.py
       - if: steps.tag.outputs.plugin == ''
         name: Verify the native desktop can stage the actual release and cancel the handoff
         shell: bash

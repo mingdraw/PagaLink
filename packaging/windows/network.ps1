@@ -31,6 +31,16 @@ function Require-Hash([string]$path,[string]$hash) {
         throw 'Unexpected file digest'
     }
 }
+function Test-InstalledDriver([string]$dll,[string]$license,[string]$hash,[string]$licenseHash) {
+    try {
+        Require-Hash $dll $hash
+        Require-Hash $license $licenseHash
+        [void](Require-Signature $dll)
+        return $true
+    } catch {
+        return $false
+    }
+}
 function Assert-AppPair([string]$client,[string]$service,[string]$proof,[hashtable]$expected) {
     # The elevated Rust helper always supplies its own verified digests. Recheck
     # the staged bytes before registration, including the proof for later IPC.
@@ -86,21 +96,28 @@ try {
         [IO.File]::Copy($source,$proof)
     }
     Assert-AppPair $client $service $proof $expected
-    $zip = Join-Path $stage 'wintun.zip'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip -TimeoutSec 60
-    Require-Hash $zip '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
-    Expand-Archive -LiteralPath $zip -DestinationPath $stage
-    $dll = Join-Path $stage "wintun\bin\$env:PAGALINK_ARCH\wintun.dll"
     $hashes = @{
         amd64='e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
         arm64='f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80'
     }
-    Require-Hash $dll $hashes[$env:PAGALINK_ARCH]
-    [void](Require-Signature $dll)
-    Assert-AppPair $client $service $proof $expected
+    $licenseHash = '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2'
+    $dll = Join-Path $dir 'wintun.dll'
+    $license = Join-Path $dir 'Wintun-LICENSE.txt'
+    if (!(Test-InstalledDriver $dll $license $hashes[$env:PAGALINK_ARCH] $licenseHash)) {
+        $zip = Join-Path $stage 'wintun.zip'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip -TimeoutSec 60
+        Require-Hash $zip '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage
+        $dll = Join-Path $stage "wintun\bin\$env:PAGALINK_ARCH\wintun.dll"
+        $license = Join-Path $stage 'wintun\LICENSE.txt'
+    }
     [IO.File]::Copy($dll,(Join-Path $stage 'wintun.dll'))
-    [IO.File]::Copy((Join-Path $stage 'wintun\LICENSE.txt'),(Join-Path $stage 'Wintun-LICENSE.txt'))
+    [IO.File]::Copy($license,(Join-Path $stage 'Wintun-LICENSE.txt'))
+    Require-Hash (Join-Path $stage 'wintun.dll') $hashes[$env:PAGALINK_ARCH]
+    Require-Hash (Join-Path $stage 'Wintun-LICENSE.txt') $licenseHash
+    [void](Require-Signature (Join-Path $stage 'wintun.dll'))
+    Assert-AppPair $client $service $proof $expected
     $record = @{path=$client;sha256=$expected.client}
     if ($expected.proof) { $record.release = [IO.File]::ReadAllText($proof) }
     $json = $record | ConvertTo-Json -Compress
