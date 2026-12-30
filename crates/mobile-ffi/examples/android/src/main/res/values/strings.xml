@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="start_tunnel">申请系统授权并启用仅 VPN 流量</string>
+    <string name="stop_tunnel">停用虚拟网卡</string>
+    <string name="tunnel_off">已停用</string>
+    <string name="tunnel_starting">正在启用虚拟网卡</string>
+    <string name="tunnel_recovering">正在恢复网络</string>
+    <string name="tunnel_split">仅 VPN 流量</string>
+    <string name="tunnel_all">全部流量</string>
+    <string name="tunnel_fallback">已恢复仅 VPN 流量</string>
+    <string name="tunnel_failed">虚拟网卡未能启动</string>
+    <string name="notification_title">PagaLink · 仅 VPN 流量</string>
+</resources>
