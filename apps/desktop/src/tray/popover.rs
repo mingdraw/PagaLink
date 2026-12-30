@@ -39,11 +39,9 @@ const SEARCH_AUTO_THRESHOLD: usize = 8;
 /// Estimate popover height from visible rows, state, search bar, and alert banners
 /// so the window aligns cleanly to whole rows without blank space or mid-row clipping.
 fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool) -> f32 {
-    let total = view.config.profiles.len();
+    let total = view.matrix_profiles().count();
     let online = view
-        .config
-        .profiles
-        .iter()
+        .matrix_profiles()
         .filter(|p| view.phase(p.id) == Phase::Ready)
         .count();
     let header_h = if online > 0 {
@@ -58,9 +56,7 @@ fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool)
         .filter(|i| i.selected.is_none())
         .count();
     let waiting = view
-        .config
-        .profiles
-        .iter()
+        .matrix_profiles()
         .any(|p| view.phase(p.id) == Phase::Waiting)
         || view.node_question.is_some();
     let alert_count = usize::from(waiting) + usize::from(unresolved > 0);
@@ -88,14 +84,14 @@ fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool)
             expanded_count as f32 * ROW_ACTIVE_H + (shown - expanded_count) as f32 * ROW_COMPACT_H;
         rows_h + shown.saturating_sub(1) as f32 + 10.
     };
-    // Outer border (2) + header + divider (1) + strip + alerts + section + search + list + bottom margin (10) + footer.
-    (2. + header_h + 1. + STRIP_H + alert_h + section_h + search_h + list_h + 10. + FOOTER_H)
+    // Both the local entrance and the independent egress have a fixed strip.
+    (2. + header_h + 1. + 2. * STRIP_H + alert_h + section_h + search_h + list_h + 10. + FOOTER_H)
         .min(540.)
 }
 
 pub(crate) fn popover_height(view: &View) -> f32 {
-    let all: Vec<&Profile> = view.config.profiles.iter().collect();
-    let search_open = view.config.profiles.len() >= SEARCH_AUTO_THRESHOLD;
+    let all: Vec<&Profile> = view.matrix_profiles().collect();
+    let search_open = view.matrix_profiles().count() >= SEARCH_AUTO_THRESHOLD;
     desired_height(view, &all, search_open)
 }
 
@@ -391,9 +387,7 @@ impl Render for PopoverPart {
                 match kind {
                     PartKind::Header => popover.render_header_part(&v, c).into_any_element(),
                     PartKind::Row(id) => v
-                        .config
-                        .profiles
-                        .iter()
+                        .matrix_profiles()
                         .find(|p| p.id == id)
                         .map(|p| popover.render_vpn_row(&v, p, c, cx).into_any_element())
                         .unwrap_or_else(|| div().into_any_element()),
@@ -495,7 +489,7 @@ impl TrayPopover {
             }
         });
         let view = client.view();
-        let total = view.config.profiles.len();
+        let total = view.matrix_profiles().count();
         let search_open = total >= SEARCH_AUTO_THRESHOLD;
         let last_height = f32::from(window.viewport_size().height);
         let dark = view
@@ -515,9 +509,7 @@ impl TrayPopover {
             draws: 0,
         });
         let row_parts = view
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .map(|p| {
                 let id = p.id;
                 let part = cx.new(|_| PopoverPart {
@@ -558,11 +550,9 @@ impl TrayPopover {
     }
 
     fn render_header_part(&self, v: &View, c: theme::Colors) -> Div {
-        let total = v.config.profiles.len();
+        let total = v.matrix_profiles().count();
         let online = v
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .filter(|p| v.phase(p.id) == Phase::Ready)
             .count();
         let (rx_rate, tx_rate, series) = self
@@ -579,8 +569,8 @@ impl TrayPopover {
     fn sync_row_parts(&mut self, view: &View, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         self.row_parts
-            .retain(|id, _| view.config.profiles.iter().any(|p| p.id == *id));
-        for p in &view.config.profiles {
+            .retain(|id, _| view.matrix_profiles().any(|p| p.id == *id));
+        for p in view.matrix_profiles() {
             self.row_parts.entry(p.id).or_insert_with(|| {
                 let id = p.id;
                 cx.new(|_| PopoverPart {
@@ -662,7 +652,7 @@ impl TrayPopover {
 
     pub(crate) fn refresh_telemetry(&mut self, cx: &mut Context<Self>) {
         App::notify(cx, self.header_part.entity_id());
-        for p in &self.frame.config.profiles {
+        for p in self.frame.matrix_profiles() {
             if self.frame.phase(p.id) == Phase::Ready
                 && let Some(part) = self.row_parts.get(&p.id)
             {
@@ -814,7 +804,7 @@ impl TrayPopover {
         online: usize,
         cx: &Context<Self>,
     ) -> (bool, bool, Vec<&'a Profile>) {
-        let total = v.config.profiles.len();
+        let total = v.matrix_profiles().count();
         let online_only = self.online_only && online > 0;
         let query = if self.search_open && total >= SEARCH_BUTTON_THRESHOLD {
             self.search
@@ -825,9 +815,7 @@ impl TrayPopover {
             String::new()
         };
         let filtered = v
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .filter(|p| {
                 if online_only {
                     let active = v.phase(p.id).active() || v.approval_notice(p.id).is_some();
@@ -857,7 +845,7 @@ impl TrayPopover {
         c: theme::Colors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let total = v.config.profiles.len();
+        let total = v.matrix_profiles().count();
         let unresolved = v
             .conflicts
             .items
@@ -865,9 +853,7 @@ impl TrayPopover {
             .filter(|i| i.selected.is_none())
             .count();
         let waiting = v
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .find(|p| v.phase(p.id) == Phase::Waiting)
             .map(|p| p.id)
             .or_else(|| v.node_question.as_ref().map(|q| q.session.profile));
@@ -1070,7 +1056,7 @@ impl TrayPopover {
             .overflow_y_scroll()
             .p(px(4.))
             .gap(px(0.));
-        if v.config.profiles.is_empty() {
+        if total == 0 {
             list = list.child(
                 with_test_id!(
                     row()
@@ -1206,12 +1192,112 @@ impl TrayPopover {
             .child(header)
             .child(line(c))
             .child(global_strip)
+            .child(egress_strip(v, c, Some(cx)))
             .when(has_alert, |d| d.child(alerts.mb(px(8.))))
             .when_some(section_bar, |d, bar| d.child(bar))
             .when_some(search_bar, |d, bar| d.child(bar))
             .child(grouped_list)
             .child(footer)
     }
+}
+
+fn egress_strip(v: &View, c: theme::Colors, mut cx: Option<&mut Context<TrayPopover>>) -> Div {
+    let selected = v.selected_egress();
+    let phase = selected.map_or(Phase::Offline, |p| v.phase(p.id));
+    let active = phase.active();
+    let mode = selected.and_then(|p| {
+        v.sessions
+            .get(&p.id)
+            .and_then(|s| s.clash.as_ref().map(|s| s.mode))
+            .or_else(|| v.config.clash_defaults.get(&p.id).and_then(|d| d.mode))
+    });
+    let detail = selected.map_or_else(
+        || "添加订阅".into(),
+        |p| {
+            let mode = mode.map_or("订阅默认", crate::ui::egress::mode_label);
+            format!("{} · {mode}", p.alias)
+        },
+    );
+    let color = match phase {
+        Phase::Ready if matches!(v.tun, pagalink_tun::Status::Fallback(_)) => c.warn,
+        Phase::Ready => c.good,
+        _ if active => c.warn,
+        _ => c.muted,
+    };
+    let mut link = with_test_id!(
+        row()
+            .id("tray-egress-manage")
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .gap(px(6.))
+            .role(Role::Button)
+            .aria_label("管理流量出口")
+            .cursor_pointer()
+            .child(components::glow_dot(color, phase == Phase::Ready))
+            .child(title("流量出口", 12., c.ink).flex_none())
+            .child(text(detail, 11.5, c.sub).flex_1().min_w_0().truncate())
+            .child(icon("chevron-right", 13., c.muted))
+    );
+    if let Some(ctx) = cx.as_deref_mut() {
+        link =
+            link.on_click(ctx.listener(|this, _, w, cx| {
+                this.trigger_open(Destination::Page(Page::Egress), w, cx)
+            }));
+    }
+    let strip = row()
+        .flex_none()
+        .h(px(STRIP_H))
+        .px(px(12.))
+        .gap(px(8.))
+        .child(link);
+    let Some(profile) = selected else {
+        return strip;
+    };
+    let stopping = phase == Phase::Stopping;
+    if let Some(ctx) = cx {
+        let id = profile.id;
+        return strip.child(components::compact_switch(
+            ctx,
+            c,
+            "tray-toggle-egress",
+            active,
+            c.good,
+            false,
+            stopping,
+            if active {
+                "停用出口"
+            } else {
+                "启用出口"
+            },
+            move |this, w, cx| {
+                let view = this.client.view();
+                if view.selected_egress().map(|p| p.id) != Some(id)
+                    || view.phase(id) != phase
+                    || stopping
+                {
+                    return;
+                }
+                let action = if active {
+                    Action::Stop(id)
+                } else if view.can_connect(id) {
+                    Action::Start {
+                        profile: id,
+                        password: None,
+                        remember: false,
+                    }
+                } else {
+                    return this.trigger_open(Destination::Page(Page::Egress), w, cx);
+                };
+                if this.client.send(action).is_err() {
+                    this.trigger_open(Destination::Page(Page::Egress), w, cx);
+                }
+            },
+        ));
+    }
+    strip.child(components::compact_switch_visual(
+        c, active, c.good, false, stopping,
+    ))
 }
 
 fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>) -> Div {
@@ -1226,7 +1312,8 @@ fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>
         let ready = v.service == ServiceState::Ready;
         let enabled = v.config.tunnel_enabled;
         let fallback = matches!(v.tun, Status::Fallback(_));
-        let full = v.config.tunnel_all && !fallback;
+        let locked = v.egress_locks_tunnel_mode();
+        let full = (v.config.tunnel_all || locked) && !fallback;
         let color = match v.tun {
             Status::Running | Status::Full => c.good,
             Status::Fallback(_) | Status::Authorizing | Status::Recovering => c.warn,
@@ -1263,6 +1350,12 @@ fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>
             )
             .on_click(cx.listener(move |this, _, _, _| {
                 let view = this.client.view();
+                if view.egress_locks_tunnel_mode() {
+                    if target_all && fallback {
+                        let _ = this.client.send(Action::RetryTunnel);
+                    }
+                    return;
+                }
                 let mut cfg = view.copy_config();
                 if cfg.tunnel_all != target_all {
                     cfg.tunnel_all = target_all;
@@ -1288,7 +1381,12 @@ fn render_global_strip(v: &View, c: theme::Colors, cx: &mut Context<TrayPopover>
                     .bg(rgb(c.base))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .child(mode_btn("tray-tun-split", "仅VPN", false, cx))
+                    .child(mode_btn(
+                        "tray-tun-split",
+                        if locked { "仅VPN · 锁定" } else { "仅VPN" },
+                        false,
+                        cx,
+                    ))
                     .child(mode_btn("tray-tun-all", "全部", true, cx)),
             );
         if ready || enabled {
@@ -1366,9 +1464,7 @@ impl Render for TrayPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.client.view();
         let online = view
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .filter(|p| view.phase(p.id) == Phase::Ready)
             .count();
         if online == 0 {
@@ -1462,12 +1558,10 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
     let _ = cx;
     let c = theme::Colors::new(dark);
     let online = view
-        .config
-        .profiles
-        .iter()
+        .matrix_profiles()
         .filter(|p| view.phase(p.id) == Phase::Ready)
         .count();
-    let total = view.config.profiles.len();
+    let total = view.matrix_profiles().count();
     let unresolved = view
         .conflicts
         .items
@@ -1475,9 +1569,7 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
         .filter(|i| i.selected.is_none())
         .count();
     let waiting = view
-        .config
-        .profiles
-        .iter()
+        .matrix_profiles()
         .any(|p| view.phase(p.id) == Phase::Waiting)
         || view.node_question.is_some();
     let (rx_rate, tx_rate) = telemetry.total_rates();
@@ -1497,7 +1589,8 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
             let ready = view.service == ServiceState::Ready;
             let enabled = view.config.tunnel_enabled;
             let fallback = matches!(view.tun, Status::Fallback(_));
-            let full = view.config.tunnel_all && !fallback;
+            let locked = view.egress_locks_tunnel_mode();
+            let full = (view.config.tunnel_all || locked) && !fallback;
             let color = match view.tun {
                 Status::Running | Status::Full => c.good,
                 Status::Fallback(_) | Status::Authorizing | Status::Recovering => c.warn,
@@ -1539,7 +1632,10 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
                         .bg(rgb(c.base))
                         .border_1()
                         .border_color(rgb(c.line))
-                        .child(mode_chip("仅VPN", !full))
+                        .child(mode_chip(
+                            if locked { "仅VPN · 锁定" } else { "仅VPN" },
+                            !full,
+                        ))
                         .child(mode_chip("全部", full)),
                 );
             if ready || enabled {
@@ -1667,7 +1763,7 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
         .p(px(4.))
         .gap(px(0.));
     let mut prev_expanded = false;
-    for (idx, p) in view.config.profiles.iter().enumerate() {
+    for (idx, p) in view.matrix_profiles().enumerate() {
         let phase = view.phase(p.id);
         let has_approval = view.approval_notice(p.id).is_some();
         let expanded = phase != Phase::Offline || has_approval;
@@ -1778,6 +1874,7 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
         .child(header)
         .child(line(c))
         .child(global_strip)
+        .child(egress_strip(view, c, None))
         .when(has_alert, |d| d.child(alerts.mb(px(8.))))
         .when_some(section_bar, |d, bar| d.child(bar))
         .child(grouped_list)

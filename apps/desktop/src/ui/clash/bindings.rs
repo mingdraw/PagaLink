@@ -1,65 +1,7 @@
-//! Local routing rules are displayed alongside, but never written into, a
-//! provider's downloaded catalog. An editor may have a different source.
+//! Choose a group for this subscription. Rules only hold the stable local group id.
 use super::*;
-use pagalink_contracts::wire::ClashBinding;
 
 impl Dashboard {
-    pub(super) fn bound_routes(&self, policy: &ClashState) -> Vec<ClashRoute> {
-        let view = self.client.view();
-        let profile = match self.page {
-            Page::Details(id) => view.profile(id),
-            Page::Edit(Some(_)) => self
-                .clash_preview
-                .as_ref()
-                .and_then(|p| p.draft.as_ref())
-                .map(|d| d.profile()),
-            _ => None,
-        };
-        let Some(p) = profile.filter(|p| view.config.has_clash_bindings(p.id)) else {
-            return vec![];
-        };
-        let Some(source) = p.clash_source() else {
-            return vec![];
-        };
-        let names: std::collections::HashMap<_, _> = policy
-            .group_names()
-            .map(|name| (ClashGroupKey::new(source, name), name))
-            .collect();
-        view.config
-            .rules
-            .iter()
-            .filter(|r| r.profile == p.id)
-            .filter_map(|r| {
-                let RuleKind::ClashGroup(group) = r.kind else {
-                    return None;
-                };
-                let target = names.get(&group)?.to_string();
-                let hit = ClashBinding {
-                    group,
-                    pattern: r.pattern.clone(),
-                    port: r.port,
-                }
-                .hit(None);
-                Some(ClashRoute { target, hit })
-            })
-            .collect()
-    }
-
-    pub(crate) fn binding_label<'a>(
-        &'a self,
-        view: &'a View,
-        id: Uuid,
-        kind: RuleKind,
-    ) -> Option<&'a str> {
-        let RuleKind::ClashGroup(key) = kind else {
-            return None;
-        };
-        let source = view.profile(id)?.clash_source()?;
-        self.binding_policy(view, id)?
-            .group_names()
-            .find(|name| ClashGroupKey::new(source, name) == key)
-    }
-
     pub(crate) fn binding_picker(&self, view: &View, p: &Profile, c: Colors, cx: &mut Ui) -> Div {
         let mut panel = col().gap(px(8.));
         let mut bar = row().child(title("目标策略组", 13., c.ink));
@@ -72,20 +14,27 @@ impl Dashboard {
             } else if let Some(error) = self.clash_preview.as_ref().and_then(Preview::load_error) {
                 return panel.child(bar).child(text(error.to_string(), 13., c.bad));
             } else {
-                "请先在「编辑分流」中拉取订阅并保存，再选择策略组。"
+                "请先在「编辑订阅」中拉取订阅并保存，再选择策略组。"
             };
             return panel.child(bar).child(subtitle(message, c));
         };
         let names = policy.group_names().collect::<Vec<_>>();
-        let selected = names.iter().position(|name| {
-            self.rule_kind == RuleKind::ClashGroup(ClashGroupKey::new(source, name))
-        });
-        let mut indices = groups::visible_groups(policy, &names);
-        if let Some(i) = selected
-            && !indices.contains(&i)
-        {
-            indices.push(i);
-        }
+        let Some(mapping) = self.egress.mapping.filter(|m| m.profile == p.id) else {
+            return panel;
+        };
+        let key = view
+            .config
+            .egress
+            .subscriptions
+            .get(&p.id)
+            .and_then(|m| match mapping.group {
+                Some(group) => m.group_map.get(&group).copied(),
+                None => m.default_proxy_group,
+            });
+        let selected = names
+            .iter()
+            .position(|name| Some(ClashGroupKey::new(source, name)) == key);
+        let indices: Vec<_> = (0..names.len()).collect();
         let pages = indices.len().div_ceil(GROUPS);
         let initial = indices
             .iter()
@@ -102,7 +51,7 @@ impl Dashboard {
                 .truncate()
                 .flex_1()
                 .min_w_0()
-        } else if matches!(self.rule_kind, RuleKind::ClashGroup(_)) {
+        } else if key.is_some() {
             text("原组已失效，请重新选择", 13., c.bad).flex_1()
         } else {
             text("请选择", 13., c.sub).flex_1()
@@ -138,11 +87,7 @@ impl Dashboard {
             cx,
         ));
         if policy.mode != ClashMode::Rule {
-            panel = panel.child(text(
-                "当前为全局或直连模式，切回规则模式后启用此绑定的策略组。",
-                13.,
-                c.warn,
-            ));
+            panel = panel.child(text("切回规则模式后使用此映射。", 13., c.warn));
         }
         panel
     }

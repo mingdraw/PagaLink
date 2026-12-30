@@ -427,6 +427,21 @@ impl Flow {
             binding,
         })
     }
+    pub fn request_egress(
+        &mut self,
+        revision: u64,
+        target: Target,
+        policy: ClashOverride,
+    ) -> Result<()> {
+        self.relay = true;
+        self.mux.out.send(Message::OpenEgress {
+            flow: self.id,
+            revision,
+            target,
+            transport: self.transport,
+            policy,
+        })
+    }
     pub fn request(
         &mut self,
         revision: u64,

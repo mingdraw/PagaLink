@@ -25,6 +25,7 @@ mod clash;
 pub(crate) mod components;
 mod connection;
 mod connections;
+pub(crate) mod egress;
 #[cfg(all(feature = "visual-check", debug_assertions))]
 pub(crate) use captcha::test_image;
 mod markdown;
@@ -52,6 +53,8 @@ pub(crate) use vpn_icons::protocol_icon;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Home,
+    Egress,
+    EgressRule(Option<Uuid>),
     Details(Uuid),
     Edit(Option<Uuid>),
     Login(Uuid),
@@ -563,6 +566,7 @@ pub struct Dashboard {
     clash_preview: Option<clash::Preview>,
     clash_link: clash::EditorLink,
     clash_filters: Option<[Entity<InputState>; 2]>,
+    egress: egress::Editor,
     bound: Option<Uuid>,
     diagnostic: Option<Target>,
     diagnostic_transport: Transport,
@@ -894,6 +898,7 @@ impl Dashboard {
             clash_preview: None,
             clash_link: Default::default(),
             clash_filters: None,
+            egress: Default::default(),
             bound: None,
             diagnostic: None,
             diagnostic_transport: Transport::Tcp,
@@ -971,7 +976,8 @@ impl Dashboard {
             self.error = Some(e.to_string());
         }
     }
-    fn queue_save(&mut self, version: u64, config: Settings, next: Page) -> Reply<()> {
+    fn queue_save(&mut self, version: u64, mut config: Settings, next: Page) -> Reply<()> {
+        config.egress.reconcile(&config.profiles);
         Router::validate(&config)?;
         if self.pending.is_none() {
             self.client.send(Action::Save(version, config))?;
@@ -1056,10 +1062,18 @@ impl Dashboard {
     }
 
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
-        // Restoring a forgotten subscription uses the profile editor, but is
-        // still a login step in a batch. Keep the remaining prompts queued.
+        // A missing subscription link can only be restored in the editor.
         let login = matches!(page, Page::Login(_));
         let page = match page {
+            Page::Details(id)
+                if self
+                    .client
+                    .view()
+                    .profile(id)
+                    .is_some_and(|p| p.protocol.is_egress()) =>
+            {
+                Page::Egress
+            }
             Page::Login(id)
                 if self
                     .client
@@ -1080,9 +1094,16 @@ impl Dashboard {
         self.review_identity = None;
         self.clash = Default::default();
         self.clash_link = Default::default();
-        // Never carry unsaved editor choices back to Details. The reverse
-        // direction can share an in-flight local read for the same profile.
-        if !matches!((self.page, page), (Page::Details(from), Page::Edit(Some(to)) | Page::Rule(to)) if from == to)
+        // Reuse only a local cache read for the very same subscription. An
+        // editor draft, including a half-finished refresh, never crosses pages.
+        let shared_cache = matches!(
+            self.page,
+            Page::Home | Page::Egress | Page::Rules | Page::Diagnose
+        ) && (matches!(
+            page,
+            Page::Home | Page::Egress | Page::Rules | Page::Diagnose
+        ) || matches!(page,Page::Edit(Some(id)) if self.egress.preview_id==Some(id)));
+        if !shared_cache
             || self
                 .clash_preview
                 .as_ref()
@@ -1090,7 +1111,7 @@ impl Dashboard {
         {
             self.clash_preview = None;
         }
-        self.clash.all_rules = matches!(page, Page::Details(_)) || self.clash_preview.is_some();
+        self.clash.all_rules = self.clash_preview.is_some();
         self.clash_filters = None;
         self.connections = Default::default();
         self.editing_rule = None;
@@ -1102,6 +1123,7 @@ impl Dashboard {
             self.creds_expanded = None;
             self.logs_expanded = None;
         }
+        let previous_page = self.page;
         self.page = page;
         self.challenge = None;
         self.terminal_choices = Default::default();
@@ -1118,6 +1140,7 @@ impl Dashboard {
         self.bound = None;
         let view = self.client.view();
         let config = &view.config;
+        self.prepare_egress(previous_page, &view, window, cx);
         match page {
             Page::Plugins
                 if view.capabilities.supports_plugin_upgrade
@@ -1278,13 +1301,6 @@ impl Dashboard {
                 };
                 self.fields.push(field(window, cx, hint, value, false));
                 self.bind_change(0, cx);
-                if let Page::Details(id) = page
-                    && view
-                        .profile(id)
-                        .is_some_and(|p| p.protocol == Protocol::Mihomo)
-                {
-                    self.init_clash_filters(window, cx);
-                }
                 if page == Page::Diagnose {
                     self.bind_form(window, cx, Self::submit_diagnose);
                 }
@@ -1438,7 +1454,10 @@ impl Dashboard {
             .on_mouse_down(MouseButton::Left, stop_titlebar_press)
             .child(brand_home);
 
-        let home_active = matches!(self.page, Page::Home | Page::Details(_));
+        let home_active = matches!(
+            self.page,
+            Page::Home | Page::Details(_) | Page::Egress | Page::EgressRule(_)
+        ) || matches!(self.page, Page::Edit(_)) && self.protocol.is_egress();
         let route_active = self.page == Page::Rules;
         let route_node = row().id("route");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
@@ -1810,14 +1829,15 @@ impl Render for Dashboard {
                 .appearance
                 .is_dark(crate::desktop::is_system_dark(window.appearance())),
         );
-        self.selected
-            .retain(|id| !view.phase(*id).active() && view.profile(*id).is_some());
+        self.selected.retain(|id| {
+            !view.phase(*id).active() && view.profile(*id).is_some_and(|p| !p.protocol.is_egress())
+        });
         if let Some((version, next)) = self.pending
             && view.version > version
         {
             self.pending = None;
-            if let Page::Details(id) = next
-                && self.page == Page::Edit(Some(id))
+            if let Page::Edit(Some(id)) = self.page
+                && matches!(next, Page::Egress | Page::Details(_))
                 && self.login_profile.as_ref().is_some_and(|submitted| {
                     submitted.protocol == Protocol::Mihomo && view.profile(id) == Some(submitted)
                 })
@@ -1901,8 +1921,9 @@ impl Render for Dashboard {
         } else {
             (24., 14., 12.)
         };
-        let pinned_home =
-            self.page == Page::Home && !view.config.profiles.is_empty() && viewport_h >= 540.;
+        let pinned_home = self.page == Page::Home
+            && view.matrix_profiles().next().is_some()
+            && viewport_h >= 540.;
         if self.drag.is_some() && !cx.has_active_drag() {
             self.drag = None;
         }
@@ -1914,8 +1935,15 @@ impl Render for Dashboard {
         let content_w = (viewport_w - pad_x * 2.).max(320.);
         let topbar_size = size(viewport_w, topbar_h);
         let unresolved = self.prepare_overview(&view, c, topbar_size, content_w, chrome, cx);
+        if matches!(self.page, Page::Home | Page::Egress | Page::Diagnose)
+            || self.page == Page::Rules && self.catalog.show_egress
+        {
+            self.poll_egress(&view, cx);
+        }
         let body = match self.page {
             Page::Home => self.home(&view, content_w, pad_y, pinned_home, c, cx),
+            Page::Egress => self.egress_page(&view, c, cx),
+            Page::EgressRule(id) => self.egress_form(id, &view, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),
             Page::Edit(id) => {
                 self.poll_clash_preview(&view, cx);
@@ -2051,9 +2079,17 @@ impl Render for Dashboard {
                 _ => false,
             };
         self.client.set_tick_needed(needs_tick);
-        let content = if pinned_home {
+        if self.page == Page::Egress {
+            main = main.child(self.egress_header(&view, c, cx).px(px(pad_x)).pt(px(pad_y)));
+        }
+        let builtin_rules = self.page == Page::Egress && self.egress.tab == egress::Tab::Builtin;
+        let content = if pinned_home || builtin_rules {
             div()
-                .id("page-home-pinned")
+                .id(if pinned_home {
+                    "page-home-pinned"
+                } else {
+                    "page-egress-builtin"
+                })
                 .min_h_0()
                 .flex_1()
                 .w_full()
@@ -2061,10 +2097,14 @@ impl Render for Dashboard {
                 .flex_col()
                 .px(px(pad_x))
                 .pt(px(pad_y))
+                .when(builtin_rules, |d| d.pb(px(pad_y)))
                 .child(body)
                 .into_any_element()
         } else {
-            let full_width = matches!(self.page, Page::Home | Page::Rules | Page::Connections);
+            let full_width = matches!(
+                self.page,
+                Page::Home | Page::Rules | Page::Connections | Page::Egress
+            );
             div()
                 .id(SharedString::from(format!(
                     "page-{}",

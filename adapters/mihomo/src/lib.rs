@@ -1,11 +1,12 @@
 //! Mihomo is linked only into its own session process.
 #![deny(unsafe_op_in_unsafe_fn)]
 mod bridge;
+mod engine;
 mod subscription;
 use async_trait::async_trait;
-use bridge::PolicyInput;
+use engine::{ClashCore, PolicyInput};
 use pagalink_contracts::{wire::*, *};
-use pagalink_transport::{Adapter, Prompts, Tcp, Tunnel, Udp};
+use pagalink_transport::{Adapter, ClashRequest, Prompts, Tcp, Tunnel, Udp};
 use pagalink_vpn_net::Gateway;
 use std::{
     collections::{HashMap, HashSet},
@@ -39,13 +40,15 @@ impl Adapter for Mihomo {
     ) -> Result<(ClashState, ClashCache)> {
         let source = config.clash_source().ok_or(Fault::InvalidProfile)?;
         let (_, doc) = Subscription::login(&config, link, &Prompts::channel().0).await?;
-        let publication = bridge::load(
-            PolicyInput::Download { source, doc },
-            policy_dir()?,
-            true,
-            None,
-        )
-        .await?;
+        let publication = engine::engine()
+            .load(
+                PolicyInput::Download { source, doc },
+                policy_dir()?,
+                true,
+                None,
+                false,
+            )
+            .await?;
         Ok((publication.state, publication.cache.ok_or(Fault::Protocol)?))
     }
     async fn check_gateway(
@@ -86,15 +89,21 @@ impl Adapter for Mihomo {
         };
         prompts.preparing().await?;
         let home = policy_dir()?;
-        let publication = bridge::load(input, home.clone(), false, prompts.clash_defaults).await?;
+        let core = engine::engine();
+        let legacy = prompts.legacy_clash_routes;
+        let publication = core
+            .load(input, home.clone(), false, prompts.clash_defaults, legacy)
+            .await?;
         Ok(Arc::new(Session {
+            core,
+            legacy,
             source,
             subscription,
             home,
             policy: Mutex::new(Policy {
                 groups: group_index(source, &publication.state),
                 state: publication.state,
-                capture: publication.capture.unwrap_or_default(),
+                capture: publication.legacy_capture,
                 due: Instant::now() + interval,
                 cache: None,
                 changed: false,
@@ -106,6 +115,8 @@ impl Adapter for Mihomo {
 }
 
 struct Session {
+    core: Arc<dyn ClashCore>,
+    legacy: bool,
     source: Uuid,
     subscription: Subscription,
     home: Arc<tempfile::TempDir>,
@@ -132,8 +143,10 @@ fn group_index(source: Uuid, state: &ClashState) -> HashMap<ClashGroupKey, Strin
 
 impl Policy {
     fn grants(&self) -> Grants {
-        // These are capture hints for split TUN and conflict presentation.
-        // MATCH and compound rules stay inside the ordered Mihomo policy.
+        // New hosts own egress routing. Only IPC <=31 requests capture hints.
+        if self.capture.is_empty() && self.manual.is_empty() {
+            return Grants::default();
+        }
         let mut routes = self.manual.clone();
         let mut seen = HashSet::new();
         let mut bytes = 0;
@@ -180,10 +193,9 @@ impl Policy {
 #[async_trait]
 impl Tunnel for Session {
     fn set_manual_routes(&self, routes: Vec<Resource>) -> Result<()> {
-        if routes.len() > MAX_RESOURCES
-            || routes
-                .iter()
-                .any(|r| !Protocol::Mihomo.plugin().accepts_route(r))
+        if (!self.legacy && !routes.is_empty())
+            || routes.len() > MAX_RESOURCES
+            || routes.iter().any(|r| !r.manual())
         {
             return Err(Fault::Protocol);
         }
@@ -199,7 +211,7 @@ impl Tunnel for Session {
             (explicit || Instant::now() >= p.due, p.pending.take())
         };
         if let Some(choice) = choice {
-            bridge::choose(choice).await?;
+            self.core.select(choice).await?;
             let mut policy = self.policy.lock().unwrap();
             match choice {
                 ClashChoice::Mode(mode) => policy.state.mode = mode,
@@ -217,16 +229,19 @@ impl Tunnel for Session {
                 .await
                 .map_err(|_| Fault::GatewayTimeout)??;
                 let interval = doc.interval;
-                let next = bridge::load(
-                    PolicyInput::Download {
-                        source: self.source,
-                        doc,
-                    },
-                    self.home.clone(),
-                    false,
-                    None,
-                )
-                .await?;
+                let next = self
+                    .core
+                    .load(
+                        PolicyInput::Download {
+                            source: self.source,
+                            doc,
+                        },
+                        self.home.clone(),
+                        false,
+                        None,
+                        self.legacy,
+                    )
+                    .await?;
                 Ok((next, interval))
             }
             .await;
@@ -259,7 +274,7 @@ impl Tunnel for Session {
             p.due = Instant::now() + interval;
             p.groups = group_index(self.source, &next.state);
             p.state = next.state;
-            p.capture = next.capture.unwrap_or_default();
+            p.capture = next.legacy_capture;
         }
         Ok(self.policy.lock().unwrap().grants())
     }
@@ -281,68 +296,70 @@ impl Tunnel for Session {
         std::mem::take(&mut self.policy.lock().unwrap().changed)
     }
     async fn dial_tcp(&self, target: Target) -> Result<Tcp> {
-        Ok(Tcp::new(
-            bridge::open(target, Transport::Tcp, false, None).await.0?,
-            Vec::new(),
-        ))
+        self.core.dial_tcp(target, None, false).await.0
     }
     async fn dial_clash(
         &self,
         target: Target,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashRequest>,
     ) -> (Result<Tcp>, Option<Box<ClashTrace>>) {
-        let (stream, trace) = self.open(target, Transport::Tcp, binding).await;
-        (stream.map(|conn| Tcp::new(conn, Vec::new())), trace)
+        match self.direction(&target, Transport::Tcp, binding) {
+            Ok(policy) => self.core.dial_tcp(target, policy, true).await,
+            Err(e) => (Err(e), None),
+        }
     }
     async fn dial_udp(&self, target: Target) -> Result<Udp> {
-        Ok(bridge::open(target, Transport::Udp, false, None)
-            .await
-            .0?
-            .into_udp())
+        self.core.dial_udp(target, None, false).await.0
     }
     async fn dial_clash_udp(
         &self,
         target: Target,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashRequest>,
     ) -> (Result<Udp>, Option<Box<ClashTrace>>) {
-        let (stream, trace) = self.open(target, Transport::Udp, binding).await;
-        (stream.map(bridge::Stream::into_udp), trace)
+        match self.direction(&target, Transport::Udp, binding) {
+            Ok(policy) => self.core.dial_udp(target, policy, true).await,
+            Err(e) => (Err(e), None),
+        }
     }
     async fn health(&self) -> Result<()> {
         Ok(())
     }
     async fn shutdown(&self) {
-        bridge::stop().await;
+        self.core.stop().await;
     }
 }
 
 impl Session {
-    async fn open(
+    fn direction(
         &self,
-        target: Target,
+        target: &Target,
         transport: Transport,
-        binding: Option<ClashBinding>,
-    ) -> (Result<bridge::Stream>, Option<Box<ClashTrace>>) {
-        let bound = if let Some(rule) = binding {
-            let p = self.policy.lock().unwrap();
-            if !rule.matches(&target)
-                || !p.manual.iter().any(|r| {
-                    r.pattern == rule.pattern
-                        && r.first == rule.port.unwrap_or(1)
-                        && r.last == rule.port.unwrap_or(u16::MAX)
-                })
-            {
-                return (Err(Fault::AccessDenied), None);
+        binding: Option<ClashRequest>,
+    ) -> Result<Option<ClashOverride>> {
+        let rule = match binding {
+            None => return Ok(None),
+            Some(ClashRequest::Egress(policy)) if !self.legacy && policy.valid() => {
+                return Ok(Some(policy));
             }
-            // A non-null empty name is an invalid group, never an unbound dial.
-            // Let the core honor the actual mode under its policy read lock.
-            Some((
-                p.groups.get(&rule.group).cloned().unwrap_or_default(),
-                rule.hit(Some(transport)),
-            ))
-        } else {
-            None
+            Some(ClashRequest::Legacy(rule)) if self.legacy => rule,
+            _ => return Err(Fault::Protocol),
         };
-        bridge::open(target, transport, true, bound).await
+        let p = self.policy.lock().unwrap();
+        if !rule.matches(target)
+            || !p.manual.iter().any(|r| {
+                r.pattern == rule.pattern
+                    && r.first == rule.port.unwrap_or(1)
+                    && r.last == rule.port.unwrap_or(u16::MAX)
+            })
+        {
+            return Err(Fault::AccessDenied);
+        }
+        // A non-null empty name is an invalid group, never an unbound dial.
+        // Let the core honor the actual mode under its policy read lock.
+        Ok(Some(ClashOverride {
+            rule_index: 0,
+            action: ClashAction::Group(p.groups.get(&rule.group).cloned().unwrap_or_default()),
+            label: rule.hit(Some(transport)).text,
+        }))
     }
 }

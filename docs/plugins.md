@@ -25,7 +25,7 @@
 | [FortiClient](../adapters/forticlient) / [AnyConnect](../adapters/anyconnect) | 插件 ID 分别为 `forticlient`、`anyconnect`。认证、PPP 或 CSTP 各自维护。[公共网络库](../crates/vpn-net)提供 HTTPS、会话内 IPv4 栈、DNS 和分流策略。 |
 | [Tailscale](../adapters/tailscale) | 插件 ID 为 `tailscale`。官方和自建 Headscale 是同一类型的两种控制服务。每个 VPN 独占用户态节点。详见[外层连接和证书适配](../third_party/tailscale-rs/PAGALINK.md)。 |
 | [PagaGateway](../adapters/pagagateway) | 插件 ID 为 `pagagateway`。直接实现 Page v1 的 TLS 中转访问端，按目标建立 TCP 连接或 UDP 关联。 |
-| [Clash(Mihomo)](../adapters/mihomo) | 插件 ID 为 `mihomo`。在会话进程内静态链接 Mihomo 内核，使用 HTTPS 订阅执行 [Clash 分流](mihomo.md)，返回实际拨号结果。 |
+| [Clash(Mihomo)](../adapters/mihomo) | 插件 ID 为 `mihomo`。在独立会话进程内静态链接 Mihomo，作为[流量出口](mihomo.md)返回实际拨号结果。支持多份订阅，同一时刻只启用一份。 |
 
 「域名或 IP 绑定」中可交给插件补充的 IP 路由和域名分别由 `manual_ip` 与 `manual_domain` 控制。IPv6 目标还需 `ipv6_tcp` 和对应的 IPC 能力，目前仅 Mihomo 支持。Tailscale 的路由只来自当前网络映射。网关只读检查根据配置的 `gateway_probe()` 开放，Tailscale 只有自建 Headscale 支持此检查。各类型的字段和维护方式见[协议配置与连接指南](protocols.md)。
 
@@ -50,7 +50,7 @@ Windows 和 Linux 在 IPC 31 增加可选能力 [`PHYSICAL_EGRESS`](../crates/co
 | 构建 54 | 构建 55 | IPC 24，保留旧主程序的图形验证选项，未勾选时不自动上报 |
 | 构建 55 | 构建 54 | IPC 24，旧插件发出专用图形挑战时，新主程序使用带上报请求的回复 |
 | 构建 55 | 构建 55 | IPC 24，aTrust 双方启用首次终端上报携带网卡地址的可选能力，无需图形挑战 |
-| 当前主程序 | 原有六种插件 | IPC 20–31，使用双方支持的最高共同版本 |
+| 当前主程序 | 原有六种企业 VPN 插件 | IPC 20–32，使用双方支持的最高共同版本 |
 | 支持 Mihomo 的主程序 | Mihomo | 从 IPC 25 开始，订阅必须协商 `CLASH` |
 | 构建 68 与构建 67 混用 | Mihomo | IPC 25，保留订阅，不传分流详情 |
 | 构建 68 | Mihomo 0.1.1 | IPC 26，协商 `CLASH_DETAILS` 后支持分流诊断 |
@@ -62,6 +62,7 @@ Windows 和 Linux 在 IPC 31 增加可选能力 [`PHYSICAL_EGRESS`](../crates/co
 | 构建 73 | Mihomo 0.1.5 | IPC 29，支持策略组绑定和扩展规则列表。内置 `GEOIP,CN` 双栈数据，只接受 HTTPS 订阅 |
 | 构建 74 | Mihomo 0.1.6 | IPC 30，拉取时返回可加密保存的节点和规则，连接和网络复核直接使用缓存 |
 | 构建 75 | aTrust 0.1.12、EasyConnect 0.1.3、FortiClient 0.1.5、AnyConnect 0.1.4、Tailscale 0.1.5、PagaGateway 0.1.6、Mihomo 0.1.7 | IPC 31，双方协商 `DATAGRAMS` 后支持网卡 UDP 转发 |
+| 当前主程序 | Mihomo 0.2.0 | IPC 32，协商 `CLASH_EGRESS` 后执行本地出口规则。需要动作覆写且未协商时拒绝并提示升级 |
 | 没有共同版本，或任一端缺少对方的必要能力 | 对应插件 | 在发送凭据前停止，只影响该插件的本次请求 |
 
 1. [启动器](../crates/core/src/manager/plugin.rs)清空环境。新主程序显式设置 `PAGALINK_IPC_NEGOTIATE=1` 表示能识别扩展握手。首帧始终使用 IPC 20 的 `Identify` 和新的会话标识。旧插件照常回复 `Hello(PluginInfo)`。新插件遇到旧主程序时先确认能完整使用 IPC 20，才能回复旧式 `Hello`。
@@ -79,10 +80,13 @@ Windows 和 Linux 在 IPC 31 增加可选能力 [`PHYSICAL_EGRESS`](../crates/co
 13. IPC 29 在双方启用 `CLASH_CONFIG` 时支持 `OpenClashTcp`。命中绑定的连接附带组标识、范围和可选端口。规则模式下原组不存在时返回 `ClashGroupMissing`。不支持绑定的旧插件不会收到该请求，主程序拒绝将该连接降级为普通拨号。其他连接沿用 `OpenTcp`。规则目录扩大至 16,384 条、1 MiB，编码后仍须符合帧上限，协商到 IPC 27 或 28 时限制在原有 4,096 条、256 KiB 范围内。
 14. IPC 30 在双方启用 `CLASH_CONFIG` 时支持[分片传输缓存](../crates/contracts/src/wire/clash_cache.rs)。拉取或在线更新成功时插件在 `ClashPolicy` 前发送 `ClashCachePart`。主程序在插件确认初始化后、发送认证帧前回传缓存。每片最多 1 MiB，接收端核对顺序、总长、订阅标识和所属会话。`RecheckClash` 仅重新发布当前资源，`Refresh` 仍触发手动订阅更新。旧主程序继续按协商版本使用插件。当前桌面遇到不能传输缓存的旧 Mihomo 插件时会提示升级。
 15. IPC 31 的 `DATAGRAMS` 增加按传输协议区分的资源和 `OpenUdp`。每个关联固定一个目标，可附带 Mihomo 策略组绑定。每帧 `Data` 承载一份完整数据报，空包也占一个额度。会话按 UDP 授权复核，拒绝不会回退为 TCP 或公网直连。未协商时只发布旧格式的 TCP 资源，不发送 UDP 请求。新旧插件可同时在线。
+16. IPC 32 新增 Mihomo 专用能力 `CLASH_EGRESS` 和敏感消息 `OpenEgress`。企业 VPN 检查通过且命中本地出口规则后，主程序带上目标、协议、版本、规则序号和已解析的动作。会话按当前版本、模式和组复核，返回同一次拨号的 `ClashTrace`。缺少映射、组失效或旧插件无法执行时均拒绝，不降级为普通拨号。未命中本地规则时由订阅处理。新版主程序忽略旧插件的接管范围，新插件为旧主程序保留原有发布与拨号方式。
 
 主程序不会扫描下载目录、用户配置目录或 PATH，也不接受网关或配置提供的可执行路径。握手用于兼容性检查，无法证明文件来自可信发布者。插件与桌面拥有相同的普通用户权限，并能处理本配置的认证材料。请只从可信源码构建并使用可信安装包。
 
 ## 查看本机版本
+
+出口规则由主程序保存在 v17 配置库中。升级前请[备份配置目录](../README.md#本机数据与回滚)。更新插件本身不会迁移配置库。首次打开含旧订阅的配置库时，主程序在事务内完成[绑定转换和映射清理](mihomo.md#跨订阅出口规则)。
 
 「插件管理」按 `Protocol::SUPPORTED` 列出七种插件。Tailscale 官方和 Headscale 共用一行，测试用的 Demo 不展示。版本来自本机插件握手时返回的 `PluginInfo.version`。桌面构建号、厂商客户端版本、网关服务端版本和 IPC 版本与它各自独立。
 

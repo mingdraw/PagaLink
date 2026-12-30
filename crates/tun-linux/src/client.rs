@@ -15,6 +15,7 @@ use std::{
     io::{self, IoSliceMut},
     num::NonZeroU32,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    process::Stdio,
     time::Duration,
 };
 use tokio::{
@@ -57,8 +58,12 @@ async fn manage(action: ServiceAction) -> io::Result<()> {
         package.service.as_raw_fd()
     );
     let status = Command::new("/usr/bin/pkexec")
+        .arg("--disable-internal-agent")
         .arg(exe)
         .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .status()
         .await?;
@@ -85,7 +90,7 @@ pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'st
                 Some(if cancelled {
                     "已取消管理员授权"
                 } else {
-                    "组件操作失败，请核对管理员授权、systemd、polkit 和应用目录权限"
+                    "组件操作失败，请核对管理员授权、桌面 polkit 授权代理、systemd 和应用目录权限"
                 }),
             );
         }

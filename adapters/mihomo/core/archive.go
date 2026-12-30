@@ -14,11 +14,12 @@ import (
 // document and provider responses that passed the original validation. Names
 // are keyed by kind as in sources(), including for binary MRS responses.
 type sourceArchive struct {
-	replay   bool
-	data     []byte
-	baseMode string
-	selected []uint16
-	geo      map[string]bool
+	omitCapture bool
+	replay      bool
+	data        []byte
+	baseMode    string
+	selected    []uint16
+	geo         map[string]bool
 }
 
 func (a *sourceArchive) add(key string, data []byte) {

@@ -17,7 +17,6 @@ pub(super) struct StagedSubscription {
     pub id: Uuid,
     pub link: Option<Uuid>,
     pub policy: Option<StagedPolicy>,
-    pub extended: bool,
 }
 
 pub(super) struct StagedPolicy {
@@ -276,9 +275,6 @@ impl Store {
                     id,
                     link: link_key,
                     policy,
-                    extended: state
-                        .and_then(|s| s.catalog.as_deref())
-                        .is_some_and(|c| !c.fits_legacy()),
                 }),
             )
         })();

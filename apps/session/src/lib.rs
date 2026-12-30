@@ -230,11 +230,13 @@ async fn serve_stream(
             profile,
             routes,
             defaults,
-        } if valid_routes(profile.protocol, &routes) => {
+        } if valid_routes(ipc, profile.protocol, &routes) => {
             clash_defaults = Some(defaults);
             (profile, routes)
         }
-        Message::InitWithRoutes(profile, routes) if valid_routes(profile.protocol, &routes) => {
+        Message::InitWithRoutes(profile, routes)
+            if valid_routes(ipc, profile.protocol, &routes) =>
+        {
             (profile, routes)
         }
         _ => return Err(Fault::Protocol),
@@ -381,6 +383,7 @@ async fn login(
     out.send(Message::Phase(Phase::Authenticating))?;
     let (mut prompts, mut questions) = Prompts::channel();
     prompts.clash_defaults = clash_defaults;
+    prompts.legacy_clash_routes = ipc.clash() && ipc.version() < 32;
     if let Some(source) = profile.clash_source() {
         prompts.clash_cache = cache.finish(source)?.map(Arc::new);
     }
@@ -477,8 +480,12 @@ async fn login(
     }
 }
 
-fn valid_routes(protocol: Protocol, routes: &[Resource]) -> bool {
-    routes.len() <= MAX_RESOURCES && routes.iter().all(|r| protocol.plugin().accepts_route(r))
+fn valid_routes(ipc: IpcSession, protocol: Protocol, routes: &[Resource]) -> bool {
+    routes.len() <= MAX_RESOURCES
+        && routes.iter().all(|r| {
+            (protocol.is_egress() && ipc.version() < 32 && r.manual())
+                || protocol.plugin().accepts_route(r)
+        })
 }
 
 async fn work(
@@ -636,7 +643,7 @@ async fn work(
                     }
                     refresh_requested = true;
                 }
-                Message::UpdateRoutes{epoch,routes} if epoch > refresh_epoch && valid_routes(protocol, &routes) => {
+                Message::UpdateRoutes{epoch,routes} if epoch > refresh_epoch && valid_routes(ipc, protocol, &routes) => {
                     tunnel.set_manual_routes(routes)?;
                     refresh_epoch = epoch;
                     refresh_requested = true;
@@ -648,17 +655,20 @@ async fn work(
                     tunnel.demo(action)?;
                     refresh_requested=true;
                 }
-                request @ (Message::OpenTcp {..} | Message::OpenClashTcp {..} | Message::OpenUdp{..}) => {
-                    let transport = if matches!(request, Message::OpenUdp{..}) { Transport::Udp } else { Transport::Tcp };
-                    let (flow, revision, target, nodes, purpose, binding) = match request {
+                request @ (Message::OpenTcp {..} | Message::OpenClashTcp {..} | Message::OpenUdp{..} | Message::OpenEgress{..}) => {
+                    use pagalink_transport::ClashRequest;
+                    let (flow, revision, target, nodes, purpose, transport, binding) = match request {
+                        Message::OpenEgress {flow, revision, target, transport, policy}
+                            if protocol.is_egress() && ipc.clash_egress() =>
+                            (flow, revision, target, None, TcpPurpose::Relay, transport, Some(ClashRequest::Egress(policy))),
                         Message::OpenUdp {flow,revision,target,binding} if ipc.datagrams()
                             && (binding.is_none() || protocol == Protocol::Mihomo) =>
-                            (flow, revision, target, None, TcpPurpose::Relay, binding),
+                            (flow, revision, target, None, TcpPurpose::Relay, Transport::Udp, binding.map(ClashRequest::Legacy)),
                         Message::OpenTcp {flow,revision,target,nodes,purpose} =>
-                            (flow,revision,target,nodes,purpose,None),
+                            (flow,revision,target,nodes,purpose,Transport::Tcp,None),
                         Message::OpenClashTcp {flow,revision,target,purpose,binding}
                             if protocol == Protocol::Mihomo && ipc.clash_bindings() =>
-                            (flow,revision,target,None,purpose,Some(binding)),
+                            (flow,revision,target,None,purpose,Transport::Tcp,Some(ClashRequest::Legacy(binding))),
                         _ => return Err(Fault::Protocol),
                     };
                     if flow<=last_flow {mux.reject(flow,Fault::Stale)?; continue;}

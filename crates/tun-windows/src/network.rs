@@ -118,12 +118,8 @@ fn avoid_conflicts(
 }
 
 fn effective_dns() -> io::Result<()> {
-    use std::process::Stdio;
     let mut child = crate::service::powershell()?
         .arg(include_str!("../../../packaging/windows/check-nrpt.ps1"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()?;
     let until = Instant::now() + Duration::from_secs(7);
     while Instant::now() < until {

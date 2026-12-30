@@ -25,10 +25,7 @@ fn mapping_parent(v: &View, profile: Option<Uuid>) -> Page {
 
 impl Dashboard {
     #[cfg(all(feature = "visual-check", debug_assertions))]
-    pub(crate) fn preview_clash_binding(&mut self, id: Uuid, w: &mut Window, cx: &mut Ui) {
-        let view = self.client.view();
-        let source = view.profile(id).unwrap().clash_source().unwrap();
-        self.rule_kind = RuleKind::ClashGroup(wire::ClashGroupKey::new(source, "工作"));
+    pub(crate) fn preview_clash_binding(&mut self, _id: Uuid, w: &mut Window, cx: &mut Ui) {
         self.fields[0].update(cx, |t, cx| t.set_value("2001:db8:1::/64", w, cx));
         self.fields[1].update(cx, |t, cx| t.set_value("8443", w, cx));
     }
@@ -299,12 +296,7 @@ impl Dashboard {
                 .any(|p| p.id == profile && p.protocol.plugin().ipv6_tcp);
             match Target::mapping(self.value(1, cx).trim()) {
                 Ok(target) if target.is_ipv6() && !ipv6 => {
-                    self.invalid(
-                        1,
-                        "该 VPN 不支持 IPv6 TCP，请选择 Clash(Mihomo) 或填写 IPv4 地址或域名",
-                        w,
-                        cx,
-                    );
+                    self.invalid(1, "该 VPN 不支持 IPv6 TCP，请填写 IPv4 地址或域名。", w, cx);
                     return;
                 }
                 Ok(target) if target.is_ipv6() && !target.clash_destination() => {
@@ -372,7 +364,7 @@ impl Dashboard {
             {
                 self.invalid(
                     0,
-                    "该 VPN 不支持 IPv6 TCP，请选择 Clash(Mihomo) 或填写 IPv4 地址或域名",
+                    "该 VPN 不支持 IPv6 TCP。可在「出口路由规则」设置 IPv6 分流。",
                     w,
                     cx,
                 );
@@ -387,15 +379,6 @@ impl Dashboard {
                 );
                 return;
             }
-        }
-        if self.rule_kind.is_binding()
-            && view
-                .profile(id)
-                .is_some_and(|p| p.protocol == Protocol::Mihomo)
-            && self.binding_label(&view, id, self.rule_kind).is_none()
-        {
-            self.error = Some("请选择当前 Clash 配置中的目标策略组。".into());
-            return;
         }
         let rule = Rule {
             id: self.editing_rule.unwrap_or_else(Uuid::new_v4),
@@ -536,7 +519,8 @@ impl Dashboard {
         let enabled = v.config.tunnel_enabled;
         let ready = v.service == ServiceState::Ready;
         let fallback = matches!(v.tun, Status::Fallback(_));
-        let full = v.config.tunnel_all && !fallback;
+        let locked = v.egress_locks_tunnel_mode();
+        let full = (v.config.tunnel_all || locked) && !fallback;
         let (message, color) = match v.tun {
             Status::Off if v.service == ServiceState::UntrustedPackage => ("安装包异常", c.warn),
             Status::Off if v.service == ServiceState::UnsupportedDns => ("DNS 异常", c.warn),
@@ -608,6 +592,7 @@ impl Dashboard {
             ServiceState::Update => ("网卡组件与当前版本或用户不匹配，请手动更新。", c.warn),
             ServiceState::Installing => ("正在安装网卡组件，请确认系统授权。", c.warn),
             ServiceState::Removing => ("正在卸载网卡组件，请确认系统授权。", c.warn),
+            ServiceState::Ready if locked => ("关闭流量出口后自动恢复原模式。", c.sub),
             ServiceState::Ready if full => {
                 ("接管全部 TCP/UDP 流量，非 VPN 连接沿用原出口。", c.sub)
             }
@@ -706,7 +691,7 @@ impl Dashboard {
             .child(
                 row()
                     .w_full()
-                    .child(self.capture_modes(full, fallback, c, cx)),
+                    .child(self.capture_modes(full, fallback, locked, c, cx)),
             )
             .child(footer);
         match v.tun {
@@ -726,7 +711,45 @@ impl Dashboard {
             .child(body)
     }
 
-    fn capture_modes(&self, full: bool, fallback: bool, c: Colors, cx: &mut Ui) -> Div {
+    fn capture_modes(
+        &self,
+        full: bool,
+        fallback: bool,
+        locked: bool,
+        c: Colors,
+        cx: &mut Ui,
+    ) -> Div {
+        if locked {
+            return row()
+                .w_full()
+                .gap(px(4.))
+                .child(btn(
+                    cx,
+                    c,
+                    "tun-split",
+                    "",
+                    "仅 VPN 流量 · 锁定",
+                    Style::Disabled,
+                    |_, _, _| {},
+                ))
+                .child(btn(
+                    cx,
+                    c,
+                    "tun-all",
+                    "",
+                    if fallback {
+                        "重试全部流量"
+                    } else {
+                        "全部流量"
+                    },
+                    Style::Protocol(full),
+                    move |s, _, _| {
+                        if fallback {
+                            s.send(Action::RetryTunnel)
+                        }
+                    },
+                ));
+        }
         segments_fill(
             c,
             cx,
@@ -744,7 +767,11 @@ impl Dashboard {
                 ),
             ],
             move |s, all| {
-                let mut cfg = s.client.view().copy_config();
+                let v = s.client.view();
+                if v.egress_locks_tunnel_mode() {
+                    return;
+                }
+                let mut cfg = v.copy_config();
                 if cfg.tunnel_all != all {
                     cfg.tunnel_all = all;
                     s.save(cfg, Page::Home);
@@ -965,7 +992,7 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn pinned_rule(&self, rule: &Rule, v: &View, c: Colors, cx: &mut Ui) -> Div {
+    pub(super) fn pinned_rule(&self, rule: &Rule, _v: &View, c: Colors, cx: &mut Ui) -> Div {
         let id = rule.profile;
         let key = rule.id;
         let kind = rule.kind;
@@ -989,28 +1016,6 @@ impl Dashboard {
                 .flex_1()
                 .truncate(),
         );
-        if matches!(kind, RuleKind::ClashGroup(_)) {
-            let (name, tint) = if let Some(name) = self.binding_label(v, id, kind) {
-                (name, c.cyan)
-            } else if self.binding_policy(v, id).is_some() {
-                ("策略组已失效，请编辑", c.bad)
-            } else if v.phase(id).active()
-                || self
-                    .clash_preview
-                    .as_ref()
-                    .is_some_and(clash::Preview::is_pending)
-            {
-                ("等待读取策略组", c.sub)
-            } else {
-                ("策略组不可用，请检查分流", c.warn)
-            };
-            item = item.child(
-                text(format!("→  {name}"), 13., tint)
-                    .min_w_0()
-                    .max_w(px(225.))
-                    .truncate(),
-            );
-        }
         if !matches!(kind, RuleKind::Preferred { .. }) {
             let pattern = rule.pattern.to_string();
             let port = rule.port.map(|p| p.to_string()).unwrap_or_default();
@@ -1050,15 +1055,6 @@ impl Dashboard {
         let alias = profile.map_or("", |p| &p.alias);
         let protocol = profile.map(|p| p.protocol);
         let manual_ip = protocol.is_some_and(|p| p.plugin().capabilities.manual_ip);
-        let mihomo =
-            profile.filter(|p| p.protocol == Protocol::Mihomo && self.rule_kind.is_binding());
-        if let Some(p) = mihomo
-            && !v.phase(id).active()
-            && v.saved.contains(&id)
-        {
-            self.poll_saved_policy(v, p, cx);
-        }
-        let can_save = mihomo.is_none() || self.binding_label(v, id, self.rule_kind).is_some();
         let binding = self
             .editing_rule
             .and_then(|key| v.config.rules.iter().find(|r| r.id == key))
@@ -1116,7 +1112,6 @@ impl Dashboard {
                     match self.rule_kind {
                         RuleKind::Confirmed => "其他 VPN 也确认拥有该目标时，会提示冲突。",
                         RuleKind::SupplementalBinding => "此绑定由旧配置迁移，保留原有补充范围。同址冲突时请在「统一路由」选择首选 VPN。",
-                        _ if protocol == Some(Protocol::Mihomo) => "规则模式优先使用指定的策略组。切换组内节点后，新连接将使用新的出口。",
                         _ if protocol == Some(Protocol::Tailscale) => "只绑定已发布的节点名、节点 IP 或获准子网。此规则不会为设备新增访问权限。",
                         _ if protocol == Some(Protocol::PagaGateway) => "填写远端客户端允许的域名、IPv4 地址或网段。建议同时指定允许访问的端口。",
                         _ if manual_ip => "域名由此 VPN 解析。网关未下发可用网段时，绑定的 IPv4 地址或网段会自动补充到路由中。",
@@ -1126,18 +1121,13 @@ impl Dashboard {
                 ))
                 .child(self.input("域名、IP 地址或网段", &self.fields[0], c))
                 .child(self.input("限定端口（可选）", &self.fields[1], c))
-                .when_some(mihomo, |form, p| form.child(self.binding_picker(v, p, c, cx)))
                 .child(subtitle(
-                    if protocol == Some(Protocol::Mihomo) {
-                        "支持单个 IPv6 地址和 CIDR 网段，例如 2001:db8:1::/64。端口请单独填写。"
-                    } else {
-                        "实际访问仍需通过所选 VPN 的资源授权。网关明确排除的地址和端口不可用。"
-                    },
+                    "实际访问仍需通过所选 VPN 的资源授权。网关明确排除的地址和端口不可用。",
                     c,
                 ))
                 .child(cancel_row(cx, c, "cancel-rule", Page::Details(id)).child(btn(
                     cx, c, "save-rule", "check", "保存规则",
-                    if can_save { Style::Primary } else { Style::Disabled },
+                    Style::Primary,
                     move |s, w, cx| s.submit_rule(id, w, cx),
                 ))),
         )
@@ -1161,9 +1151,7 @@ impl Dashboard {
             },
         );
         let profiles = v
-            .config
-            .profiles
-            .iter()
+            .matrix_profiles()
             .map(|p| (Some(p.id), format!("pick{}", p.id), p.alias.clone()));
         let scopes = std::iter::once((None, "auto".into(), "统一路由".into())).chain(profiles);
         let options =
@@ -1217,10 +1205,14 @@ impl Dashboard {
                 self.path_check = None;
                 return panel;
             }
+            let saved = v
+                .selected_egress()
+                .filter(|p| !v.phase(p.id).active())
+                .and_then(|p| self.binding_policy(v, p.id).map(|policy| (p.id, policy)));
             let d = self
                 .client
                 .engine
-                .diagnose_for(self.bound, &target, transport);
+                .diagnose_with_exit(self.bound, &target, transport, saved);
             let owners = |ids: &[Uuid]| {
                 let names = v
                     .config
@@ -1239,7 +1231,8 @@ impl Dashboard {
                 Some(Source::Dedicated) => "指定 VPN",
                 Some(Source::Explicit) => "显式绑定",
                 Some(Source::Confirmed) => "已确认归属",
-                Some(Source::Automatic) => "在线 VPN 路由",
+                Some(Source::Automatic) if d.egress_match.is_some() => "流量出口",
+                Some(Source::Automatic) => "企业 VPN 路由",
                 Some(Source::Preferred) => "首选 VPN",
                 Some(Source::LocalNetwork) => "局域网直连",
                 None => "无匹配规则",
@@ -1255,7 +1248,7 @@ impl Dashboard {
                 owners(&d.decision.owners)
             };
             let policy = match d.authorization {
-                Ok(_) if mihomo => format!("{owner}  ·  Clash 按 {} 流量匹配规则并选择出口。", transport.label()),
+                Ok(_) if mihomo => format!("未命中企业 VPN → 流量出口（{owner}） · {}",transport.label()),
                 Ok(rev) if !ip => {
                     format!("{owner}  ·  资源版本 {rev} 匹配域名，连接时校验解析结果和端口。")
                 }
@@ -1268,8 +1261,8 @@ impl Dashboard {
                     } else {
                         match v.tun {
                             Status::Full => "未命中 VPN。全流量模式下，网卡有 IPv6 原出口时会尝试直连普通 IPv6 流量，实际结果以日志为准。",
-                            Status::Running | Status::Fallback(_) => "未命中 VPN。仅 VPN 流量模式下，未接管的 IPv6 地址由系统选路。可为 Clash(Mihomo) 绑定该地址或网段。",
-                            _ => "未命中 VPN。当前未确认网卡接管此 IPv6 地址，普通访问由系统选路。可在 Clash(Mihomo) 中添加 IPv6 网段绑定。",
+                            Status::Running | Status::Fallback(_) => "未命中 VPN。仅 VPN 流量模式下，未接管的 IPv6 地址由系统选路。",
+                            _ => "未命中 VPN。当前未确认网卡接管此 IPv6 地址，普通访问由系统选路。",
                         }.into()
                     }
                 }
@@ -1303,7 +1296,7 @@ impl Dashboard {
                         .child(div().flex_1())
                         .child(state_chip(
                             if ok_path && mihomo {
-                                "已选定 VPN"
+                                "已选定出口"
                             } else if ok_path {
                                 "路径有效"
                             } else if unmatched {
@@ -1333,6 +1326,37 @@ impl Dashboard {
                         ))
                         .child(text(policy, 13., color).flex_1()),
                 );
+            if let Some(exit) = &d.egress_match {
+                let alias = owners(&[exit.subscription]);
+                let label = if mihomo {
+                    format!("流量出口 · {alias}")
+                } else {
+                    format!("未命中企业 VPN → {alias}（出口未启用，仅预览）")
+                };
+                let (action,color)=match &exit.rule {
+                    Some(rule)=>{
+                        let action=match &rule.action {
+                            Ok(wire::ClashAction::Direct)=>"直连".to_string(),
+                            Ok(wire::ClashAction::Reject)=>"拒绝".to_string(),
+                            Ok(wire::ClashAction::RejectDrop)=>"丢弃".to_string(),
+                            Ok(wire::ClashAction::Group(name))=>format!("策略组 {name}"),
+                            Err(_)=>"策略组未映射或已失效，拒绝连接".to_string(),
+                        };
+                        (format!("出口规则 #{}  ·  {}  →  {action}",rule.index,rule.label.trim_start_matches("EGRESS,")),if rule.action.is_err(){c.warn}else{c.ink})
+                    }
+                    None => (match exit.mode {
+                        wire::ClashMode::Direct=>"直连模式 · 原网络出口",
+                        wire::ClashMode::Global=>"全局模式 · GLOBAL",
+                        wire::ClashMode::Rule=>"未命中出口规则，交给订阅内置规则。实际节点见验证结果或最近访问记录。",
+                    }.to_owned(),c.sub)
+                };
+                result_body = result_body.child(
+                    col()
+                        .gap(px(4.))
+                        .child(title(label, 13., c.cyan))
+                        .child(text(action, 13., color)),
+                );
+            }
             if let (Some(session), Ok(revision)) = (session, d.authorization) {
                 result_body = result_body
                     .child(self.path_diagnosis(target, session, revision, &d, c, cx))
@@ -1354,7 +1378,7 @@ impl Dashboard {
             for (name, value, accent) in [
                 ("01 选路依据", kind.to_string(), c.cyan),
                 ("02 目标归属", owner, c.blue),
-                ("03 在线资源匹配", owners(&d.advertised_by), c.violet),
+                ("03 企业 VPN 匹配", owners(&d.advertised_by), c.violet),
                 (
                     "04 域名解析",
                     if ip {

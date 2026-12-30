@@ -28,9 +28,12 @@
 - 对受管目标先选 VPN，再由该会话解析并核对目标、端口和权限。匹配多个在线候选时，若缺少生效的规则或首选，返回冲突。只有未命中 VPN 的普通流量可以按原出口转发。命中后失败不得换线、走公共 DNS 或直连。
 - 受管域名返回本次运行的临时地址。连接时还原原域名，按协议和端口重新判定。条目失效后拒绝旧地址。大范围接管避开实际连接的 IPv4 和 IPv6 局域网，显式获准的具体目标仍按路由处理。检测到某一地址族的物理网段却不能确认该族出口时拒绝全流量。网卡接收 IP 包不代表所有 VPN 都支持 UDP、IPv6 或 ICMP。
 - Windows 和 Linux 上，支持物理出口保护的新插件从首次对外连接起就选择物理出口。若只有无法识别的虚拟出口或缺少可绑定的接口，连接可在启用网卡之前失败。切换网络和唤醒后失效旧出口，再复核会话。不得通过未绑定的重试绕过错误。
-- 会话协议继续使用 IPC 31，以 `PHYSICAL_EGRESS` 能力位区分支持程度。Windows 和 Linux 上旧插件与透明接管互斥。旧会话存活时先更新或断开，接管中拒绝启动缺少该能力的插件，在发送凭据前终止。其他帧版本及独立更新约束见[会话插件](plugins.md)。
+- IPC 31 起以 `PHYSICAL_EGRESS` 能力位区分支持程度。Windows 和 Linux 上旧插件与透明接管互斥。旧会话存活时先更新或断开，接管中拒绝启动缺少该能力的插件，在发送凭据前终止。其他帧版本及独立更新约束见[会话插件](plugins.md)。
+- 桌面[流量出口](mihomo.md)独立启停。出口就绪时，已启用的虚拟网卡按全部流量运行并接管根 DNS。回退到仅 VPN 时撤销根 DNS 并提示手动重试。停用出口恢复用户选择的范围，始终保留用户的网卡开关。
 
 ## 平台组件
+
+三端手动安装、更新或卸载虚拟网卡组件时，由系统处理管理员授权，PagaLink 在后台执行操作，不打开终端窗口。可在「连接概览 → 虚拟网卡」查看操作结果。
 
 ### macOS
 
@@ -53,7 +56,7 @@
 ### Linux
 
 - 需要可用的 `/dev/net/tun`、systemd、polkit 和 [systemd-resolved 的 D-Bus 分域接口](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)。当前要求 `/etc/resolv.conf` 仅通过 `127.0.0.53` 查询。混用其他服务器、缺少分域能力或不满足前提时停止接管并提示，程序不会覆写该文件。
-- 需要 `/usr/bin/pkexec`、`pkcheck` 和桌面 polkit 授权代理。请在本机文件系统完整解压，保留两份程序的执行权限，不允许其他用户或组写入。点击安装时，[客户端](../crates/tun-linux/src/client.rs)保持已校验的服务文件打开，通过 [pkexec](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 请求系统授权。授权窗口可能显示 `/proc/<进程号>/fd/<文件描述符>`。
+- 需要 `/usr/bin/pkexec`、`pkcheck` 和桌面 polkit 授权代理。请在本机文件系统完整解压，保留两份程序的执行权限，不允许其他用户或组写入。点击安装时，[客户端](../crates/tun-linux/src/client.rs)保持已校验的服务文件打开，通过 [pkexec](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 请求系统授权。授权窗口可能显示 `/proc/<进程号>/fd/<文件描述符>`。需要交互授权但没有可用的桌面代理时，操作会失败，不会改在终端中询问密码。
 - [安装器](../crates/tun-linux/src/install.rs) 从运行中的服务映像安装到 `/usr/libexec/pagalink`，写入[内置 systemd 单元](../packaging/linux/pagalink-network.service)和 [polkit 策略](../packaging/linux/app.pagalink.network.policy)。控制套接字为 `/run/pagalink/network.sock`。服务核对登录用户、进程、可执行文件和授权，将非持久化 TUN 文件描述符通过 `SCM_RIGHTS` 交给普通权限客户端。
 - [路由与 DNS](../crates/tun-linux/src) 使用 netlink 管理源地址、出口接口和独立路由表，通过 resolved 设置链路级 DNS 与路由域，停用后撤回。检查或清理只针对组件持有的状态，避免手动清空系统规则或其他 VPN 的路由。
 
@@ -115,13 +118,13 @@ python3 scripts/check-mobile-memory.py "${CARGO_TARGET_DIR:-target}/debug/exampl
 
 ## 实机检查表
 
-可先在不提权的环境运行 `python3 scripts/test-release.py`，核对可执行文件清单、发布证明的打包流程、Linux 服务和 polkit 策略。在 PowerShell 中执行 `./scripts/check-windows-service.ps1` 可检查脚本语法、组件暂存校验和七种模拟 NRPT 生效结果。两者均不改动系统网络。
+可先在不提权的环境运行 `python3 scripts/test-release.py`，核对可执行文件清单、发布证明的打包流程、Linux 服务和 polkit 策略。在 PowerShell 中执行 `./scripts/check-windows-service.ps1` 可检查脚本语法、服务控制命令的无窗口参数和退出码、组件暂存校验和七种模拟 NRPT 生效结果。两者均不改动系统网络。
 
 仅在获准的测试设备和网络中执行。事先保留网络恢复途径。记录系统版本、架构、构建、实际模式、结果与清理情况，隐去实际网关、网络地址和身份材料。
 
 | 范围 | 观察与通过条件 |
 | --- | --- |
-| 三端桌面 | 首次启动、组件缺失和连接失败不主动提权。手动安装、更新、停用、卸载后状态正确。切换概览、托盘和设置时状态一致。主程序普通权限，未授权客户端无法修改网络。 |
+| 三端桌面 | 首次启动、组件缺失和连接失败不主动提权。手动安装、更新和卸载时核对系统授权提示，并确认全程没有终端窗口闪现。操作完成、取消或停用网卡后状态正确。切换概览、托盘和设置时状态一致。主程序普通权限，未授权客户端无法修改网络。 |
 | 分流与回退 | 先确认基础分流。再开启全流量，分别核对物理双栈出口、局域网、网关和受管域名。制造全流量检查失败后恢复基础分流。基础分流失败后停止接管、清理临时状态。 |
 | 双 VPN | 按[真实网关清单](gateway-checklist.md)核对同址双线、首选离线与恢复、指定入口拒绝、刷新撤权和另一侧长连接。两种登录顺序都要验证。不可见目标不得经其他 VPN、公共 DNS 或公网泄露。 |
 | Windows / Linux 组件 | 用带证明的正式包验证首次授权、取消后重试、安装后启停、移动目录后更新、卸载。删除证明、替换任一程序或混用其他架构的证明，确认在授权前停止。 |

@@ -9,7 +9,7 @@ enum BatchAction {
 
 impl BatchAction {
     fn targets(self, view: &View) -> impl Iterator<Item = (Uuid, Option<SessionId>)> + '_ {
-        view.config.profiles.iter().filter_map(move |p| {
+        view.matrix_profiles().filter_map(move |p| {
             let session = view.sessions.get(&p.id);
             let active = session.is_some_and(|s| s.phase.active());
             (active == matches!(self, Self::Disconnect)).then_some((p.id, session.map(|s| s.id)))
@@ -25,19 +25,17 @@ pub(super) struct BatchDialog {
     pub(super) previous: Option<FocusHandle>,
 }
 
-const MIN_CARD_W: f32 = 300.;
+const MATRIX_COLS: usize = 3;
 const CARD_GAP: f32 = 12.;
 const CARD_H: f32 = 114.;
 
-/// Pick how many VPN cards fit cleanly on one row without squeezing names or actions.
-pub(super) fn vpn_grid_columns(content_width: f32, count: usize) -> usize {
-    let fit = (((content_width + CARD_GAP) / (MIN_CARD_W + CARD_GAP)).floor() as usize).max(1);
-    fit.min(count.max(1))
+/// Keep the VPN matrix in a fixed three-column grid across desktop window widths.
+pub(super) fn vpn_grid_columns(_content_width: f32, _count: usize) -> usize {
+    MATRIX_COLS
 }
 
 pub(super) fn vpn_card_width(content_width: f32, cols: usize) -> f32 {
-    ((content_width - CARD_GAP * cols.saturating_sub(1) as f32) / cols.max(1) as f32)
-        .max(MIN_CARD_W)
+    ((content_width - CARD_GAP * cols.saturating_sub(1) as f32) / cols.max(1) as f32).max(180.)
 }
 
 fn compact_host(gateway: &str) -> &str {
@@ -157,12 +155,13 @@ impl Dashboard {
                 },
                 |old| old.unresolved,
             );
-        if self.page != Page::Home || v.config.profiles.is_empty() {
+        if self.page != Page::Home || v.matrix_profiles().next().is_none() {
             self.overview = None;
             return unresolved;
         }
-        let can_connect = v.config.profiles.iter().any(|p| !v.phase(p.id).active());
-        let cols = vpn_grid_columns(content_w, v.config.profiles.len());
+        let can_connect = v.matrix_profiles().any(|p| !v.phase(p.id).active());
+        let count = v.matrix_profiles().count();
+        let cols = vpn_grid_columns(content_w, count);
         let card_w = vpn_card_width(content_w, cols);
         if let Some(parts) = &mut self.overview
             && parts.colors.dark == c.dark
@@ -172,6 +171,7 @@ impl Dashboard {
                 || (parts.topbar_size.height - topbar_size.height).abs() > 0.5
                 || parts.chrome != chrome
                 || update_changed(&parts.frame.update, &v.update);
+            let card_w_changed = (parts.card_w - card_w).abs() > 0.5;
             parts.frame = v.clone();
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
@@ -180,6 +180,11 @@ impl Dashboard {
             parts.chrome = chrome;
             if size_changed {
                 App::notify(cx, parts.topbar.entity_id());
+            }
+            if card_w_changed {
+                for row in &parts.rows {
+                    App::notify(cx, row.entity_id());
+                }
             }
         } else {
             let dashboard = cx.weak_entity();
@@ -200,9 +205,7 @@ impl Dashboard {
                 chrome,
                 can_connect,
                 topbar: part(None),
-                rows: (0..v.config.profiles.len())
-                    .map(|i| part(Some(i)))
-                    .collect(),
+                rows: (0..count).map(|i| part(Some(i))).collect(),
             });
         }
         unresolved
@@ -230,7 +233,7 @@ impl Dashboard {
         {
             return w.refresh();
         }
-        for (profile, row) in new.config.profiles.iter().zip(&parts.rows) {
+        for (profile, row) in new.matrix_profiles().zip(&parts.rows) {
             let id = profile.id;
             match (old.sessions.get(&id), new.sessions.get(&id)) {
                 (None, None) => {}
@@ -454,7 +457,7 @@ impl Dashboard {
         }
         match action {
             BatchAction::Connect => self.parallel(&view, w, cx),
-            BatchAction::Disconnect => self.send(Action::StopAll),
+            BatchAction::Disconnect => self.send(Action::StopMatrix),
         }
     }
 
@@ -532,7 +535,7 @@ impl Dashboard {
 
     fn parallel(&mut self, view: &View, w: &mut Window, cx: &mut Ui) {
         self.queue.clear();
-        for p in &view.config.profiles {
+        for p in view.matrix_profiles() {
             if (self.selected.is_empty() || self.selected.contains(&p.id))
                 && !view.phase(p.id).active()
             {
@@ -548,7 +551,7 @@ impl Dashboard {
             }
         }
         if let Some(parts) = &self.overview {
-            for (p, part) in parts.frame.config.profiles.iter().zip(&parts.rows) {
+            for (p, part) in parts.frame.matrix_profiles().zip(&parts.rows) {
                 if self.selected.contains(&p.id) {
                     App::notify(cx, part.entity_id());
                 }
@@ -569,38 +572,22 @@ impl Dashboard {
         cx: &mut Ui,
     ) -> Div {
         let online = v
-            .sessions
-            .values()
-            .filter(|s| v.phase(s.id.profile) == Phase::Ready)
+            .matrix_profiles()
+            .filter(|p| v.phase(p.id) == Phase::Ready)
             .count();
-        let count = v.config.profiles.len();
-        let mut column = col().gap(px(12.)).child(
-            row()
-                .flex_none()
-                .justify_between()
-                .child(header(
-                    "连接概览",
-                    if count == 0 {
-                        "添加 VPN 后，可在这里监控实时吞吐并管理多内网入口。".into()
-                    } else {
-                        format!("{online} / {count} 个 VPN 在线  ·  按目标地址独立分流")
-                    },
-                    c,
-                ))
-                .child(btn(
-                    cx,
-                    c,
-                    "add",
-                    "plus",
-                    "添加 VPN",
-                    Style::Primary,
-                    |s, w, cx| s.go(Page::Edit(None), w, cx),
-                )),
-        );
+        let count = v.matrix_profiles().count();
+        let mut column = col().gap(px(if pad_y <= 10. { 6. } else { 12. }));
+        // Traffic panels include the active exit. Matrix counts and welcome
+        // state refer to enterprise profiles only.
+        let active_channels = v
+            .config
+            .profiles
+            .iter()
+            .filter(|p| v.phase(p.id) == Phase::Ready)
+            .count();
         let received = v.sessions.values().map(|s| s.received).sum::<u64>();
         let sent = v.sessions.values().map(|s| s.sent).sum::<u64>();
         let flows = v.sessions.values().map(|s| s.flows).sum::<usize>();
-        let total_opened = v.sessions.values().map(|s| s.opened).sum::<u64>();
         let live_routes = v.live_route_count();
         let (rx_rate, tx_rate, peak_rx, series) = self
             .telemetry
@@ -611,7 +598,9 @@ impl Dashboard {
                 (rx, tx, pr, t.series())
             })
             .unwrap_or((0.0, 0.0, 0.0, vec![]));
+        let show_egress = v.config.show_egress;
         let narrow_hero = content_w < 960.;
+        let narrow_telemetry = show_egress && narrow_hero;
         let telemetry_node = col().id("hero-telemetry");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let telemetry_node = gpui_kit::test::TestSupportExt::test_support(telemetry_node);
@@ -628,7 +617,7 @@ impl Dashboard {
                 col()
                     .w_full()
                     .flex_1()
-                    .px(px(if narrow_hero { 12. } else { 14. }))
+                    .px(px(if narrow_telemetry { 12. } else { 14. }))
                     .py(px(12.))
                     .gap(px(6.))
                     .justify_between()
@@ -643,20 +632,28 @@ impl Dashboard {
                                     .gap(px(5.))
                                     .child(icon(
                                         "activity",
-                                        if narrow_hero { 13. } else { 14. },
+                                        if narrow_telemetry { 13. } else { 14. },
                                         c.cyan,
                                     ))
                                     .child(title(
                                         "实时吞吐",
-                                        if narrow_hero { 12.5 } else { 13.5 },
+                                        if narrow_telemetry { 12.5 } else { 13.5 },
                                         c.ink,
                                     ))
-                                    .when(!narrow_hero, |r| {
+                                    .when(!narrow_telemetry, |r| {
                                         r.child(
                                             badge(
-                                                if online > 0 { "LIVE" } else { "空闲" },
-                                                if online > 0 { c.good } else { c.muted },
-                                                c.soft(if online > 0 { c.good } else { c.muted }),
+                                                if active_channels > 0 {
+                                                    "LIVE"
+                                                } else {
+                                                    "空闲"
+                                                },
+                                                if active_channels > 0 { c.good } else { c.muted },
+                                                c.soft(if active_channels > 0 {
+                                                    c.good
+                                                } else {
+                                                    c.muted
+                                                }),
                                             )
                                             .font_family(mono_font())
                                             .px(px(6.))
@@ -667,11 +664,11 @@ impl Dashboard {
                             .child(
                                 row()
                                     .flex_none()
-                                    .gap(px(if narrow_hero { 6. } else { 10. }))
+                                    .gap(px(if narrow_telemetry { 6. } else { 10. }))
                                     .child(
                                         text(
                                             format!("↓ {}", telemetry::format_rate(rx_rate)),
-                                            if narrow_hero { 10. } else { 11.5 },
+                                            if narrow_telemetry { 10. } else { 11.5 },
                                             c.cyan,
                                         )
                                         .font_family(mono_font()),
@@ -679,7 +676,7 @@ impl Dashboard {
                                     .child(
                                         text(
                                             format!("↑ {}", telemetry::format_rate(tx_rate)),
-                                            if narrow_hero { 10. } else { 11.5 },
+                                            if narrow_telemetry { 10. } else { 11.5 },
                                             c.violet,
                                         )
                                         .font_family(mono_font()),
@@ -694,12 +691,12 @@ impl Dashboard {
                             .justify_between()
                             .child(
                                 text(
-                                    if narrow_hero {
+                                    if narrow_telemetry {
                                         format!("累计 ↓ {}", bytes(received))
                                     } else {
                                         format!("累计 ↓ {}  ↑ {}", bytes(received), bytes(sent))
                                     },
-                                    if narrow_hero { 10. } else { 10.5 },
+                                    if narrow_telemetry { 10. } else { 10.5 },
                                     c.sub,
                                 )
                                 .font_family(mono_font())
@@ -708,7 +705,7 @@ impl Dashboard {
                             .child(
                                 text(
                                     format!("峰值 ↓ {}", telemetry::format_rate(peak_rx)),
-                                    if narrow_hero { 10. } else { 10.5 },
+                                    if narrow_telemetry { 10. } else { 10.5 },
                                     c.sub,
                                 )
                                 .font_family(mono_font())
@@ -716,320 +713,60 @@ impl Dashboard {
                             ),
                     ),
             );
-        let dist_w = if content_w >= 1440. {
-            312.
-        } else if content_w >= 1200. {
-            280.
-        } else if content_w >= 960. {
-            256.
-        } else {
-            220.
-        };
-        let entry_w = if content_w >= 1440. {
-            412.
-        } else if content_w >= 1200. {
-            388.
-        } else if content_w >= 960. {
-            360.
-        } else {
-            308.
-        };
-        let palette = [c.cyan, c.good, c.violet, c.blue];
-        let (dist_badge, center_val, center_lbl, slices, legend_items, footer_left, footer_right) =
-            if count == 0 {
-                (
-                    "待配置".to_owned(),
-                    "0".to_owned(),
-                    "配置",
-                    vec![],
-                    vec![],
-                    format!("分流规则 {}", v.config.rules.len()),
-                    "固定映射 0".to_owned(),
-                )
-            } else if online > 0 {
-                let mut entries: Vec<(String, f64, u64, usize)> = v
-                    .config
-                    .profiles
-                    .iter()
-                    .filter_map(|p| {
-                        let s = v.sessions.get(&p.id).filter(|s| s.phase == Phase::Ready)?;
-                        let (prx, ptx) = self
-                            .telemetry
-                            .lock()
-                            .map(|t| t.profile_rates(p.id))
-                            .unwrap_or((0.0, 0.0));
-                        let grants = s.snapshot.as_ref().map_or(0, |snap| snap.resources.len());
-                        Some((p.alias.clone(), prx + ptx, s.received + s.sent, grants))
-                    })
-                    .collect();
-                let total_rate: f64 = entries.iter().map(|e| e.1).sum();
-                let total_vol: u64 = entries.iter().map(|e| e.2).sum();
-                let mode = if total_rate > 1.0 {
-                    0
-                } else if total_vol > 0 {
-                    1
-                } else {
-                    2
-                };
-                let mut scored: Vec<(String, f64, String)> = entries
-                    .drain(..)
-                    .map(|(name, rate, vol, grants)| {
-                        let (score, label) = match mode {
-                            0 => (rate, telemetry::format_rate(rate)),
-                            1 => (vol as f64, bytes(vol)),
-                            _ => (grants.max(1) as f64, format!("{grants} 路")),
-                        };
-                        (name, score, label)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let sum: f64 = scored.iter().map(|e| e.1).sum::<f64>().max(1.0);
-                let mut folded: Vec<(String, f64, String)> =
-                    scored.iter().take(3).cloned().collect();
-                if scored.len() > 3 {
-                    let rest: f64 = scored[3..].iter().map(|e| e.1).sum();
-                    let label = match mode {
-                        0 => telemetry::format_rate(rest),
-                        1 => bytes(rest as u64),
-                        _ => format!("{} 项", scored.len() - 3),
-                    };
-                    folded.push(("其他".to_owned(), rest, label));
-                }
-                let slices = folded
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| ((e.1 / sum) as f32, palette[i % palette.len()]))
-                    .collect::<Vec<_>>();
-                let legend = folded
-                    .iter()
-                    .take(3)
-                    .enumerate()
-                    .map(|(i, e)| {
-                        (
-                            e.0.clone(),
-                            e.2.clone(),
-                            (e.1 / sum) as f32,
-                            palette[i % palette.len()],
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                (
-                    format!("{online} 路活跃"),
-                    format!("{online}/{count}"),
-                    "在线",
-                    slices,
-                    legend,
-                    format!("在线路由 {live_routes}"),
-                    format!("累计建连 {total_opened}"),
-                )
-            } else {
-                let mut groups: Vec<(&'static str, usize)> = Vec::new();
-                for p in &v.config.profiles {
-                    let lbl = p.protocol.label();
-                    if let Some(item) = groups.iter_mut().find(|(k, _)| *k == lbl) {
-                        item.1 += 1;
-                    } else {
-                        groups.push((lbl, 1));
-                    }
-                }
-                groups.sort_by_key(|group| std::cmp::Reverse(group.1));
-                let proto_count = groups.len();
-                let mut folded: Vec<(String, usize)> = groups
-                    .iter()
-                    .take(3)
-                    .map(|&(k, n)| (k.to_owned(), n))
-                    .collect();
-                if groups.len() > 3 {
-                    let rest: usize = groups[3..].iter().map(|&(_, n)| n).sum();
-                    folded.push(("其他".to_owned(), rest));
-                }
-                let sum = count.max(1) as f32;
-                let slices = folded
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, n))| (*n as f32 / sum, palette[i % palette.len()]))
-                    .collect::<Vec<_>>();
-                let legend = folded
-                    .iter()
-                    .take(3)
-                    .enumerate()
-                    .map(|(i, (k, n))| {
-                        (
-                            k.clone(),
-                            n.to_string(),
-                            *n as f32 / sum,
-                            palette[i % palette.len()],
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let forward_count = v
-                    .config
-                    .entries
-                    .iter()
-                    .filter(|e| matches!(e.kind, EntryKind::Forward { .. }))
-                    .count();
-                (
-                    format!("{proto_count} 种协议"),
-                    count.to_string(),
-                    "配置",
-                    slices,
-                    legend,
-                    format!("分流规则 {}", v.config.rules.len()),
-                    format!("固定映射 {forward_count}"),
-                )
-            };
-
-        let mut legend_col = col().flex_1().min_w_0().gap(px(5.)).justify_center();
-        if count == 0 {
-            legend_col = legend_col
-                .gap(px(2.))
-                .child(text("暂无已配置通道", 11.5, c.sub).font_weight(FontWeight::MEDIUM))
-                .child(text("添加 VPN 后展示协议与流量占比", 10.5, c.muted));
-        } else {
-            for (name, val, frac, color) in legend_items {
-                let w_frac = frac.clamp(0.06, 1.0);
-                legend_col = legend_col.child(
-                    col()
-                        .gap(px(2.))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(px(5.))
-                                .justify_between()
-                                .child(
-                                    row()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(6.))
-                                                .rounded_full()
-                                                .bg(rgb(color)),
-                                        )
-                                        .child(text(name, 10.5, c.ink).truncate()),
-                                )
-                                .child(text(val, 10.5, c.sub).flex_none().font_family(mono_font())),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(2.5))
-                                .rounded_full()
-                                .bg(rgb(c.surface_alt))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(w_frac))
-                                        .rounded_full()
-                                        .bg(rgb(color)),
-                                ),
-                        ),
-                );
-            }
-        }
-
-        let dist_node = col().id("hero-distribution");
-        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
-        let dist_node = gpui_kit::test::TestSupportExt::test_support(dist_node);
-        let distribution_card = dist_node
-            .w(px(dist_w))
-            .flex_none()
-            .gap_0()
-            .rounded(px(12.))
-            .bg(rgb(c.card))
-            .border_1()
-            .border_color(rgb(c.line))
-            .shadow(c.card_shadow())
-            .child(
-                col()
-                    .w_full()
-                    .flex_1()
-                    .px(px(if narrow_hero { 11. } else { 14. }))
-                    .py(px(12.))
-                    .gap(px(6.))
-                    .justify_between()
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(6.))
-                            .justify_between()
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .gap(px(5.))
-                                    .child(icon(
-                                        "blocks",
-                                        if narrow_hero { 13. } else { 14. },
-                                        c.violet,
-                                    ))
-                                    .child(title(
-                                        "通道分布",
-                                        if narrow_hero { 12.5 } else { 13.5 },
-                                        c.ink,
-                                    )),
-                            )
-                            .child(
-                                text(dist_badge, 10., c.muted)
-                                    .font_family(mono_font())
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .flex_1()
-                            .gap(px(10.))
-                            .items_center()
-                            .child(components::donut_ring(
-                                slices,
-                                if narrow_hero { 54. } else { 62. },
-                                center_val,
-                                center_lbl,
-                                c,
-                            ))
-                            .child(legend_col),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(6.))
-                            .justify_between()
-                            .child(
-                                text(footer_left, 10.5, c.sub)
-                                    .font_family(mono_font())
-                                    .truncate(),
-                            )
-                            .child(
-                                text(footer_right, 10.5, c.sub)
-                                    .font_family(mono_font())
-                                    .truncate(),
-                            ),
-                    ),
-            );
-
         let entry_node = div().id("hero-entry");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let entry_node = gpui_kit::test::TestSupportExt::test_support(entry_node);
-        let hero_row = row()
-            .flex_none()
-            .w_full()
-            .items_stretch()
-            .gap(px(12.))
-            .child(telemetry_card)
-            .child(distribution_card)
-            .child(
-                entry_node
-                    .w(px(entry_w))
-                    .flex_none()
-                    .child(self.global_entry(v, c, cx)),
-            );
+        let hero_row = if show_egress {
+            let (entry_w, exit_w) = if content_w >= 1440. {
+                (396., 408.)
+            } else if content_w >= 1200. {
+                (368., 380.)
+            } else if content_w >= 960. {
+                (336., 352.)
+            } else {
+                (272., 284.)
+            };
+            let egress_node = div().id("hero-egress");
+            #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+            let egress_node = gpui_kit::test::TestSupportExt::test_support(egress_node);
+            row()
+                .flex_none()
+                .w_full()
+                .items_stretch()
+                .gap(px(12.))
+                .child(telemetry_card)
+                .child(
+                    entry_node
+                        .w(px(entry_w))
+                        .flex_none()
+                        .child(self.global_entry(v, c, cx)),
+                )
+                .child(
+                    egress_node
+                        .w(px(exit_w))
+                        .flex_none()
+                        .child(self.exit_hero_card(v, narrow_hero, c, cx)),
+                )
+        } else {
+            let entry_w = ((content_w - 12.) / 3.).round();
+            row()
+                .flex_none()
+                .w_full()
+                .items_stretch()
+                .gap(px(12.))
+                .child(telemetry_card)
+                .child(
+                    entry_node
+                        .w(px(entry_w))
+                        .flex_none()
+                        .child(self.global_entry(v, c, cx)),
+                )
+        };
 
         column = column.child(hero_row);
         if count == 0 {
             let mut proto_grid = col().w_full().gap(px(8.));
-            let chunks: Vec<&[Protocol]> = Protocol::SUPPORTED.chunks(4).collect();
+            let chunks: Vec<&[Protocol]> = Protocol::MATRIX_SUPPORTED.chunks(4).collect();
             for (row_idx, group) in chunks.iter().enumerate() {
                 let mut r = row().w_full().gap(px(8.));
                 for &protocol in *group {
@@ -1156,7 +893,10 @@ impl Dashboard {
                                             .child(title("选择协议快速添加", 13., c.ink))
                                             .child(
                                                 badge(
-                                                    format!("{} 种协议", Protocol::SUPPORTED.len()),
+                                                    format!(
+                                                        "{} 种企业 VPN",
+                                                        Protocol::MATRIX_SUPPORTED.len()
+                                                    ),
                                                     c.muted,
                                                     c.soft(c.muted),
                                                 )
@@ -1193,7 +933,7 @@ impl Dashboard {
         };
         let online_tile = components::metric_tile(
             "shield-check",
-            "在线 VPN",
+            "在线企业 VPN",
             format!("{online} / {count}"),
             if online > 0 { c.good } else { c.muted },
             components::GaugeBar::single(online as f32 / count.max(1) as f32, c.good),
@@ -1201,19 +941,22 @@ impl Dashboard {
         );
         let routes_tile = components::metric_tile(
             "route",
-            "在线路由",
+            "企业路由",
             live_routes.to_string(),
             c.cyan,
             components::GaugeBar::single(if live_routes > 0 { 1.0 } else { 0.0 }, c.cyan),
             c,
         )
-        .id("metric-routes")
-        .cursor_pointer()
-        .hover(move |s| s.border_color(rgb(c.edge(c.cyan))))
-        .on_click(cx.listener(|s, _, w, cx| {
-            s.go(Page::Rules, w, cx);
-            cx.notify();
-        }));
+        .id("metric-routes");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let routes_tile = gpui_kit::test::TestSupportExt::test_support(routes_tile);
+        let routes_tile = routes_tile
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(c.edge(c.cyan))))
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.go(Page::Rules, w, cx);
+                cx.notify();
+            }));
         let flows_tile = components::metric_tile(
             "activity",
             "活动连接",
@@ -1238,7 +981,7 @@ impl Dashboard {
             row()
                 .flex_none()
                 .w_full()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(online_tile)
                 .child(routes_tile)
                 .child(flows_tile)
@@ -1250,9 +993,8 @@ impl Dashboard {
             cx.has_active_drag()
                 && d.version == v.version
                 && d.target < count
-                && v.config
-                    .profiles
-                    .get(d.from)
+                && v.matrix_profiles()
+                    .nth(d.from)
                     .is_some_and(|p| p.id == d.profile)
         });
         let optimistic = self.pending_drop.as_ref().filter(|p| {
@@ -1290,7 +1032,9 @@ impl Dashboard {
                 |s, w, cx| s.go(Page::Rules, w, cx),
             ))
             .when_some(active_drag, |r, d| {
-                let (label, fg, bg) = if d.inside_grid {
+                let (label, fg, bg) = if d.inside_grid && content_w < 930. {
+                    ("松开落位 · Esc 取消", c.cyan, c.tint)
+                } else if d.inside_grid {
                     ("拖动排序中 · 松开落位 · Esc 取消", c.cyan, c.tint)
                 } else {
                     ("拖回矩阵内放置 · Esc 取消", c.warn, c.soft(c.warn))
@@ -1305,20 +1049,32 @@ impl Dashboard {
             .child(div().flex_1())
             .child(
                 row()
-                    .when(
-                        v.config.profiles.iter().any(|p| v.phase(p.id).active()),
-                        |r| {
-                            r.child(btn(
-                                cx,
-                                c,
-                                "all-off",
-                                "unplug",
-                                "全部断开",
-                                Style::Normal,
-                                |s, w, cx| s.ask_batch(BatchAction::Disconnect, w, cx),
-                            ))
+                    .flex_none()
+                    .gap(px(8.))
+                    .child(btn(
+                        cx,
+                        c,
+                        "add",
+                        "plus",
+                        "添加 VPN",
+                        if can_connect {
+                            Style::Normal
+                        } else {
+                            Style::Primary
                         },
-                    )
+                        |s, w, cx| s.go(Page::Edit(None), w, cx),
+                    ))
+                    .when(v.matrix_profiles().any(|p| v.phase(p.id).active()), |r| {
+                        r.child(btn(
+                            cx,
+                            c,
+                            "all-off",
+                            "unplug",
+                            "全部断开",
+                            Style::Normal,
+                            |s, w, cx| s.ask_batch(BatchAction::Disconnect, w, cx),
+                        ))
+                    })
                     .when(can_connect, |r| {
                         r.child(btn(
                             cx,
@@ -1417,8 +1173,8 @@ impl Dashboard {
         c: Colors,
         cx: &mut Ui,
     ) -> Stateful<Div> {
-        let count = v.config.profiles.len();
-        let p = &v.config.profiles[index];
+        let count = v.matrix_profiles().count();
+        let p = v.matrix_profiles().nth(index).expect("matrix row in frame");
         let id = p.id;
         let phase = v.phase(id);
         let problem = v.connection_error(id);
@@ -1519,13 +1275,14 @@ impl Dashboard {
         let identity = row().id(SharedString::from(format!("detail{id}")));
         #[cfg(test)]
         let identity = gpui_kit::test::TestSupportExt::test_support(identity);
+        let compact = card_w < 290.;
         let identity = identity
             .role(Role::Button)
             .aria_label(p.alias.clone())
             .cursor_pointer()
             .flex_1()
             .min_w_0()
-            .gap(px(8.))
+            .gap(px(if compact { 6. } else { 8. }))
             .when(count > 1, |r| {
                 r.child(order::grip(card_group.clone(), id, c))
             })
@@ -1535,7 +1292,9 @@ impl Dashboard {
                     .flex_1()
                     .min_w_0()
                     .gap_0()
-                    .child(title(p.alias.clone(), 14., c.ink).truncate())
+                    .child(
+                        title(p.alias.clone(), if compact { 13. } else { 14. }, c.ink).truncate(),
+                    )
                     .child(
                         text(p.protocol.label(), 11., c.muted)
                             .font_family(mono_font())
@@ -1557,15 +1316,15 @@ impl Dashboard {
             .w_full()
             .flex_1()
             .min_w_0()
-            .px(px(13.))
+            .px(px(if compact { 10. } else { 13. }))
             .pt(px(11.))
             .pb(px(8.))
-            .gap(px(8.))
+            .gap(px(if compact { 4. } else { 8. }))
             .child(identity)
             .child(
                 row()
                     .flex_none()
-                    .gap(px(4.))
+                    .gap(px(if compact { 2. } else { 4. }))
                     .child(status_badge(v, id, c))
                     .child(order::stop_drag_press(btn(
                         cx,
@@ -1581,8 +1340,8 @@ impl Dashboard {
             .w_full()
             .h(px(42.))
             .flex_none()
-            .px(px(12.))
-            .gap(px(8.))
+            .px(px(if compact { 10. } else { 12. }))
+            .gap(px(if compact { 6. } else { 8. }))
             .justify_between()
             .child(
                 row()
@@ -1709,8 +1468,37 @@ impl Dashboard {
                     .child(subtitle(hint, c)),
             )
         };
+        let show_egress = v.config.show_egress;
         let prefs = card(c)
             .child(option("外观", "自动跟随系统，或固定为浅色、深色模式。").child(modes))
+            .child(line(c))
+            .child(
+                option(
+                    "显示流量出口",
+                    "开启后在连接概览顶部展示流量出口卡片。关闭仅隐藏概览卡片，不影响已启用的出口。",
+                )
+                .child(btn(
+                    cx,
+                    c,
+                    "pref-egress",
+                    if show_egress {
+                        "toggle-right"
+                    } else {
+                        "toggle-left"
+                    },
+                    if show_egress { "已开启" } else { "已关闭" },
+                    if show_egress {
+                        Style::On
+                    } else {
+                        Style::Normal
+                    },
+                    move |s, _, _| {
+                        let mut cfg = s.client.view().copy_config();
+                        cfg.show_egress = !show_egress;
+                        s.save(cfg, Page::Preferences);
+                    },
+                )),
+            )
             .child(line(c))
             .child(
                 option(

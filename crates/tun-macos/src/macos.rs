@@ -302,6 +302,7 @@ struct Installed {
     plan: Plan,
     domains: Option<String>,
     fallback: bool,
+    exit_active: bool,
 }
 impl Installed {
     async fn sync(
@@ -314,9 +315,10 @@ impl Installed {
         if policy.collision {
             return Err(CONFLICT);
         }
-        if !policy.all_traffic {
+        if !policy.all_traffic || self.exit_active != policy.clash {
             self.fallback = false;
         }
+        self.exit_active = policy.clash;
         let split = Plan::new(policy, link, false)?;
         if policy.all_traffic && !self.fallback {
             if (self.plan.full || original_exits(link, &self.name).await)
@@ -603,6 +605,7 @@ async fn run_session(
         plan: Plan::default(),
         domains: None,
         fallback: repair.fallback,
+        exit_active: policy.borrow().clash,
     };
     let (tx, rx) = watch::channel(Arc::new(link));
     let (reports, mut observations) = mpsc::channel(64);
@@ -919,6 +922,7 @@ mod tests {
             plan: Plan::default(),
             domains: Some(String::new()),
             fallback: false,
+            exit_active: false,
         };
         let link = Link::default();
         for _ in 0..2 {

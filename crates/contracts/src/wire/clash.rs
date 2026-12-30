@@ -1,6 +1,38 @@
 use super::*;
 use std::sync::Arc;
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClashAction {
+    Direct,
+    Reject,
+    RejectDrop,
+    Group(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClashOverride {
+    pub rule_index: u32,
+    pub label: String,
+    pub action: ClashAction,
+}
+
+impl ClashOverride {
+    pub fn valid(&self) -> bool {
+        (1..=crate::egress::IMPORTED_EGRESS_LIMIT as u32).contains(&self.rule_index)
+            && self.label.starts_with("EGRESS,")
+            && clean(&self.label, 512)
+            && !matches!(&self.action, ClashAction::Group(name) if !clean(name, 256))
+    }
+
+    pub fn hit(&self) -> ClashHit {
+        ClashHit {
+            table: String::new(),
+            index: self.rule_index,
+            text: self.label.clone(),
+        }
+    }
+}
+
 /// Neither a node nor a mutable group index. Changing the underlying source
 /// requires reselecting the group even if the new document reuses its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,10 +182,10 @@ impl ClashTrace {
             && (error != Some(Fault::ClashGroupMissing)
                 || (matches!(self.exit, ClashExit::Reject)
                     && self.groups.is_empty()
-                    && self
-                        .rule
-                        .as_ref()
-                        .is_some_and(|h| h.index == 0 && h.text.starts_with("BIND,"))))
+                    && self.rule.as_ref().is_some_and(|h| {
+                        (h.index == 0 && h.text.starts_with("BIND,"))
+                            || (h.index > 0 && h.text.starts_with("EGRESS,"))
+                    })))
             && self.groups.len() <= 256
             && self.groups.iter().all(|s| clean(s, 256))
             && self

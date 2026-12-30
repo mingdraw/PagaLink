@@ -42,6 +42,7 @@ struct Installed {
     names: Arc<Names>,
     current: Option<RoutePlan>,
     fallback: bool,
+    exit_active: bool,
 }
 impl Installed {
     async fn sync(
@@ -54,9 +55,10 @@ impl Installed {
         if link.v4.is_none() && link.v6.is_none() {
             return Err(NO_EXIT);
         }
-        if !policy.all_traffic {
+        if !policy.all_traffic || self.exit_active != policy.clash {
             self.fallback = false;
         }
+        self.exit_active = policy.clash;
         let split = driver.route_plan(policy, link, false)?;
         let initial = self.current.is_none();
         if initial {
@@ -67,20 +69,24 @@ impl Installed {
         if attempt_full {
             if (!policy.clash || link.dns.iter().any(|r| r.matches("")))
                 && let Ok(all) = driver.route_plan(policy, link, true)
-                && ((!force && self.current.as_ref() == Some(&all))
-                    || driver.apply(&all, link).await.is_ok())
             {
+                // The system can send us a root query before the helper's
+                // acknowledgment. Be ready before applying the full plan.
                 self.names.set_full(policy.clash);
-                self.current = Some(all);
-                return Ok(Status::Full);
+                if (!force && self.current.as_ref() == Some(&all))
+                    || driver.apply(&all, link).await.is_ok()
+                {
+                    self.current = Some(all);
+                    return Ok(Status::Full);
+                }
             }
             self.fallback = true;
         }
-        self.names.set_full(false);
         // Always reapply after a failed full update, including partial driver failures.
         if (force && !initial) || attempt_full || self.current.as_ref() != Some(&split) {
             driver.apply(&split, link).await?;
         }
+        self.names.set_full(false);
         self.current = Some(split);
         Ok(if self.fallback {
             Status::Fallback(FALLBACK)
@@ -117,6 +123,7 @@ pub async fn run(
         names: names.clone(),
         current: None,
         fallback: false,
+        exit_active: false,
     };
     let (reports, mut observations) = mpsc::channel(64);
     let parked = || {
@@ -219,6 +226,7 @@ mod tests {
         calls: Vec<bool>,
         split_fails: bool,
         full_fails: bool,
+        dns_probe: Option<(Arc<Names>, Policy)>,
     }
     #[async_trait]
     impl Driver for Fake {
@@ -230,6 +238,10 @@ mod tests {
         }
         async fn apply(&mut self, p: &RoutePlan, _: &Link) -> Outcome<()> {
             self.calls.push(p.full);
+            if p.domains.iter().any(|name| name == ".") {
+                let (names, policy) = self.dns_probe.as_ref().unwrap();
+                assert!(names.managed(policy, "during-update.example"));
+            }
             if (p.full && self.full_fails) || (!p.full && self.split_fails) {
                 return Err(DNS);
             }
@@ -241,6 +253,65 @@ mod tests {
         async fn stop(&mut self) {}
     }
     #[tokio::test]
+    async fn changing_exit_retries_once_and_manages_root_dns_during_installation() {
+        let mut driver = Fake {
+            full_fails: true,
+            ..Default::default()
+        };
+        let mut link = driver.link().await.unwrap();
+        link.dns.push(
+            crate::dns::Resolver::physical("192.0.2.53".parse().unwrap(), link.v4.unwrap())
+                .unwrap(),
+        );
+        let mut installed = Installed {
+            names: Arc::default(),
+            current: None,
+            fallback: false,
+            exit_active: false,
+        };
+        let mut policy = Policy::default();
+        policy.user_all = true;
+        policy.all_traffic = true;
+        installed
+            .sync(&mut driver, &policy, &link, false)
+            .await
+            .unwrap();
+        assert!(installed.fallback);
+        policy.clash = true;
+        driver.dns_probe = Some((installed.names.clone(), policy.clone()));
+        for _ in 0..2 {
+            assert_eq!(
+                installed
+                    .sync(&mut driver, &policy, &link, false)
+                    .await
+                    .unwrap(),
+                Status::Fallback(FALLBACK)
+            );
+            assert!(!installed.names.managed(&policy, "during-update.example"));
+        }
+        assert_eq!(driver.calls, [false, true, false, true, false]);
+        driver.full_fails = false;
+        policy.clash = false;
+        assert_eq!(
+            installed
+                .sync(&mut driver, &policy, &link, false)
+                .await
+                .unwrap(),
+            Status::Full
+        );
+        assert!(installed.current.as_ref().unwrap().domains.is_empty());
+        policy.clash = true;
+        assert_eq!(
+            installed
+                .sync(&mut driver, &policy, &link, false)
+                .await
+                .unwrap(),
+            Status::Full
+        );
+        assert!(installed.names.managed(&policy, "during-update.example"));
+        assert_eq!(driver.calls, [false, true, false, true, false, true, true]);
+    }
+    #[tokio::test]
     async fn failed_full_must_restore_split_or_stop_without_automatic_retries() {
         let mut driver = Fake {
             full_fails: true,
@@ -250,6 +321,7 @@ mod tests {
             names: Arc::default(),
             current: None,
             fallback: false,
+            exit_active: false,
         };
         let mut policy = Policy::default();
         policy.all_traffic = true;

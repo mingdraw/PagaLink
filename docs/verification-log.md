@@ -1,5 +1,39 @@
 # PagaLink 本机验收记录
 
+## 流量出口、连接矩阵与应用更新
+
+**0.1.6 构建 85 · macOS arm64 · 2026-12-30**
+
+- 使用同一构建号 85 完成 release 打包和 `verify-package.py --app-only --smoke`。包内七种插件、窗口和托盘恢复、双模拟会话回显及退出检查通过。本地临时签名通过深度严格校验，未经公证。
+- 首次预览检查在模拟会话恢复后中断。单独重跑 `--render-check` 和 `--render-check --small` 均通过。核对两种窗口中的三列 VPN 矩阵和设置页，以及概览显示和隐藏流量出口时的布局。
+- 提交前运行工作区格式检查、严格 Clippy 和 `cargo test --locked --workspace`，686 项通过，33 项按默认设置跳过。Mihomo 的 Go 测试和 `python3 scripts/check-macos-service.py` 通过。未使用真实订阅、安装网卡组件或改动系统网络。
+
+## 概览布局与订阅内置规则
+
+**0.1.6 构建 82 · macOS arm64 · 2026-12-30**
+
+- 桌面测试 132 项通过、3 项按默认设置跳过。使用 21 条模拟规则验证每页 10 条、末页 1 条、小窗口滚至第 10 条、搜索与翻页控件固定，以及搜索和翻页后回到列表顶部。格式检查、桌面 Clippy 和 Git 空白检查通过。
+- 运行标准及小窗口渲染检查并核对两组画面。概览正文从仪表盘开始，「添加 VPN」与批量按钮同排。内置规则面板延伸到底部边距，标准窗口完整显示 10 条单行规则，小窗口在列表内滚动。
+- 使用同一构建号 82 完成 release 打包和 `verify-package.py --app-only --smoke`。保留构建 81。包内七种正式插件、应用深度签名、模拟双会话、窗口和托盘恢复、退出均通过检查。本地临时签名，未经公证。未使用真实订阅或更改系统网络。
+
+## 剩余流量出口 macOS 试用包
+
+**0.1.6 构建 81 · macOS arm64 · 2026-12-30**
+
+- 设置 `PAGALINK_APP_BUILD=81` 运行 `bash scripts/package-macos.sh release` 和 `python3 scripts/verify-package.py --app-only --smoke`。产物为 `dist/build-81/PagaLink.app`，保留构建 80。校验通过 728 项依赖记录、组件声明、30 个文件和 10 个可执行文件。七种正式插件均报告 IPC 32，Mihomo 为 0.2.0。应用使用本地临时签名，通过深度严格校验，未经公证。
+- 使用临时配置完成窗口、托盘隐藏与恢复、休眠唤醒复核、双模拟会话同址回显和退出检查。设置 `PAGALINK_TEST_APP=1` 与 `PAGALINK_APP_BUILD=81` 后，包内插件通过 30 项 Mihomo 测试、T04 双顺序 400 次请求和切换出口保留两路长连接测试。另设 `PAGALINK_PREVIOUS_APP_BUILD=80` 验证旧插件协商通过。未访问真实订阅、打开用户配置库、安装网卡组件或修改系统网络。
+
+## 桌面剩余流量出口与内核评估
+
+**工作区源码 · macOS arm64 · 2026-12-30**
+
+- 运行 `cargo fmt --all -- --check`、与当前编译器配套的 `/opt/homebrew/bin/cargo-clippy clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo test --locked --workspace`。工作区通过 684 项，失败 0 项，默认跳过 33 项。下列分套件测试有重复覆盖，不累加。在 `adapters/mihomo/core` 检查改动文件的 gofmt 并通过 `go test -mod=readonly ./...`。通过 `git diff --check` 和 `python3 scripts/check-macos-service.py`。
+- 单独执行会话测试。隔离套件通过 31 项，跳过 1 项。T04 在出口在线时按两种登录顺序各向两条同址企业 VPN 发起 100 次请求，合计 400 次均得到预期标记。切换出口保留两侧长连接，企业离线绑定不交给出口。协议测试通过 46 项，跳过 13 项。模拟网关登录通过 80 项，跳过 10 项。另用构建 80 的旧插件运行 `negotiated_subscription_respects_previous_plugin_capabilities` 通过。
+- 回环订阅和虚拟数据包覆盖新插件空路由快照、旧提示不进入企业冲突、订阅切换、缓存重连、规则调序和映射失效、TCP/UDP 分流、IPv6 网段及实际策略组路径。本地 `REJECT-DROP` 在模拟 utun 收到 SYN 时静默丢弃，日志和最近诊断记录命中，同址企业绑定保持优先。模拟全流量安装、根 DNS、回退与重试时未改写用户网卡偏好。
+- 临时 SQLite 库覆盖 v16 到 v17 的空库重开、多订阅、加密缓存、可恢复和缺失的分组映射、旧固定映射和冲突首选清理、注入失败回滚、版本保护、移除订阅和分组。2,049 条旧绑定和 65 组的迁移用例通过，允许保留与缩减，禁止超限继续新增。
+- 启用 `pagalink-desktop/visual-check`，标准和小窗口的 `--render-check` 均通过。查看仅有订阅、企业矩阵滚动与出口吸底、网卡锁定、订阅与策略组、出口规则、内置规则、统一路由第四页及托盘截图。两轮均完成 GPUI、托盘、双模拟会话和退出检查。
+- [Rust 候选内核验证](rust-clash-poc.md)使用独立临时仓库和合成样例。两者均未满足全路径物理出口绑定要求，未替换现有 Go 内核。未访问用户订阅或真实网关，未安装组件、修改系统网络、打包或发布。Windows 和 Linux 未原生构建或实机测试，移动端仅覆盖工作区默认检查。
+
 ## PagaShell 无需配置即可识别文件传输链路
 
 **工作区源码 · macOS arm64 · 2026-12-30**

@@ -93,9 +93,10 @@ fn observe(s: &State, bound: Option<Uuid>, t: &Target, protocol: Transport) -> O
     });
     let unowned = s.unowned_fault(t, protocol);
     let lookup = GrantLookup::new(t);
-    let claimed = s.relevant(lookup).any(|(&id, slot)| {
-        s.claimed_by(id, slot, lookup) || (slot.status.clash.is_some() && t.clash_destination())
-    });
+    let claimed = s
+        .relevant(lookup)
+        .any(|(&id, slot)| s.claimed_by(id, slot, lookup))
+        || s.egress_for(t).is_some();
     Outcome {
         candidates,
         skipped,

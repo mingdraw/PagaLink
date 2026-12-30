@@ -328,7 +328,7 @@ fn overview_disconnect_all_requires_confirmation_and_keeps_selection(cx: &mut Te
         w.render_frame(cx);
         assert!(rx.is_empty());
         w.click("confirm-batch", cx);
-        assert!(matches!(rx.try_recv(), Ok(Action::StopAll)));
+        assert!(matches!(rx.try_recv(), Ok(Action::StopMatrix)));
         assert!(w.try_find("confirm-batch").is_none() && rx.is_empty());
         w.click("all-on", cx);
         assert!(matches!(rx.try_recv(), Ok(Action::Start { profile, .. }) if profile == b));
@@ -557,13 +557,13 @@ fn long_lists_scroll_at_their_own_edges_only(cx: &mut TestAppContext) {
         let bounds = list.bounds();
         let top = point(bounds.center().x, bounds.top() + px(1.));
         let bottom = point(bounds.center().x, bounds.bottom() - px(1.));
-        let traffic_top = w.find("metric-traffic").bounds().top();
+        let telemetry_top = w.find("hero-telemetry").bounds().top();
         assert!(!scroll_edge(&list, top));
         assert!(!scroll_edge(&list, bounds.center()));
         assert!(scroll_edge(&list, bottom));
         assert!(list.offset().y < px(0.));
         w.render_frame(cx);
-        assert_eq!(w.find("metric-traffic").bounds().top(), traffic_top);
+        assert_eq!(w.find("hero-telemetry").bounds().top(), telemetry_top);
         assert!(scroll_edge(&list, top));
         assert_eq!(list.offset().y, px(0.));
         assert!(rx.is_empty());
@@ -571,15 +571,15 @@ fn long_lists_scroll_at_their_own_edges_only(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn vpn_card_grid_adapts_columns_to_window_width(cx: &mut TestAppContext) {
+fn vpn_card_grid_uses_fixed_three_columns(cx: &mut TestAppContext) {
     use super::overview::vpn_grid_columns;
-    assert_eq!(vpn_grid_columns(452., 6), 1);
-    assert_eq!(vpn_grid_columns(812., 6), 2);
+    assert_eq!(vpn_grid_columns(452., 6), 3);
+    assert_eq!(vpn_grid_columns(812., 6), 3);
     assert_eq!(vpn_grid_columns(1032., 6), 3);
-    assert_eq!(vpn_grid_columns(1392., 6), 4);
-    assert_eq!(vpn_grid_columns(1572., 6), 5);
-    assert_eq!(vpn_grid_columns(1892., 6), 6);
-    assert_eq!(vpn_grid_columns(1032., 2), 2);
+    assert_eq!(vpn_grid_columns(1392., 6), 3);
+    assert_eq!(vpn_grid_columns(1572., 6), 3);
+    assert_eq!(vpn_grid_columns(1892., 6), 3);
+    assert_eq!(vpn_grid_columns(1032., 2), 3);
 
     let make_config = || {
         let mut cfg = Settings::default();
@@ -592,43 +592,53 @@ fn vpn_card_grid_adapts_columns_to_window_width(cx: &mut TestAppContext) {
         cfg
     };
 
-    for (width, expected_cols) in [
-        (860., 2usize),
-        (1080., 3usize),
-        (1440., 4usize),
-        (1720., 5usize),
-    ] {
+    for width in [860., 1080., 1440., 1720.] {
         let cfg = make_config();
         let ids: Vec<_> = cfg.profiles.iter().map(|p| p.id).collect();
         mount(cx, width, 720., cfg, |w, _, rx, _| {
-            assert!(w.find("hero-distribution").visible());
+            assert!(w.find("hero-telemetry").visible());
+            assert!(w.find("hero-entry").visible());
+            assert!(w.find("hero-egress").visible());
+            assert!(w.find("metric-routes").visible());
             assert!(w.find("metric-traffic").visible());
             assert!(w.try_find("metric-conflicts").is_none());
             let row0_top = w
                 .find(SharedString::from(format!("detail{}", ids[0])))
                 .bounds()
                 .top();
-            for &id in &ids[1..expected_cols] {
+            for &id in &ids[1..3] {
                 let top = w
                     .find(SharedString::from(format!("detail{id}")))
                     .bounds()
                     .top();
-                assert_eq!(
-                    top, row0_top,
-                    "width={width} expected {expected_cols} columns"
-                );
+                assert_eq!(top, row0_top, "width={width} expected 3 columns");
             }
             let next_top = w
-                .find(SharedString::from(format!("detail{}", ids[expected_cols])))
+                .find(SharedString::from(format!("detail{}", ids[3])))
                 .bounds()
                 .top();
             assert!(
                 next_top > row0_top,
-                "width={width} expected card {expected_cols} on next row"
+                "width={width} expected card 3 on next row"
             );
             assert!(rx.is_empty());
         });
     }
+
+    let mut two_cfg = Settings::default();
+    for i in 0..2 {
+        let mut p = Profile::demo(i == 0);
+        p.alias = format!("双环境 {i}");
+        two_cfg.profiles.push(p);
+    }
+    crate::backend::prepare_entries(&mut two_cfg);
+    mount(cx, 1080., 720., two_cfg, |w, _, rx, _| {
+        let slot0 = w.find(("overview-slot", 0usize)).bounds();
+        let tail2 = w.find(("overview-tail", 2usize)).bounds();
+        assert_eq!(slot0.top(), tail2.top());
+        assert!((slot0.size.width - tail2.size.width).abs() < px(1.));
+        assert!(rx.is_empty());
+    });
 }
 
 #[gpui_kit::test]
@@ -974,17 +984,18 @@ fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut Tes
             w.click("first", cx);
             let name = w.find("VPN 名称").bounds();
             let first = w.find("aTrust").bounds();
-            let last = w.find(Protocol::Mihomo.label()).bounds();
+            let last = w.find(Protocol::PagaGateway.label()).bounds();
+            assert!(w.try_find(Protocol::Mihomo.label()).is_none());
             assert!(name.bottom() < first.top());
             assert!((first.left() - name.left()).abs() < px(4.));
             assert!((last.right() - name.right()).abs() < px(4.));
             assert_eq!(first.bottom() < last.top(), wraps);
             assert!(last.bottom() < w.find("网关地址").bounds().top());
-            for (i, protocol) in Protocol::SUPPORTED.iter().enumerate() {
+            for (i, protocol) in Protocol::MATRIX_SUPPORTED.iter().enumerate() {
                 let picker = w.find(protocol.label());
                 assert!(picker.visible());
                 let bounds = picker.bounds();
-                assert_eq!(bounds.top(), if i < 4 { first.top() } else { last.top() });
+                assert_eq!(bounds.top(), if i < 3 { first.top() } else { last.top() });
                 assert!(bounds.size.width >= px(112.));
                 w.click(protocol.label(), cx);
                 if *protocol == Protocol::PagaGateway {
@@ -996,7 +1007,7 @@ fn vpn_type_picker_uses_the_full_editor_width_and_wraps_in_two_rows(cx: &mut Tes
                     "{protocol:?} save button ends at {bottom:?}"
                 );
             }
-            assert!(w.find("subscription-url").visible());
+            assert!(w.try_find("subscription-url").is_none());
             assert!(rx.is_empty());
         });
     }
@@ -1070,8 +1081,7 @@ fn mihomo_preview_isolated_choices_and_rule_filters_survive_only_the_same_source
         1250.,
         Settings::default(),
         |w, client, rx, cx| {
-            w.click("first", cx);
-            w.click(Protocol::Mihomo.label(), cx);
+            w.click("exit-add", cx);
             w.click("subscription-url", cx);
             w.input("https://subscription.test/first", cx);
             w.click("clash-preview", cx);
@@ -1161,7 +1171,7 @@ fn mihomo_preview_isolated_choices_and_rule_filters_survive_only_the_same_source
             w.click("clash-member-1", cx);
             w.click("clash-global", cx);
             assert!(rx.is_empty());
-            w.click("VPN 名称", cx);
+            w.click("订阅名称", cx);
             w.input("分流", cx);
             w.click("save-edit", cx);
             let Action::SaveMihomo(version, config, id, edit) = rx.try_recv().unwrap() else {
@@ -1192,7 +1202,7 @@ fn mihomo_preview_isolated_choices_and_rule_filters_survive_only_the_same_source
             client.apply_test_save(version, config);
             client.test_saved_link(id);
             w.render_frame(cx);
-            w.click("edit", cx);
+            w.click(SharedString::from(format!("exit-edit-{id}")), cx);
             return_clash_policy(&rx, true, state);
             return_editor_link(&rx, id, "https://subscription.test/second");
             w.render_frame(cx);
@@ -1254,32 +1264,25 @@ fn diagnostic_urls_strip_paths_and_ipv6_bindings_keep_network_and_port(cx: &mut 
             }
             assert!(rx.is_empty());
             w.click("layout-dashboard", cx);
-            client.test_saved_link(id);
-            w.click(SharedString::from(format!("go{id}")), cx);
-            w.click(SharedString::from(format!("add-rule{id}")), cx);
-            return_clash_policy(&rx, true, editable_policy());
-            w.render_frame(cx);
+            assert!(w.try_find(SharedString::from(format!("go{id}"))).is_none());
+            w.click("exit-manage", cx);
+            w.click("exit-tab-出口路由规则", cx);
+            w.click("exit-rule-add", cx);
             w.click("域名、IP 地址或网段", cx);
             w.input("2001:db8:1::9/64", cx);
-            w.click("限定端口（可选）", cx);
+            w.click("目标端口（可选）", cx);
             w.input("8443", cx);
-            w.click("save-rule", cx);
-            assert!(rx.is_empty());
-            w.click("clash-group-1", cx);
-            w.click("save-rule", cx);
+            w.click("exit-transport-udp", cx);
+            w.click("exit-action-1", cx);
+            w.click("exit-rule-save", cx);
             apply(client, &rx, w, cx);
             let view = client.view();
-            assert_eq!(
-                view.config.rules[0].kind,
-                RuleKind::ClashGroup(ClashGroupKey::new(
-                    view.profile(id).unwrap().clash_source().unwrap(),
-                    "Work"
-                ))
-            );
-            let routes = client.view().config.manual_routes(id);
-            assert_eq!(routes.len(), 1);
-            assert_eq!(routes[0].pattern.to_string(), "2001:db8:1::/64");
-            assert_eq!((routes[0].first, routes[0].last), (8443, 8443));
+            let rule = &view.config.egress.rules[0];
+            assert_eq!(rule.action, pagalink_contracts::EgressAction::Direct);
+            assert_eq!(rule.matcher.to_string(), "2001:db8:1::/64");
+            assert_eq!(rule.port, Some(8443));
+            assert_eq!(rule.transport, Some(pagalink_contracts::Transport::Udp));
+            assert!(view.config.manual_routes(id).is_empty());
         },
     );
 }
@@ -1294,18 +1297,21 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
         1350.,
         Settings::default(),
         |w, client, rx, cx| {
-            w.click("first", cx);
-            w.click("VPN 名称", cx);
+            w.click("exit-add", cx);
+            w.click("订阅名称", cx);
             w.input("测试订阅", cx);
-            w.click(Protocol::Mihomo.label(), cx);
             w.click("subscription-url", cx);
             w.input("http://example.test/plain", cx);
             w.click("clash-preview", cx);
             assert!(w.find("field-error").visible());
             assert!(rx.is_empty());
-            w.click("aTrust", cx);
+            assert!(w.try_find("aTrust").is_none());
+            w.click("new", cx);
             assert_eq!(w.find("网关地址").value(), Some(""));
-            w.click(Protocol::Mihomo.label(), cx);
+            w.click("layout-dashboard", cx);
+            w.click("exit-add", cx);
+            w.click("订阅名称", cx);
+            w.input("测试订阅", cx);
             let url = "https://subscription.example.test/private?key=fixture";
             w.click("subscription-url", cx);
             w.input(url, cx);
@@ -1329,7 +1335,7 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
             client.apply_test_save(version, config);
             client.test_saved_link(id);
             w.render_frame(cx);
-            w.click("edit-clash-policy", cx);
+            w.click(SharedString::from(format!("exit-edit-{id}")), cx);
             return_clash_policy(&rx, true, editable_policy());
             return_editor_link(&rx, id, url);
             w.render_frame(cx);
@@ -1352,7 +1358,7 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
             else {
                 panic!("expected the saved policy without pulling the subscription")
             };
-            w.click("connect", cx);
+            w.click("exit-toggle", cx);
             assert!(
                 matches!(rx.try_recv(),Ok(Action::Start { profile, password:None, .. }) if profile == id)
             );
@@ -1387,12 +1393,15 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
             assert!(
                 matches!(rx.try_recv(),Ok(Action::Clash(s, 17, ClashChoice::Select {group:0,member:4})) if s == session)
             );
-            w.click("clash-global", cx);
+            w.click("exit-mode-Global", cx);
             assert!(
                 matches!(rx.try_recv(),Ok(Action::Clash(s, 17, ClashChoice::Mode(ClashMode::Global))) if s == session)
             );
-            w.click("refresh", cx);
+            w.click("exit-update", cx);
             assert!(matches!(rx.try_recv(),Ok(Action::Refresh(s)) if s == session));
+            assert!(w.try_find("subscription-url").is_none());
+            w.click("exit-toggle", cx);
+            assert!(matches!(rx.try_recv(),Ok(Action::Stop(p)) if p==id));
         },
     );
 }
@@ -1400,10 +1409,10 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
 #[gpui_kit::test]
 fn clash_editor_requires_an_https_subscription_even_in_a_small_window(cx: &mut TestAppContext) {
     mount(cx, 860., 600., Settings::default(), |w, _, rx, cx| {
-        w.click("first", cx);
-        w.click("VPN 名称", cx);
+        assert!(w.try_find("welcome-exit").is_none());
+        w.click("exit-add", cx);
+        w.click("订阅名称", cx);
         w.input("订阅", cx);
-        w.click("Clash(Mihomo)", cx);
         assert!(w.find("subscription-url").visible());
         assert_eq!(w.find("clash-preview").label(), Some("拉取订阅"));
         assert!(w.find("save-edit").bounds().bottom() <= px(600.));
@@ -1417,7 +1426,53 @@ fn clash_editor_requires_an_https_subscription_even_in_a_small_window(cx: &mut T
 }
 
 #[gpui_kit::test]
-fn mihomo_missing_link_resumes_batch_only_after_its_own_save(cx: &mut TestAppContext) {
+fn egress_only_shows_welcome_and_hiding_egress_uses_two_to_one_hero(cx: &mut TestAppContext) {
+    let sub = Profile {
+        protocol: Protocol::Mihomo,
+        alias: "订阅".into(),
+        gateway: "https://subscription.example.test".into(),
+        options: pagalink_contracts::ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let mut cfg = Settings {
+        profiles: vec![sub],
+        ..Default::default()
+    };
+    cfg.egress.reconcile(&cfg.profiles);
+    mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
+        w.render_frame(cx);
+        assert!(w.find("first").visible());
+        assert!(w.find("welcome-proto-atrust").visible());
+        assert!(w.try_find("welcome-exit").is_none());
+        assert!(w.find("hero-egress").visible());
+
+        w.click("prefs", cx);
+        w.render_frame(cx);
+        w.click("pref-egress", cx);
+        let Action::Save(version, next) = rx.try_recv().unwrap() else {
+            panic!("expected settings save for show_egress toggle")
+        };
+        assert!(!next.show_egress);
+        client.apply_test_save(version, next);
+        w.render_frame(cx);
+        w.click("layout-dashboard", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("hero-egress").is_none());
+        let telemetry_w = w.find("hero-telemetry").bounds().size.width;
+        let entry_w = w.find("hero-entry").bounds().size.width;
+        assert!(
+            (telemetry_w - entry_w * 2.).abs() <= px(3.),
+            "expected 2:1 hero ratio, got telemetry={telemetry_w:?} entry={entry_w:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn matrix_skips_missing_subscription_and_exit_starts_only_after_its_own_save(
+    cx: &mut TestAppContext,
+) {
     let p = Profile {
         protocol: Protocol::Mihomo,
         alias: "订阅".into(),
@@ -1441,6 +1496,10 @@ fn mihomo_missing_link_resumes_batch_only_after_its_own_save(cx: &mut TestAppCon
     mount(cx, 1080., 1350., config, |w, client, rx, cx| {
         w.click("all-on", cx);
         w.click("confirm-batch", cx);
+        assert!(w.find("登录账号").visible());
+        assert!(w.try_find("subscription-url").is_none());
+        w.click("layout-dashboard", cx);
+        w.click("exit-toggle", cx);
         w.click("subscription-url", cx);
         w.input("https://new.example.test/policy", cx);
         w.click("save-edit", cx);
@@ -1460,8 +1519,10 @@ fn mihomo_missing_link_resumes_batch_only_after_its_own_save(cx: &mut TestAppCon
         assert!(
             matches!(rx.try_recv(),Ok(Action::Start { profile, password:None, .. }) if profile == id)
         );
-        assert!(w.find("登录账号").visible());
-        assert!(rx.is_empty());
+        assert!(w.try_find("登录账号").is_none());
+        assert!(
+            rx.is_empty() || matches!(rx.try_recv(), Ok(Action::PreviewClash { saved: true, .. }))
+        );
     });
 }
 
@@ -4409,13 +4470,13 @@ fn overview_matrix_scrolls_last_vpn_card_fully_into_view(cx: &mut TestAppContext
     use std::{cell::RefCell, rc::Rc};
 
     let mut cfg = Settings::default();
-    for i in 0..7 {
+    for i in 0..13 {
         let mut p = Profile::demo(i % 2 == 1);
         p.alias = format!("节点 {i}");
         cfg.profiles.push(p);
     }
     crate::backend::prepare_entries(&mut cfg);
-    let last_id = cfg.profiles[6].id;
+    let last_id = cfg.profiles[12].id;
     let (client, rx) = Client::for_test(cfg);
     client.test_status(ready_status(last_id, 1, vec![]));
 
@@ -4432,6 +4493,13 @@ fn overview_matrix_scrolls_last_vpn_card_fully_into_view(cx: &mut TestAppContext
     cx.update_window(win.into(), |_, w, cx| {
         w.render_frame(cx);
         let scroll_bounds = w.find("vpn-matrix-scroll").bounds();
+        let add = w.find("add").bounds();
+        let disconnect = w.find("all-off").bounds();
+        let connect = w.find("all-on").bounds();
+        assert!(w.find("hero-telemetry").bounds().top() < px(90.));
+        assert_eq!(add.top(), connect.top());
+        assert!(add.right() < disconnect.left() && disconnect.right() < connect.left());
+        assert!(add.bottom() < scroll_bounds.top());
         assert!(
             scroll_bounds.bottom() <= px(725.),
             "vpn-matrix-scroll bottom {:?} exceeds viewport 725px",
@@ -4831,9 +4899,9 @@ fn vpn_matrix_drag_supports_live_reflow_cancel_and_button_isolation(cx: &mut Tes
         main.update(cx, |s, _| s.pending_drop = None);
         w.render_frame(cx);
 
-        // 3. Drag card 0 outside the matrix onto metric-traffic and release -> cancel.
+        // 3. Drag card 0 outside the matrix onto hero-telemetry and release -> cancel.
         let start = slot_center(w, 0);
-        let outside = w.find("metric-traffic").bounds().center();
+        let outside = w.find("hero-telemetry").bounds().center();
         send_down(w, cx, start);
         w.draw(cx).clear(cx);
         send_move(
@@ -4898,15 +4966,15 @@ fn empty_overview_keeps_three_hero_cards_and_quick_adds_protocol(cx: &mut TestAp
     mount(cx, 1080., 725., Settings::default(), |w, _, _, cx| {
         w.render_frame(cx);
         let telemetry = w.find("hero-telemetry");
-        let distribution = w.find("hero-distribution");
         let entry = w.find("hero-entry");
+        let egress = w.find("hero-egress");
         assert!(telemetry.visible());
-        assert!(distribution.visible());
         assert!(entry.visible());
-        assert!((telemetry.bounds().top() - distribution.bounds().top()).abs() <= px(1.));
-        assert!((distribution.bounds().top() - entry.bounds().top()).abs() <= px(1.));
-        assert!(telemetry.bounds().right() < distribution.bounds().left());
-        assert!(distribution.bounds().right() < entry.bounds().left());
+        assert!(egress.visible());
+        assert!((telemetry.bounds().top() - entry.bounds().top()).abs() <= px(1.));
+        assert!((entry.bounds().top() - egress.bounds().top()).abs() <= px(1.));
+        assert!(telemetry.bounds().right() < entry.bounds().left());
+        assert!(entry.bounds().right() < egress.bounds().left());
         assert!(w.find("first").visible());
 
         w.click("welcome-proto-tailscale", cx);

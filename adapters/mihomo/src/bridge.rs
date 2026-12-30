@@ -1,12 +1,15 @@
 //! The only unsafe boundary. Rust owns all buffers, Go owns each net.Conn.
 //! Handles are monotonically allocated integers, never foreign pointers.
+use crate::engine::{ClashCore, CorePublication, Outcome, PolicyInput};
+use pagalink_contracts::wire::{ClashAction, ClashOverride};
 use pagalink_contracts::{
-    Fault, Result, Target, Transport, Uuid,
+    Fault, Result, Target, Transport,
     wire::{
-        CHUNK, ClashCache, ClashCatalog, ClashChoice, ClashDefaults, ClashHit, ClashMode,
-        ClashState, ClashTrace, MAX_DATAGRAM,
+        CHUNK, ClashCache, ClashCatalog, ClashChoice, ClashDefaults, ClashMode, ClashState,
+        ClashTrace, MAX_DATAGRAM,
     },
 };
+use pagalink_transport::{Tcp, Udp};
 use serde::Deserialize;
 use std::{
     ffi::{CString, c_char, c_int, c_void},
@@ -36,6 +39,7 @@ unsafe extern "C" {
         save: extern "C" fn(*mut c_void, *const u8, c_int) -> c_int,
         destination: *mut c_void,
         preview: c_int,
+        legacy_capture: c_int,
         choices: *const c_char,
         home: *const c_char,
         out: *mut u8,
@@ -63,7 +67,7 @@ unsafe extern "C" {
 
 mod network {
     use super::*;
-    use pagalink_transport::egress;
+    use crate::engine::{Physical, UnderlayDialer};
     use std::{
         ffi::CStr,
         net::{IpAddr, SocketAddr},
@@ -90,15 +94,12 @@ mod network {
                     ([0, 0, 0, 0], 0).into()
                 }
             });
-        if egress::virtual_ip(addr.ip()) {
-            return -1;
-        }
         #[cfg(unix)]
         let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd as _) };
         #[cfg(windows)]
         let borrowed = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(fd as _) };
         let socket = socket2::SockRef::from(&borrowed);
-        if egress::bind_underlay(&socket, addr).is_ok() {
+        if Physical.bind(&socket, addr).is_ok() {
             0
         } else {
             -1
@@ -110,10 +111,10 @@ mod network {
         let Ok(host) = unsafe { CStr::from_ptr(host) }.to_str() else {
             return -1;
         };
-        if !(1..=32).contains(&cap) || pagalink_contracts::normalize(host).is_err() {
+        if !(1..=32).contains(&cap) {
             return -1;
         }
-        let Ok(addrs) = egress::control_addresses(&format!("{host}:443")) else {
+        let Ok(addrs) = Physical.lookup(host) else {
             return -1;
         };
         let buf = unsafe { std::slice::from_raw_parts_mut(out, cap as usize * 4) };
@@ -149,12 +150,53 @@ pub struct Publication {
     pub cache: Option<ClashCache>,
 }
 
-pub enum PolicyInput {
-    Download {
-        source: Uuid,
-        doc: crate::subscription::Document,
-    },
-    Cached(Arc<ClashCache>),
+pub(crate) struct GoCore;
+
+#[async_trait::async_trait]
+impl ClashCore for GoCore {
+    async fn load(
+        &self,
+        input: PolicyInput,
+        home: Arc<tempfile::TempDir>,
+        preview: bool,
+        defaults: Option<ClashDefaults>,
+        legacy_capture: bool,
+    ) -> Result<CorePublication> {
+        let p = load(input, home, preview, defaults, legacy_capture).await?;
+        Ok(CorePublication {
+            state: p.state,
+            cache: p.cache,
+            changed: p.changed,
+            legacy_capture: p.capture.unwrap_or_default(),
+        })
+    }
+
+    async fn select(&self, choice: ClashChoice) -> Result<()> {
+        choose(choice).await
+    }
+
+    async fn dial_tcp(
+        &self,
+        target: Target,
+        policy: Option<ClashOverride>,
+        report: bool,
+    ) -> Outcome<Tcp> {
+        let (stream, trace) = open(target, Transport::Tcp, report, policy).await;
+        (stream.map(|conn| Tcp::new(conn, Vec::new())), trace)
+    }
+
+    async fn dial_udp(
+        &self,
+        target: Target,
+        policy: Option<ClashOverride>,
+        report: bool,
+    ) -> Outcome<Udp> {
+        let (stream, trace) = open(target, Transport::Udp, report, policy).await;
+        (stream.map(Stream::into_udp), trace)
+    }
+    async fn stop(&self) {
+        stop().await
+    }
 }
 
 extern "C" fn collect_archive(dst: *mut c_void, data: *const u8, n: c_int) -> c_int {
@@ -186,6 +228,7 @@ pub async fn load(
     dir: Arc<tempfile::TempDir>,
     preview: bool,
     defaults: Option<ClashDefaults>,
+    legacy_capture: bool,
 ) -> Result<Publication> {
     spawn_blocking(move || {
         start_runtime();
@@ -217,6 +260,7 @@ pub async fn load(
                 collect_archive,
                 std::ptr::from_mut(&mut exported).cast(),
                 preview.into(),
+                legacy_capture.into(),
                 choices.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 home.as_ptr(),
                 out.as_mut_ptr(),
@@ -364,7 +408,7 @@ pub async fn open(
     target: Target,
     transport: Transport,
     report: bool,
-    binding: Option<(String, ClashHit)>,
+    policy: Option<ClashOverride>,
 ) -> (Result<Stream>, Option<Box<ClashTrace>>) {
     if !target.clash_destination() {
         return (Err(Fault::AccessDenied), None);
@@ -372,6 +416,22 @@ pub async fn open(
     let Ok(addr) = CString::new(target.to_string()) else {
         return (Err(Fault::InvalidTarget), None);
     };
+    let binding = policy.map(|p| {
+        let hit = p.hit();
+        let label = match p.action {
+            ClashAction::Direct => "DIRECT".to_owned(),
+            ClashAction::Reject => "REJECT".to_owned(),
+            ClashAction::RejectDrop => "REJECT-DROP".to_owned(),
+            // A stale group name must never turn into a built-in exit.
+            ClashAction::Group(name)
+                if matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP") =>
+            {
+                String::new()
+            }
+            ClashAction::Group(name) => name,
+        };
+        (label, hit)
+    });
     let Ok(group) = binding
         .as_ref()
         .map(|(name, _)| CString::new(name.as_str()))

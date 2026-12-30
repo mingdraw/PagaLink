@@ -22,6 +22,7 @@ const DATAGRAMS: u64 = 1 << 5;
 // No new frame or field. Older IPC 31 peers simply omit this bit. A host
 // must not infer physical egress support from the plugin's version string.
 const PHYSICAL_EGRESS: u64 = 1 << 6;
+const CLASH_EGRESS: u64 = 1 << 7;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
 
@@ -55,7 +56,12 @@ impl IpcOffer {
     pub const MIHOMO: Self = Self {
         min: 25,
         max: VERSION,
-        supported: CLASH | CLASH_DETAILS | CLASH_CONFIG | DATAGRAMS | PHYSICAL_EGRESS,
+        supported: CLASH
+            | CLASH_DETAILS
+            | CLASH_CONFIG
+            | DATAGRAMS
+            | PHYSICAL_EGRESS
+            | CLASH_EGRESS,
         required: CLASH,
     };
 
@@ -81,6 +87,7 @@ impl IpcOffer {
                     | CLASH_CONFIG
                     | DATAGRAMS
                     | PHYSICAL_EGRESS
+                    | if version >= 32 { CLASH_EGRESS } else { 0 }
             }
             27.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG,
             26 => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS,
@@ -182,6 +189,9 @@ impl IpcSession {
     pub fn clash_cache(self) -> bool {
         self.clash_config() && self.version() >= 30
     }
+    pub fn clash_egress(self) -> bool {
+        self.clash_config() && self.agreement.enabled & CLASH_EGRESS != 0
+    }
     pub fn datagrams(self) -> bool {
         self.agreement.enabled & DATAGRAMS != 0
     }
@@ -224,6 +234,24 @@ impl IpcSession {
         // Keep this exhaustive. An added variant must explicitly choose its
         // wire versions and required features before any pipe can carry it.
         match msg {
+            Message::OpenEgress {
+                flow,
+                revision,
+                target,
+                transport,
+                policy,
+            } => {
+                if !self.clash_egress() {
+                    return Err(Fault::PluginVersion);
+                }
+                if *transport == crate::Transport::Udp && !self.datagrams() {
+                    return Err(Fault::PluginCapability);
+                }
+                if *flow == 0 || *revision == 0 || !target.clash_destination() || !policy.valid() {
+                    return Err(Fault::Protocol);
+                }
+                Ok(())
+            }
             Message::OpenUdp {
                 flow,
                 revision,

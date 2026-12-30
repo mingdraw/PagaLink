@@ -1,5 +1,7 @@
 //! T02–T12 over real child processes, loopback sockets and in-memory project services.
 //! No customer addresses, gateways, credentials or DNS queries.
+#[path = "support/https.rs"]
+mod https;
 mod support;
 use pagalink_contracts::{wire::*, *};
 use pagalink_core::{Engine, Entrances, LocalAuth, ProfileStatus};
@@ -247,7 +249,111 @@ async fn closed(s: &mut TcpStream) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn t04_two_orders_each_100_requests_per_project() {
-    check_markers(Lab::new(false).await).await;
+    let mut lab = Lab::new(false).await;
+    let exit = attach_exit(&mut lab).await;
+    lab.phase(exit, Phase::Ready).await;
+    check_markers(lab).await;
+}
+
+async fn attach_exit(lab: &mut Lab) -> Uuid {
+    let server = https::Endpoint::new().await;
+    let mut p = Profile {
+        protocol: Protocol::Mihomo,
+        alias: "Loopback exit".into(),
+        gateway: server.origin(),
+        options: ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let id = p.id;
+    p.certificate = Some(GatewayCertificate {
+        profile: id,
+        protocol: p.protocol,
+        target: p.https_endpoint().unwrap(),
+        sha256: server.fingerprint,
+        not_after: now() + 3600,
+        name_matches: true,
+    });
+    let link = Secret::new(format!("{}/policy", p.gateway));
+    lab.cfg.profiles.push(p);
+    lab.cfg.egress.selected = Some(id);
+    lab.engine.configure(&lab.cfg).unwrap();
+    tokio::spawn(async move {
+        let Ok(mut stream) = server.accept().await else {
+            return;
+        };
+        let mut request = [0; 4096];
+        let mut n = 0;
+        while !request[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = stream.read(&mut request[n..]).await.unwrap();
+            assert!(read > 0, "missing or oversized subscription request");
+            n += read;
+        }
+        assert!(request[..n].starts_with(b"GET /policy "));
+        let doc = "rules: ['DOMAIN-SUFFIX,corp.test,REJECT','MATCH,REJECT']";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            doc.len(),
+            doc
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        stream.shutdown().await.ok();
+    });
+    lab.engine.connect(id, link).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn switching_remaining_traffic_keeps_both_vpn_streams_and_offline_claims() {
+    let mut lab = Lab::new(false).await;
+    lab.both().await;
+    let (mut a, mut b) = tokio::join!(lab.socket(0), lab.socket(1));
+    greeting(&mut a, "A 10.0.0.8:5432\n").await;
+    greeting(&mut b, "B 10.0.0.8:5432\n").await;
+    let target = Target::new(DB, 5432).unwrap();
+    let other = Target::new("other.test", 443).unwrap();
+    for _ in 0..2 {
+        let exit = attach_exit(&mut lab).await;
+        lab.phase(exit, Phase::Ready).await;
+        let diag = lab.engine.diagnose(None, &target);
+        assert_eq!(diag.decision.owner(), Err(Fault::RouteAmbiguous));
+        assert!(diag.egress_match.is_none());
+        assert_eq!(
+            lab.engine
+                .diagnose(None, &other)
+                .egress_match
+                .unwrap()
+                .subscription,
+            exit
+        );
+        assert!(matches!(
+            lab.engine.transparent(other.clone()).await,
+            Err(Fault::ClashRejected)
+        ));
+        echo(&mut a, "A retained").await;
+        echo(&mut b, "B retained").await;
+        lab.engine.disconnect(exit).await;
+        echo(&mut a, "A during switch").await;
+        echo(&mut b, "B during switch").await;
+    }
+    lab.cfg
+        .rules
+        .push(rule(lab.a, DB, RuleKind::Explicit, Some(5432)));
+    lab.engine.configure(&lab.cfg).unwrap();
+    lab.engine.disconnect_many([lab.a, lab.b]).await;
+    let exit = attach_exit(&mut lab).await;
+    lab.phase(exit, Phase::Ready).await;
+    for kind in [RuleKind::Explicit, RuleKind::Confirmed] {
+        lab.cfg.rules[0].kind = kind;
+        lab.engine.configure(&lab.cfg).unwrap();
+        assert!(matches!(
+            lab.engine.transparent(target.clone()).await,
+            Err(Fault::ProfileOffline)
+        ));
+        assert!(lab.engine.diagnose(None, &target).egress_match.is_none());
+    }
+    lab.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

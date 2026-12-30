@@ -196,10 +196,10 @@ async fn udp_uses_real_node_and_binding_without_leaking_rejected_or_unavailable_
     let p = subscription(&server);
     let (port, opened) = udp_proxy().await;
     let document = serve(server, udp_profile(port));
-    let engine = engine(
-        vec![p.clone()],
-        vec![group_binding(&p, "fd37:1234::/64", Some(443), "Web")],
-    );
+    let settings = exit_settings(&p, Transport::Udp, &[("fd37:1234::/64", Some(443), "Web")]);
+    let engine = Engine::new(&settings)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
     let id = connect(&engine, &p);
     let revision = ready(&engine, id).await.snapshot.unwrap().revision;
     engine.connections().clear();
@@ -269,7 +269,7 @@ async fn udp_uses_real_node_and_binding_without_leaking_rejected_or_unavailable_
     assert_eq!(trace.groups, ["Web"]);
     assert_eq!(
         trace.rule.as_ref().unwrap().text,
-        "BIND,fd37:1234::/64,UDP,443"
+        "EGRESS,IP-CIDR6,fd37:1234::/64,UDP,443"
     );
     let binding = Target::new("fd37:1234::9", 443).unwrap();
     assert_eq!(
@@ -363,12 +363,22 @@ async fn virtual_domain_udp_443_uses_one_association_and_returns_from_the_fake_a
     let p = subscription(&server);
     let (port, opened) = udp_proxy().await;
     serve(server, udp_profile(port));
+    // Root DNS intentionally excludes single-label localhost. A split DNS
+    // claim on another port keeps this mock entirely on the loopback link.
+    let office = Profile::demo(false);
     let settings = Settings {
-        profiles: vec![p.clone()],
+        rules: vec![Rule {
+            id: Uuid::new_v4(),
+            profile: office.id,
+            kind: RuleKind::Explicit,
+            pattern: Pattern::Exact("localhost".into()),
+            port: Some(8443),
+        }],
+        profiles: vec![p.clone(), office],
         tunnel_enabled: true,
         ..Default::default()
     };
-    let engine = engine(settings.profiles.clone(), vec![]);
+    let engine = engine(settings.profiles.clone(), settings.rules.clone());
     let id = connect(&engine, &p);
     ready(&engine, id).await;
     engine.connections().clear();

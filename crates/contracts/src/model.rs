@@ -34,6 +34,12 @@ impl Protocol {
     pub fn is_demo(self) -> bool {
         matches!(self, Self::DemoA | Self::DemoB)
     }
+    pub const fn is_egress(self) -> bool {
+        matches!(self, Self::Mihomo)
+    }
+    pub fn is_matrix_vpn(self) -> bool {
+        !self.is_demo() && !self.is_egress()
+    }
     pub fn uses_group(self) -> bool {
         matches!(self, Self::ATrust | Self::AnyConnect | Self::FortiClient)
     }
@@ -977,7 +983,7 @@ impl fmt::Display for Pattern {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Transport {
     Tcp,
     Udp,
@@ -1287,9 +1293,11 @@ impl Appearance {
     }
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub egress: crate::EgressConfig,
     /// Local-only opt-in. A check target is never a route or a grant.
     #[serde(default)]
     pub idle_targets: std::collections::HashMap<Uuid, IdleTarget>,
@@ -1305,9 +1313,32 @@ pub struct Settings {
     pub tunnel_enabled: bool,
     #[serde(default)]
     pub tunnel_all: bool,
+    #[serde(default = "Settings::default_show_egress")]
+    pub show_egress: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            egress: crate::EgressConfig::default(),
+            idle_targets: std::collections::HashMap::new(),
+            clash_defaults: std::collections::HashMap::new(),
+            entries: Vec::new(),
+            rules: Vec::new(),
+            appearance: Appearance::default(),
+            forbid_forward: false,
+            tunnel_enabled: false,
+            tunnel_all: false,
+            show_egress: Self::default_show_egress(),
+        }
+    }
 }
 
 impl Settings {
+    const fn default_show_egress() -> bool {
+        true
+    }
     pub fn has_clash_bindings(&self, id: Uuid) -> bool {
         self.rules
             .iter()
@@ -1315,16 +1346,17 @@ impl Settings {
     }
 
     pub fn validate_clash_defaults(&self) -> Result<()> {
-        for rule in self
-            .rules
+        self.egress.validate(&self.profiles)?;
+        let exits: std::collections::HashSet<_> = self
+            .profiles
             .iter()
-            .filter(|r| matches!(r.kind, RuleKind::ClashGroup(_)))
+            .filter(|p| p.protocol.is_egress())
+            .map(|p| p.id)
+            .collect();
+        if self.rules.iter().any(|r| matches!(r.kind, RuleKind::ClashGroup(_)) || exits.contains(&r.profile))
+            || self.entries.iter().any(|e| matches!(e.kind, EntryKind::Forward { profile, .. } if exits.contains(&profile)))
         {
-            if !self.profiles.iter().any(|p| {
-                p.id == rule.profile && p.protocol == Protocol::Mihomo && p.clash_source().is_some()
-            }) {
-                return Err(Fault::InvalidProfile);
-            }
+            return Err(Fault::InvalidProfile);
         }
         for (id, defaults) in &self.clash_defaults {
             if !defaults.valid()
@@ -1358,7 +1390,7 @@ impl Settings {
         let Some(profile) = self
             .profiles
             .iter()
-            .find(|p| p.id == id && !p.protocol.is_demo())
+            .find(|p| p.id == id && p.protocol.is_matrix_vpn())
         else {
             return vec![];
         };
@@ -1651,7 +1683,7 @@ mod tests {
             last: 8443,
             channel: Channel::Manual,
         };
-        assert!(Protocol::Mihomo.plugin().accepts_route(&rule));
+        assert!(!Protocol::Mihomo.plugin().accepts_route(&rule));
         assert!(!Protocol::EasyConnect.plugin().accepts_route(&rule));
         let mut indexed: crate::Grants = vec![rule; 64].into();
         indexed.edit().push(Resource {

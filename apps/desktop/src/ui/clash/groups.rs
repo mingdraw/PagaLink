@@ -105,7 +105,12 @@ pub(super) fn tiles(
             } else {
                 c.ink
             };
-            let tile = col().id(SharedString::from(format!("clash-group-{i}")));
+            let prefix = if binding.is_some() {
+                "exit-group-option"
+            } else {
+                "clash-group"
+            };
+            let tile = col().id(SharedString::from(format!("{prefix}-{i}")));
             #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
             let tile = gpui_kit::test::TestSupportExt::test_support(tile);
             tile.role(Role::Button)
@@ -136,8 +141,7 @@ pub(super) fn tiles(
                 )
                 .on_click(cx.listener(move |s, _, w, cx| {
                     if let Some(key) = binding {
-                        s.rule_kind = RuleKind::ClashGroup(key);
-                        s.error = None;
+                        s.apply_egress_mapping(Some(key));
                     } else {
                         s.show_group(Some(i), w, cx);
                     }

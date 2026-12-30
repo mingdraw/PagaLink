@@ -18,6 +18,9 @@ enum PaletteCommand {
     Open(Page),
     OpenUpdate,
     OpenConflicts,
+    EgressRules,
+    AddEgress,
+    SwitchEgress(Uuid),
     ToggleTunnel,
     SetAppearance(Appearance),
 }
@@ -179,7 +182,58 @@ impl Dashboard {
             });
         }
 
-        for p in &v.config.profiles {
+        for (id, title, detail, command) in [
+            (
+                "egress",
+                "打开流量出口",
+                "Clash(Mihomo) 订阅与策略组",
+                PaletteCommand::Open(Page::Egress),
+            ),
+            (
+                "egress-rules",
+                "管理出口路由规则",
+                "自定义分组、映射与规则顺序",
+                PaletteCommand::EgressRules,
+            ),
+            (
+                "egress-add",
+                "添加出口订阅",
+                "拉取并配置 Clash(Mihomo) 订阅",
+                PaletteCommand::AddEgress,
+            ),
+        ] {
+            if matches(title, detail) && !(v.temporary && id == "egress-add") {
+                items.push(PaletteItem {
+                    id: format!("palette-{id}").into(),
+                    icon: Glyph::Vpn(Protocol::Mihomo),
+                    accent: c.cyan,
+                    title: title.into(),
+                    detail: detail.into(),
+                    badge: None,
+                    command,
+                });
+            }
+        }
+        for p in v.egress_profiles() {
+            let label = format!("切换出口订阅  ·  {}", p.alias);
+            if matches(&label, "Clash Mihomo") && !v.phase(p.id).active() {
+                items.push(PaletteItem {
+                    id: format!("palette-switch-{}", p.id).into(),
+                    icon: Glyph::Symbol("route"),
+                    accent: c.cyan,
+                    title: label.into(),
+                    detail: if v.active_egress().is_some() {
+                        "停用当前出口并启用该订阅"
+                    } else {
+                        "选择订阅，保持出口关闭"
+                    }
+                    .into(),
+                    badge: None,
+                    command: PaletteCommand::SwitchEgress(p.id),
+                });
+            }
+        }
+        for p in v.matrix_profiles() {
             let phase = v.phase(p.id);
             let proto = p.protocol.label();
             let status = v.phase_label(p.id);
@@ -408,6 +462,9 @@ impl Dashboard {
                 self.diagnostic = Some(target);
             }
             PaletteCommand::Connect(id) => self.connect(id, w, cx),
+            PaletteCommand::EgressRules => self.open_egress_rules(w, cx),
+            PaletteCommand::AddEgress => self.add_egress(w, cx),
+            PaletteCommand::SwitchEgress(id) => self.switch_egress(id, false, w, cx),
             PaletteCommand::Disconnect(id) => self.send(Action::Stop(id)),
             PaletteCommand::Open(page) => self.go(page, w, cx),
             PaletteCommand::OpenUpdate => {

@@ -117,6 +117,17 @@ fn render_demo(
         let dark = dashboard.read(cx).is_dark(w);
         set_theme(dark, cx);
         w.render_frame(cx);
+        let tab = match name {
+            "egress-rules" => Some("exit-tab-出口路由规则"),
+            "egress-builtin" => Some("exit-tab-订阅内置规则"),
+            "egress-catalog" => Some("show-egress"),
+            "egress-dropdown" => Some("exit-select-menu"),
+            _ => None,
+        };
+        if let Some(id) = tab {
+            w.click(id, cx);
+            w.render_frame(cx);
+        }
         if matches!(
             name,
             "connect-all" | "disconnect-all" | "disconnect-all-dark"
@@ -236,18 +247,90 @@ fn render_demo(
             },
             ..pagalink_contracts::Profile::demo(false)
         });
-        cfg.rules.push(pagalink_contracts::Rule {
-            id: Uuid::new_v4(),
-            profile: id,
-            kind: pagalink_contracts::RuleKind::ClashGroup(
+        use pagalink_contracts::{EgressAction, EgressGroup, EgressMatcher, EgressRule};
+        let work = Uuid::new_v4();
+        let media = Uuid::new_v4();
+        cfg.egress.groups = vec![
+            EgressGroup {
+                id: work,
+                name: "协作服务".into(),
+            },
+            EgressGroup {
+                id: media,
+                name: "影音".into(),
+            },
+        ];
+        for (pattern, action, transport, port) in [
+            (
+                "*.team.example.test",
+                EgressAction::Group(work),
+                None,
+                Some(443),
+            ),
+            (
+                "video.example.test",
+                EgressAction::Group(media),
+                Some(Transport::Udp),
+                None,
+            ),
+            ("2001:db8::/32", EgressAction::Direct, None, None),
+            (
+                "*.ads.example.test",
+                EgressAction::Reject,
+                Some(Transport::Tcp),
+                None,
+            ),
+        ] {
+            cfg.egress.rules.push(EgressRule {
+                id: Uuid::new_v4(),
+                matcher: EgressMatcher::parse(pattern, false).unwrap(),
+                enabled: true,
+                action,
+                transport,
+                port,
+            });
+        }
+        cfg.egress.selected = Some(id);
+        cfg.egress
+            .subscriptions
+            .entry(id)
+            .or_default()
+            .group_map
+            .insert(
+                work,
                 pagalink_contracts::wire::ClashGroupKey::new(
                     cfg.profiles[0].clash_source().unwrap(),
                     "工作",
                 ),
-            ),
-            pattern: pagalink_contracts::Pattern::parse("*.team.example.test").unwrap(),
-            port: Some(443),
-        });
+            );
+        for name in ["旅行订阅", "备用线路"] {
+            let mut extra = cfg.profiles[0].clone();
+            extra.id = Uuid::new_v4();
+            extra.alias = name.into();
+            extra.options = ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            };
+            cfg.profiles.push(extra);
+        }
+        cfg.egress.reconcile(&cfg.profiles);
+        cfg.tunnel_enabled = true;
+        let mut many = cfg.clone();
+        let mut fourth = many.profiles[0].clone();
+        fourth.id = Uuid::new_v4();
+        fourth.alias = "家庭线路".into();
+        fourth.options = ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        };
+        many.profiles.push(fourth);
+        for i in 1..=14 {
+            let mut profile = Profile::demo(false);
+            profile.id = Uuid::new_v4();
+            profile.alias = format!("研发环境 {i:02}");
+            profile.protocol = Protocol::EasyConnect;
+            profile.gateway = format!("https://vpn-{i}.example.test");
+            many.profiles.push(profile);
+        }
+        many.egress.reconcile(&many.profiles);
         let mut client = detached(cfg);
         client.test_saved_link(id);
         let mut status = view.sessions[&id].clone();
@@ -265,6 +348,10 @@ fn render_demo(
                 ("IP-CIDR,10.0.0.0/24,工作,no-resolve", "工作"),
                 ("IP-CIDR6,2001:db8::/48,节点选择,no-resolve", "节点选择"),
                 ("DOMAIN,cdn.example.test,自动选择", "自动选择"),
+                ("DOMAIN-SUFFIX,video.example.test,流媒体", "流媒体"),
+                ("DOMAIN,docs.example.test,工作", "工作"),
+                ("DOMAIN-SUFFIX,news.example.test,节点选择", "节点选择"),
+                ("DOMAIN,music.example.test,流媒体", "流媒体"),
                 ("GEOIP,LAN,本地直连,no-resolve", "本地直连"),
                 ("MATCH,其他流量", "其他流量"),
             ]
@@ -315,14 +402,36 @@ fn render_demo(
             .collect(),
         }));
         saved_policy.set(status.clash.as_deref().cloned());
-        capture("mihomo-offline", Page::Details(id), Some(client.clone()));
+        capture("mihomo-offline", Page::Egress, Some(client.clone()));
+        status.last_grants = 0;
+        status.snapshot = Some(Arc::new(pagalink_contracts::wire::Snapshot {
+            revision: 17,
+            refresh_epoch: 0,
+            resources: Default::default(),
+        }));
+        let mut hidden = many.clone();
+        hidden.show_egress = false;
+        let hidden_client = detached(hidden);
+        hidden_client.test_status(status.clone());
+        hidden_client.test_tunnel(pagalink_tun::Status::Full);
+        let matrix = detached(many);
+        matrix.test_status(status.clone());
+        matrix.test_tunnel(pagalink_tun::Status::Full);
+        capture("egress-pinned", Page::Home, Some(matrix.clone()));
+        capture("egress-dropdown", Page::Home, Some(matrix));
+        capture("overview-no-egress", Page::Home, Some(hidden_client));
         client.test_status(status);
+        client.test_tunnel(pagalink_tun::Status::Full);
+        capture("egress-only", Page::Home, Some(client.clone()));
+        capture("egress-rules", Page::Egress, Some(client.clone()));
+        capture("egress-builtin", Page::Egress, Some(client.clone()));
+        capture("egress-catalog", Page::Rules, Some(client.clone()));
         capture("mihomo-preview", Page::Edit(None), Some(client.clone()));
         capture("mihomo-link", Page::Edit(Some(id)), Some(client.clone()));
         capture("mihomo-edit", Page::Edit(Some(id)), Some(client.clone()));
         capture("mihomo-error", Page::Edit(Some(id)), Some(client.clone()));
-        capture("mihomo-route", Page::Rule(id), Some(client.clone()));
-        capture("mihomo", Page::Details(id), Some(client.clone()));
+        capture("mihomo-route", Page::EgressRule(None), Some(client.clone()));
+        capture("mihomo", Page::Egress, Some(client.clone()));
         // Reuse the live fixture's ownership for its synthetic diagnostic target.
         client.engine = demo_engine.clone();
         let (mut interactive, actions) = Client::for_test(client.view().copy_config());
@@ -1132,7 +1241,17 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
     p6.protocol = Protocol::ATrust;
     p6.gateway = "https://edge.example.com".into();
     p6.device_id = Some(Uuid::new_v4());
-    let profiles = vec![a.clone(), b.clone(), p3, p4, p5, p6];
+    let exit = Profile {
+        id: Uuid::new_v4(),
+        alias: "个人订阅".into(),
+        protocol: Protocol::Mihomo,
+        gateway: "https://subscription.example.test".into(),
+        options: ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let profiles = vec![a.clone(), b.clone(), p3, p4, p5, p6, exit.clone()];
     for p in &profiles {
         p.validate().unwrap();
     }
@@ -1143,8 +1262,25 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
         ..Default::default()
     };
     let client = Client::for_test(cfg).0;
+    let mut status = base_view.sessions[&a.id].clone();
+    status.id.profile = exit.id;
+    status.clash = Some(Arc::new(pagalink_contracts::wire::ClashState {
+        mode: pagalink_contracts::wire::ClashMode::Rule,
+        nodes: 2,
+        rules: 1,
+        groups: vec![],
+        catalog: None,
+        limited: false,
+        warning: None,
+    }));
+    status.snapshot = Some(Arc::new(Snapshot {
+        revision: 1,
+        refresh_epoch: 0,
+        resources: Default::default(),
+    }));
+    client.test_status(status);
     if cfg!(target_os = "macos") {
-        client.test_tunnel(pagalink_tun::Status::Running);
+        client.test_tunnel(pagalink_tun::Status::Full);
     }
     let route = |addr: &str| Resource {
         pattern: Pattern::parse(addr).unwrap(),

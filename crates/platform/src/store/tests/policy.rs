@@ -46,7 +46,210 @@ fn read(store: &Store, cfg: &Settings) -> Result<Option<ClashState>> {
 }
 
 #[test]
-fn large_rule_catalog_reopens_and_keeps_old_readers_out_until_removed() {
+fn empty_v16_vault_migrates_only_on_desktop_and_reopens_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Memory::default());
+    let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
+    let store = open();
+    let initial = store.load().unwrap();
+    store
+        .db
+        .pragma_update(None, "user_version", WRAPPED_VERSION)
+        .unwrap();
+    drop(store);
+    let desktop = !cfg!(any(target_os = "android", target_os = "ios"));
+    for _ in 0..2 {
+        let store = open();
+        assert_eq!(store.load().unwrap(), initial);
+        assert_eq!(store.db.table_exists(None, "egress").unwrap(), desktop);
+        let version: i64 = store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            version,
+            if desktop {
+                EGRESS_VERSION
+            } else {
+                WRAPPED_VERSION
+            }
+        );
+    }
+}
+
+#[test]
+fn v16_egress_migration_preserves_sealed_cache_and_rolls_back_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Memory::default());
+    let open = || Store::with_vault(dir.path(), vault.clone());
+    let mut cfg = settings();
+    let first = cfg.profiles[0].clone();
+    let mut second = settings().profiles[0].clone();
+    second.alias = "Second".into();
+    let vpn = Profile::demo(true);
+    Arc::make_mut(&mut cfg)
+        .profiles
+        .extend([second.clone(), vpn.clone()]);
+    let source = first.clash_source().unwrap();
+    let cache =
+        wire::ClashCache::new(source, 8, ClashMode::Rule, vec![1], b"original-archive").unwrap();
+    let mut store = open().unwrap();
+    store
+        .save_clash_cache(
+            &cfg,
+            first.id,
+            Some(&Secret::new("https://subscription.test/key")),
+            &example("private-group"),
+            &cache,
+        )
+        .unwrap();
+    let key = wire::ClashGroupKey::new(source, "private-group");
+    let tx = store.db.transaction().unwrap();
+    for (profile, kind, host) in [
+        (first.id, RuleKind::ClashGroup(key), "*.test.example"),
+        (second.id, RuleKind::ClashGroup(key), "2001:db8::/64"),
+        (first.id, RuleKind::Preferred { last: 443 }, "site.example"),
+        (vpn.id, RuleKind::Explicit, "office.example"),
+    ] {
+        Store::insert_rule(
+            &tx,
+            &Rule {
+                id: Uuid::new_v4(),
+                profile,
+                kind,
+                pattern: Pattern::parse(host).unwrap(),
+                port: Some(443),
+            },
+        )
+        .unwrap();
+    }
+    for (id, port) in [(first.id, 22001), (vpn.id, 22002)] {
+        let entry = Entry::forward(id, port, Target::new("service.test", 443).unwrap());
+        tx.execute(
+            "INSERT INTO entries(id,profile_id,port,value) VALUES(?1,?2,?3,?4)",
+            params![
+                entry.id.to_string(),
+                id.to_string(),
+                port,
+                json(&entry).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    tx.execute_batch(
+        "DROP TABLE egress; PRAGMA user_version=16;
+        CREATE TRIGGER fail BEFORE DELETE ON rules BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    drop(store);
+    assert!(matches!(open(), Err(Fault::Storage)));
+    let db = Connection::open(dir.path().join("config.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        16
+    );
+    assert!(!db.table_exists(None, "egress").unwrap());
+    db.execute_batch("DROP TRIGGER fail").unwrap();
+    let mut store = open().unwrap();
+    let mut saved = store.load().unwrap();
+    assert_eq!(saved.entries.len(), 1);
+    assert_eq!(saved.entries[0].kind.profile(), Some(vpn.id));
+    assert_eq!(saved.rules.len(), 1);
+    assert_eq!(saved.rules[0].profile, vpn.id);
+    assert_eq!(saved.egress.selected, Some(first.id));
+    assert_eq!(saved.egress.rules.len(), 2);
+    assert_eq!(saved.egress.rules[0].matcher.to_string(), "*.test.example");
+    assert_eq!(saved.egress.rules[1].matcher.to_string(), "2001:db8::/64");
+    assert_eq!(
+        saved.egress.subscriptions[&first.id].group_map[&saved.egress.groups[0].id],
+        key
+    );
+    assert!(!saved.egress.subscriptions.contains_key(&second.id));
+    assert!(!json(&saved.egress).unwrap().contains("private-group"));
+    assert_eq!(
+        store.clash_cache_reader().unwrap()(&first)
+            .unwrap()
+            .archive(),
+        b"original-archive"
+    );
+    assert_eq!(
+        read(&store, &saved).unwrap(),
+        Some(example("private-group"))
+    );
+    saved.profiles.remove(0);
+    saved.egress.reconcile(&saved.profiles);
+    store.save(&saved).unwrap();
+    drop(store);
+    let next = open().unwrap().load().unwrap();
+    assert_eq!(next.egress.selected, Some(second.id));
+    assert!(next.egress.subscriptions.is_empty());
+    assert_eq!(next.egress.rules, saved.egress.rules);
+}
+
+#[test]
+fn migrated_bindings_above_editor_limits_remain_usable_but_cannot_grow() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Memory::default());
+    let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
+    let mut store = open();
+    let cfg = settings();
+    let first = &cfg.profiles[0];
+    store.save(&cfg).unwrap();
+    let source = first.clash_source().unwrap();
+    let tx = store.db.transaction().unwrap();
+    for index in 0..=MAX_EGRESS_RULES {
+        let name = format!("group-{}", index % (MAX_EGRESS_GROUPS + 1));
+        Store::insert_rule(
+            &tx,
+            &Rule {
+                id: Uuid::new_v4(),
+                profile: first.id,
+                kind: RuleKind::ClashGroup(wire::ClashGroupKey::new(source, &name)),
+                pattern: Pattern::parse(&format!("host-{index}.test")).unwrap(),
+                port: None,
+            },
+        )
+        .unwrap();
+    }
+    tx.execute_batch("DROP TABLE egress; PRAGMA user_version=16;")
+        .unwrap();
+    tx.commit().unwrap();
+    drop(store);
+    let mut store = open();
+    let mut saved = store.load().unwrap();
+    assert_eq!(saved.egress.rules.len(), MAX_EGRESS_RULES + 1);
+    assert_eq!(saved.egress.groups.len(), MAX_EGRESS_GROUPS + 1);
+    let target = Target::new(&format!("host-{MAX_EGRESS_RULES}.test"), 443).unwrap();
+    let (index, last) = saved.egress.first_match(&target, Transport::Udp).unwrap();
+    assert_eq!(index as usize, MAX_EGRESS_RULES + 1);
+    assert!(
+        wire::ClashOverride {
+            rule_index: index,
+            label: last.label(),
+            action: wire::ClashAction::Reject,
+        }
+        .valid()
+    );
+    saved.egress.rules[0].enabled = false;
+    store.save(&saved).unwrap();
+    let mut extra = saved.egress.rules[0].clone();
+    extra.id = Uuid::new_v4();
+    saved.egress.rules.push(extra);
+    assert_eq!(store.save(&saved), Err(Fault::InvalidProfile));
+    saved.egress.rules.truncate(MAX_EGRESS_RULES);
+    store.save(&saved).unwrap();
+    assert_eq!(store.load().unwrap().egress, saved.egress);
+}
+
+#[test]
+fn large_rule_catalog_reopens_and_keeps_old_readers_out_after_removal() {
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(Memory::default());
     let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
@@ -72,14 +275,14 @@ fn large_rule_catalog_reopens_and_keeps_old_readers_out_until_removed() {
     store
         .save_clash_policy(&cfg, id, Some(&link), &state)
         .unwrap();
-    assert_eq!(version(&store), EXTENDED_POLICY_VERSION);
+    assert_eq!(version(&store), EGRESS_VERSION);
     drop(store);
     let mut store = open();
     assert_eq!(read(&store, &cfg).unwrap(), Some(state));
     store.save_shared(&cfg).unwrap();
-    assert_eq!(version(&store), EXTENDED_POLICY_VERSION);
+    assert_eq!(version(&store), EGRESS_VERSION);
     store.save(&Settings::default()).unwrap();
-    assert!(version(&store) < EXTENDED_POLICY_VERSION);
+    assert_eq!(version(&store), EGRESS_VERSION);
 }
 
 fn verify_cache(open: impl Fn() -> Store) {
@@ -96,7 +299,7 @@ fn verify_cache(open: impl Fn() -> Store) {
         .db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, POLICY_VERSION);
+    assert_eq!(version, EGRESS_VERSION);
     let path = store.db.path().unwrap();
     let bytes = std::fs::read(path).unwrap();
     for text in [
@@ -178,7 +381,7 @@ fn verify_runtime(open: impl Fn() -> Store) {
             .db
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        CLASH_CACHE_VERSION
+        EGRESS_VERSION
     );
     assert!(
         !std::fs::read(store.db.path().unwrap())

@@ -117,6 +117,8 @@ pub enum Action {
         remember: bool,
     },
     Stop(Uuid),
+    /// Matrix commands never affect an independent remaining-traffic exit.
+    StopMatrix,
     StopAll,
     Answer(SessionId, Uuid, Secret),
     ATrustCaptchaWithLink(SessionId, Uuid, Secret),
@@ -280,6 +282,33 @@ impl View {
     pub fn profile(&self, id: Uuid) -> Option<&Profile> {
         self.config.profiles.iter().find(|p| p.id == id)
     }
+    pub fn matrix_profiles(&self) -> impl DoubleEndedIterator<Item = &Profile> + Clone {
+        self.config
+            .profiles
+            .iter()
+            .filter(|p| !p.protocol.is_egress())
+    }
+    pub fn egress_profiles(&self) -> impl DoubleEndedIterator<Item = &Profile> + Clone {
+        self.config
+            .profiles
+            .iter()
+            .filter(|p| p.protocol.is_egress())
+    }
+    pub fn active_egress(&self) -> Option<&Profile> {
+        self.egress_profiles().find(|p| self.phase(p.id).active())
+    }
+    pub fn selected_egress(&self) -> Option<&Profile> {
+        self.active_egress()
+            .or_else(|| {
+                self.egress_profiles()
+                    .find(|p| Some(p.id) == self.config.egress.selected)
+            })
+            .or_else(|| self.egress_profiles().next())
+    }
+    pub fn egress_locks_tunnel_mode(&self) -> bool {
+        self.active_egress()
+            .is_some_and(|p| self.sessions.get(&p.id).is_some_and(|s| s.clash.is_some()))
+    }
     /// Stats publications share settings. Only an editor needs a mutable draft.
     pub fn copy_config(&self) -> Settings {
         (*self.config).clone()
@@ -308,8 +337,9 @@ impl View {
                 break;
             };
             if !routing && !identities {
-                routing = old.snapshot.as_ref().map(|v| &v.resources)
-                    != s.snapshot.as_ref().map(|v| &v.resources);
+                routing = old.clash.is_some() != s.clash.is_some()
+                    || old.snapshot.as_ref().map(|v| &v.resources)
+                        != s.snapshot.as_ref().map(|v| &v.resources);
             }
         }
         self.checks.retain(|_, check| {
@@ -337,9 +367,7 @@ impl View {
         Some(&s.snapshot.as_ref()?.resources)
     }
     fn live_policies(&self) -> impl Iterator<Item = (&Profile, &Grants)> {
-        self.config
-            .profiles
-            .iter()
+        self.matrix_profiles()
             .filter_map(|p| Some((p, self.live_grants(p.id)?)))
     }
     pub fn live_routes(&self) -> impl Iterator<Item = (&Profile, &Resource)> {
@@ -1141,6 +1169,7 @@ fn retain_profile_order(current: &Settings, draft: &mut Settings) {
 
 /// Fixed mappings and background checks must not inherit a different VPN identity.
 fn invalidate_entries(previous: &Settings, next: &mut Settings) {
+    next.egress.reconcile(&next.profiles);
     next.clash_defaults.retain(|id, _| {
         next.profiles
             .iter()
@@ -1196,9 +1225,7 @@ fn invalidate_entries(previous: &Settings, next: &mut Settings) {
             // change. Do not discard a confirmed IP just because the new
             // plugin can use it as a supplemental route.
             next.rules.retain(|r| {
-                r.profile != p.id
-                    || matches!(r.kind, RuleKind::Explicit | RuleKind::Confirmed)
-                    || (p.protocol == Protocol::Mihomo && matches!(r.kind, RuleKind::ClashGroup(_)))
+                r.profile != p.id || matches!(r.kind, RuleKind::Explicit | RuleKind::Confirmed)
             });
             for entry in next
                 .entries
@@ -1649,23 +1676,6 @@ impl<U: update::Driver> Worker<U> {
         }
         let config = Arc::new(config);
         let prepared = Engine::prepare(&config)?;
-        let policies = self.engine.statuses();
-        for (id, status) in &policies {
-            if status.phase.active()
-                && config.has_clash_bindings(*id)
-                && status.plugin_version.as_ref().is_some_and(|p| p.ipc < 29)
-            {
-                return Err(Fault::PluginVersion);
-            }
-            if status.clash.as_ref().is_some_and(|s| s.catalog.is_none())
-                && config
-                    .manual_routes(*id)
-                    .iter()
-                    .any(|r| matches!(r.pattern, Pattern::Network6(_)))
-            {
-                return Err(Fault::PluginVersion);
-            }
-        }
         self.login_checks.shutdown().await;
         // Stage and commit the replacement before interrupting an otherwise
         // healthy subscription. A locked vault must leave it untouched.
@@ -1821,7 +1831,7 @@ impl<U: update::Driver> Worker<U> {
                         .config
                         .profiles
                         .iter()
-                        .position(|p| p.id == id)
+                        .position(|p| p.id == id && !p.protocol.is_egress())
                         .ok_or(Fault::Stale)
                 };
                 let (from, to) = (index(profile)?, index(target)?);
@@ -1840,12 +1850,15 @@ impl<U: update::Driver> Worker<U> {
                 remember,
             } => {
                 self.view.start_errors.remove(&profile);
-                let cfg = self.view.profile(profile).ok_or(Fault::InvalidProfile)?;
+                let protocol = self
+                    .view
+                    .profile(profile)
+                    .ok_or(Fault::InvalidProfile)?
+                    .protocol;
                 // Establish LAN protection before handing over a registration key.
-                if cfg.protocol == Protocol::Tailscale {
+                if protocol == Protocol::Tailscale {
                     self.sample_network(previous).await?;
                 }
-                let protocol = cfg.protocol;
                 if self
                     .engine
                     .status(profile)
@@ -1853,6 +1866,33 @@ impl<U: update::Driver> Worker<U> {
                 {
                     return Err(Fault::Busy);
                 }
+                if protocol.is_egress() {
+                    if password.is_some() || self.view.temporary {
+                        return Err(Fault::InvalidProfile);
+                    }
+                    // The command queue is serial. Wait for process termination
+                    // before changing selection, even during startup/reconnect.
+                    let others = self
+                        .view
+                        .egress_profiles()
+                        .filter(|p| p.id != profile)
+                        .map(|p| p.id)
+                        .collect::<Vec<_>>();
+                    let stopped = self.engine.disconnect_many(others);
+                    self.publish(true);
+                    stopped.await;
+                    if self.view.config.egress.selected != Some(profile) {
+                        let mut next = self.view.copy_config();
+                        next.egress.selected = Some(profile);
+                        let next = Arc::new(next);
+                        let prepared = Engine::prepare(&next)?;
+                        self.store.save_shared(&next)?;
+                        self.engine.configure_prepared(&prepared)?;
+                        self.view.config = next;
+                        self.view.version += 1;
+                    }
+                }
+                let cfg = self.view.profile(profile).ok_or(Fault::InvalidProfile)?;
                 let (password, resume, once, keep) = match password {
                     Some(input) if input.version == self.view.version => {
                         let LoginInput {
@@ -2032,6 +2072,12 @@ impl<U: update::Driver> Worker<U> {
             Action::Stop(profile) => {
                 self.remember.remove(&profile);
                 self.engine.request_disconnect(profile);
+            }
+            Action::StopMatrix => {
+                for p in self.view.matrix_profiles() {
+                    self.remember.remove(&p.id);
+                    self.engine.request_disconnect(p.id);
+                }
             }
             Action::StopAll => {
                 self.remember.clear();
@@ -2537,6 +2583,63 @@ mod tests {
         current.config = draft.into();
         assert_eq!(old.config.profiles.len(), 1);
         assert!(current.config.profiles.is_empty());
+    }
+
+    #[test]
+    fn exit_publication_updates_tunnel_even_without_grants_and_does_not_create_conflicts() {
+        let mut before = View::default();
+        let office = Profile::demo(false);
+        let exit = Profile {
+            protocol: Protocol::Mihomo,
+            alias: "Exit".into(),
+            gateway: "https://config.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..Profile::demo(false)
+        };
+        let (a, b) = (office.id, exit.id);
+        before.config_mut().profiles = vec![office, exit];
+        before.config_mut().egress.selected = Some(b);
+        let grant = Resource {
+            pattern: Pattern::parse("db.lab.test").unwrap(),
+            first: 443,
+            last: 443,
+            channel: Channel::Simulated,
+        };
+        before
+            .sessions
+            .insert(a, ready_status(a, 1, vec![grant.clone()]));
+        before.sessions.insert(b, ready_status(b, 1, vec![]));
+        let mut sessions = before.sessions.clone();
+        sessions.get_mut(&b).unwrap().clash = Some(Arc::new(ClashState {
+            mode: ClashMode::Rule,
+            rules: 1,
+            nodes: 1,
+            limited: false,
+            groups: vec![],
+            warning: None,
+            catalog: None,
+        }));
+        let mut active = before.clone();
+        assert_eq!(
+            active.publish_test_sessions(&before, sessions.clone()),
+            (false, true)
+        );
+        assert!(active.egress_locks_tunnel_mode());
+        assert!(!active.config.tunnel_enabled && !active.config.tunnel_all);
+        // An older plugin may still publish capture hints overlapping a real route.
+        sessions.get_mut(&b).unwrap().snapshot = ready_status(b, 2, vec![grant]).snapshot;
+        let mut legacy = active.clone();
+        legacy.publish_test_sessions(&active, sessions);
+        assert_eq!(legacy.live_route_count(), 1);
+        assert!(legacy.conflicts.items.is_empty());
+        let mut stopped = active.clone();
+        assert_eq!(
+            stopped.publish_test_sessions(&active, before.sessions.clone()),
+            (false, true)
+        );
+        assert!(!stopped.egress_locks_tunnel_mode());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS Apple Silicon 和 Windows x64。核心场景是 aTrust 与 EasyConnect 同时在线，即使两边的域名、IP 和端口完全相同，也能按用户选择访问各自的服务。一条会话断开、失效或崩溃时，另一条的长连接应继续工作。
 
 - 独立实现接入，不依赖原厂客户端、后台、隧道 SDK、上游 CLI、Go 辅助进程、虚拟机或 Docker。
-- VPN 业务通道当前支持 IPv4 和域名 TCP。虚拟网卡可接收其他流量，隧道内 DNS 也能使用 UDP。不得据此宣称业务 VPN 支持通用 UDP、IPv6 或 ICMP。
+- 桌面 VPN 业务通道支持 IPv4 和域名 TCP。UDP 需要协商 `DATAGRAMS` 并经对应网关或节点授权。只有 Mihomo 支持 IPv6 单播目标及网段。固定映射和回环 SOCKS5 仅支持 TCP。不得据此宣称支持 ICMP 或全平台 IPv6 接管。
 - 使用中文说明改动和验证结果。保留已有工作，按任务范围修改。仅分析问题时不改代码。产品行为或架构变化时同步相关说明，验收记录只写实际执行过的项目。
 
 ## 模块边界
@@ -20,6 +20,7 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 | `crates/contracts` | 共享标识、目标规范化、资源、结构化错误和版本化 IPC。保持独立于 UI、厂商实现和系统网络。 |
 | `crates/transport`、`crates/gateway-tls` | 前者提供适配器契约、流控、会话内 DNS 和原出口选择，后者提供网关 TLS 与指定证书校验。 |
 | `adapters/atrust`、`adapters/easyconnect` | 分别封装 `libreatrust-core` 的授权托管 TCP 和 `ec-compat` 的用户态 L3 栈。协议差异在适配层处理，缺失的能力明确报错。 |
+| `adapters/mihomo` | 桌面[剩余流量出口](docs/mihomo.md)。独立会话内通过 `ClashCore` 调用静态链接的 Go Mihomo。切换内核须通过[兼容性与物理出口验证](docs/rust-clash-poc.md)。 |
 | `crates/platform` | 单实例锁、SQLite 迁移、文件权限、系统凭据库和网络接口快照。 |
 | `crates/tun`、`packaging/macos` | Rust 侧计算路由、处理分域 DNS 和转发流量。macOS 特权组件只负责受控的系统网络操作，不接触 VPN 登录材料或决定业务归属。 |
 | `tests/fixtures`、`apps/session/tests` | 同址模拟服务、故障注入、回环网关和跨进程回归。模拟入口只用于测试。 |
@@ -43,13 +44,14 @@ PagaLink 是 Rust + GPUI Kit 桌面 VPN 聚合客户端，优先支持 macOS App
 | 首选离线或撤回该路由 | 保留已存首选，对新请求按剩余候选重新选路。首选恢复后重新生效，现有连接不迁移。没有在线候选时仍检查显式和已确认的离线归属。 |
 | 已选中 VPN 后失败 | 禁止改投其他 VPN、公共 DNS 或公网直连。透明入口必须区分未命中与已命中但失败。只有原本不归 VPN 的普通流量才可走原出口。 |
 
+- 企业 VPN 矩阵、批量操作、冲突和固定映射排除 Mihomo。桌面订阅多份单活，切换时先等待旧会话退出。仅无企业归属且未被保留的目标可交给就绪的剩余流量出口。规则模式先按顺序查本地出口规则，再交给订阅。缺映射、插件不支持、被拒绝或拨号失败均停止。IPC 32 的 `CLASH_EGRESS` 才能传新动作。v17 配置库只保存来源绑定的组名摘要和非敏感规则。
 - 「统一路由 → 路由冲突」负责选择并保存首选。「资源与路由」保留添加路由，手动规则和 TCP 映射置顶、离线可管理。固定映射只监听回环地址，端口占用时提示，不能静默换端口。
 - 连接和刷新时同步网关域名、静态记录及 DNS 规则。禁止向多个 VPN 并发查询来猜归属。`*.corp.test` 只匹配子域。缓存按会话、快照版本、规范化域名和记录类型隔离，遵守 TTL，换快照或注销时失效。
 - DNS 规则不授予 TCP 权限。按协议复核原目标、别名链、最终地址和端口。aTrust 只用获授权应用的同组节点，拒绝 Direct。EasyConnect 先读网关资源和正向 L3 路由，缺少路由且无明确排除时才按获准范围补手动 IP 路由。不得用本机规则绕过网关拒绝。
 
 ## 平台入口与防回环
 
-- **macOS** 在「连接概览」管理一张可选的 utun，不启动 SOCKS5 监听。组件由用户手动安装、更新和卸载，保留调用方身份与签名校验。默认「仅 VPN 流量」，仅用户可启用「全部流量」。全流量检查失败时回退到仅 VPN，基础分流或分域 DNS 检查失败时停止接管。
+- **macOS** 在「连接概览」管理一张可选的 utun，不启动 SOCKS5 监听。组件由用户手动安装、更新和卸载，保留调用方身份与签名校验。网卡默认「仅 VPN 流量」。桌面出口就绪时仅把已启用网卡的运行范围提升到全部流量，停用出口恢复用户偏好。禁止自动提权、启停网卡或覆盖用户偏好。全流量检查失败时回退到仅 VPN，基础分流或分域 DNS 检查失败时停止接管。
 - **受管域名** 的临时 IPv4 地址只在本次运行有效。建连时还原域名并结合端口重新选路。映射失效时拒绝，不能把临时地址当真实业务 IP 保存或直连。
 - **外层连接** 通过 `crates/transport/src/egress.rs` 保持网关认证、刷新、接入节点和数据通道走原出口，避免重新进入 utun。不能绑定所需出口时停止该次连接。停用、退出或控制连接丢失后撤回临时路由和分域 DNS。
 - **Windows** 保留一个默认关闭、仅回环、随机密码认证的统一 SOCKS5 CONNECT 入口。默认从 `28080` 起避让占用，按域名选路使用 SOCKS5h。两端均保留手动 TCP 映射。
@@ -82,6 +84,7 @@ cargo test --locked --workspace
 | 改动范围 | 补充验证 |
 | --- | --- |
 | 选路、DNS、IPC、撤权或网络变化 | `cargo test --locked -p pagalink-session --test isolation`。核对同名同址、首选离线与恢复、固定映射拒绝、旧事件失效和另一侧长连接。T04 按 A 先登录、B 先登录各测一轮，每轮每条线 100 次，400 次均须返回对应标记。 |
+| 桌面出口、策略组或订阅迁移 | `cargo test --locked -p pagalink-session --test protocols`，另测版本协商、企业归属优先、切换订阅、TCP/UDP 动作、缺映射拒绝和 v17 事务回滚。 |
 | 认证、证书、会话恢复或协议适配 | `cargo test --locked -p pagalink-session --test gateway_login` 使用回环模拟网关。修改 `third_party/libreatrust-core` 时另跑该库单测，它不在 workspace 成员中。 |
 | 桌面 UI | 按 [源码构建](README.md#从源码构建) 启用 `pagalink-desktop/visual-check`，检查 `--render-check` 和 `--render-check --small` 的实际画面。 |
 | macOS 网卡组件 | `python3 scripts/check-macos-service.py` 检查安装脚本与临时套接字。实际安装、流量接管和网络恢复须单独验证。 |

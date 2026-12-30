@@ -56,7 +56,7 @@ impl Preview {
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
-    pub(super) fn load_error(&self) -> Option<Fault> {
+    pub(crate) fn load_error(&self) -> Option<Fault> {
         self.error
     }
     pub(crate) fn reusable(&self, version: u64) -> bool {
@@ -103,7 +103,7 @@ impl Preview {
             self.defaults = ClashDefaults::default();
         }
     }
-    pub(super) fn choose(&mut self, choice: ClashChoice) {
+    pub(crate) fn choose(&mut self, choice: ClashChoice) {
         let Some(policy) = &mut self.policy else {
             return;
         };
@@ -158,6 +158,7 @@ impl Dashboard {
     pub(crate) fn preview_clash_draft(&mut self, id: Uuid, offline: Option<ClashState>, cx: &App) {
         let view = self.client.view();
         let stamp = if offline.is_some() {
+            self.egress.preview_id = Some(id);
             saved_stamp()
         } else {
             self.clash_input_stamp(cx)
@@ -296,7 +297,7 @@ impl Dashboard {
         Some((gateway, options, Some(Secret::new(value))))
     }
 
-    fn fetch_clash(&mut self, existing: Option<Uuid>, w: &mut Window, cx: &mut Ui) {
+    pub(crate) fn fetch_clash(&mut self, existing: Option<Uuid>, w: &mut Window, cx: &mut Ui) {
         self.error = None;
         self.field_error = None;
         self.discard_changed_preview(cx);
@@ -353,7 +354,7 @@ impl Dashboard {
         saved: bool,
         cx: &App,
     ) {
-        // The same local read can be used for Details and the unchanged URL.
+        // The exit panel and an unchanged editor can share a local read.
         let stamp = if saved {
             saved_stamp()
         } else {
@@ -423,34 +424,6 @@ impl Dashboard {
             return None;
         }
         preview.policy.as_ref()
-    }
-
-    pub(crate) fn saved_clash_panel(
-        &mut self,
-        view: &View,
-        p: &Profile,
-        c: Colors,
-        cx: &mut Ui,
-    ) -> Div {
-        self.poll_saved_policy(view, p, cx);
-        let Some(preview) = &self.clash_preview else {
-            return card(c).child(subtitle("无法读取已保存的分流配置。", c));
-        };
-        let message = if preview.is_pending() {
-            subtitle("正在读取已保存的分流配置…", c)
-        } else if let Some(error) = preview.error {
-            text(error.to_string(), 13., c.warn)
-        } else if let Some(policy) = &preview.policy {
-            return self.clash_panel(None, policy, c, cx);
-        } else {
-            subtitle(
-                "还没有可用的节点缓存。请在「编辑分流」中拉取订阅并保存一次。",
-                c,
-            )
-        };
-        card(c)
-            .child(title("已保存分流", 16., c.ink))
-            .child(message)
     }
 
     pub(crate) fn poll_clash_preview(&mut self, view: &View, cx: &App) {

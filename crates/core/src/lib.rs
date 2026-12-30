@@ -11,4 +11,4 @@ pub use manager::{
     PathVerification as TcpVerification, PreparedConfig, ProcessLauncher, ProfileStatus,
     SessionLauncher, SessionUpdate,
 };
-pub use route::{Decision, LocalNetworks, Router, Source};
+pub use route::{Decision, EgressHit, EgressMatch, LocalNetworks, Router, Source};

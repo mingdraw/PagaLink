@@ -10,16 +10,33 @@ foreach ($file in @($checker, (Join-Path $windows 'network.ps1'), (Join-Path $PS
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw "Could not parse $file. $errors" }
     if ([IO.Path]::GetFileName($file) -eq 'network.ps1') {
-        # Load only pure checks, never the install/remove body.
+        # Load only the tested functions, never the install/remove body.
         $checks = $ast.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Require-Hash','Require-Signature','Assert-AppPair','Test-InstalledDriver'
+                $node.Name -in 'Require-Hash','Require-Signature','Assert-AppPair',
+                    'New-ServiceControlStartInfo','Invoke-ServiceControl','Test-InstalledDriver'
         }, $false)
-        if ($checks.Count -ne 4) { throw 'Missing staging checks' }
+        if ($checks.Count -ne 6) { throw 'Missing installer functions' }
         foreach ($check in $checks) { . ([scriptblock]::Create($check.Extent.Text)) }
     }
 }
+
+function Test-PagaLinkServiceControl {
+    # Substitute the current PowerShell executable. Never invoke the real sc.exe.
+    $sc = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $command = 'failure Fixture reset= 86400 actions= restart/5000'
+    $start = New-ServiceControlStartInfo $command
+    if (!$start.CreateNoWindow -or $start.UseShellExecute -or
+        $start.FileName -ne $sc -or $start.Arguments -ne $command) {
+        throw 'Expected a windowless service command with the original arguments'
+    }
+    foreach ($code in 0,17) {
+        $actual = Invoke-ServiceControl "-NoLogo -NoProfile -NonInteractive -Command exit $code"
+        if ($actual -ne $code) { throw "Expected service command exit code $code" }
+    }
+}
+Test-PagaLinkServiceControl
 
 function Test-DriverReuse {
     function Get-FileHash([string]$LiteralPath,[string]$Algorithm) {
@@ -120,5 +137,5 @@ Test-PagaLinkEffectivePolicy 'delayed' 0
 foreach ($test in 'foreign', 'partial', 'exact', 'redirected', 'mixed') {
     Test-PagaLinkEffectivePolicy $test 1
 }
-Write-Output 'Windows network component scripts, ten staging and seven NRPT fixtures passed'
+Write-Output 'Windows network scripts, windowless service control, ten staging and seven NRPT fixtures passed'
 exit 0

@@ -83,6 +83,18 @@ impl Engine {
         if state.shutting_down || state.controller_late(SystemTime::now()) {
             return;
         }
+        if let Some(idle) = state.idle_targets.get(&id.profile)
+            && state
+                .profiles
+                .get(&id.profile)
+                .is_some_and(|p| p.protocol.is_egress())
+            && !state
+                .candidates(None, &idle.target, Transport::Tcp)
+                .0
+                .contains(&id.profile)
+        {
+            return;
+        }
         let State {
             profiles,
             sessions,
@@ -117,14 +129,19 @@ impl Engine {
         }
         // Never catch up missed ticks or retry in a tight loop after failure.
         slot.idle.started = Some(time);
-        match slot.register_flow(
-            profile,
-            target,
-            revision,
-            self.certificate_prompts,
-            TcpPurpose::IdleCheck,
-            router.clash_binding(id.profile, target),
-        ) {
+        let policy = slot.status.clash.as_ref().map_or(Ok(None), |clash| {
+            router.match_egress(id.profile, target, Transport::Tcp, clash)
+        });
+        match policy.and_then(|binding| {
+            slot.register_flow(
+                profile,
+                target,
+                revision,
+                self.certificate_prompts,
+                TcpPurpose::IdleCheck,
+                binding,
+            )
+        }) {
             Ok(flow) => slot.idle.pending = Some((flow, time + LIMIT)),
             Err(error) => slot.idle.last = Some((now(), Err(error))),
         }

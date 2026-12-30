@@ -52,14 +52,13 @@ impl<K: Copy + Ord> Ranges<K> {
 
 struct Index {
     ids: Vec<SessionId>,
-    dynamic: Mask,
     exact: HashMap<Box<str>, Mask>,
     suffix: HashMap<Box<str>, Mask>,
     v4: Ranges<u32>,
     v6: Ranges<u128>,
 }
 
-type Source = (SessionId, Grants, bool);
+type Source = (SessionId, Grants);
 
 impl Index {
     fn new(sources: &[Source]) -> Option<Self> {
@@ -67,16 +66,10 @@ impl Index {
         if !(2..=MAX_SESSIONS).contains(&sources.len()) {
             return None;
         }
-        let mut dynamic = 0;
         let (mut exact, mut suffix) = (HashMap::new(), HashMap::new());
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
-        for (i, (_, rules, clash)) in sources.iter().enumerate() {
+        for (i, (_, rules)) in sources.iter().enumerate() {
             let bit = 1 << i;
-            if *clash {
-                // Hints cannot express MATCH, rule sets or compound rules.
-                dynamic |= bit;
-                continue;
-            }
             for rule in rules.iter() {
                 match rule.pattern.ip_bounds() {
                     Some((IpAddr::V4(start), IpAddr::V4(end))) => {
@@ -105,7 +98,6 @@ impl Index {
         }
         Some(Self {
             ids: sources.iter().map(|s| s.0).collect(),
-            dynamic,
             exact,
             suffix,
             v4: Ranges::compile(v4),
@@ -114,24 +106,23 @@ impl Index {
     }
 
     fn matches(&self, lookup: GrantLookup<'_>) -> Mask {
-        self.dynamic
-            | match lookup.ip() {
-                Ok(Some(IpAddr::V4(ip))) => self.v4.matches(ip.into()),
-                Ok(Some(IpAddr::V6(ip))) => self.v6.matches(ip.into()),
-                Err(_) => 0,
-                Ok(None) => {
-                    let host = lookup.target().host.as_str();
-                    let mut mask = self.exact.get(host).copied().unwrap_or(0);
-                    if !self.suffix.is_empty() {
-                        for (dot, _) in host.match_indices('.') {
-                            if let Some(bits) = self.suffix.get(&host[dot + 1..]) {
-                                mask |= bits;
-                            }
+        match lookup.ip() {
+            Ok(Some(IpAddr::V4(ip))) => self.v4.matches(ip.into()),
+            Ok(Some(IpAddr::V6(ip))) => self.v6.matches(ip.into()),
+            Err(_) => 0,
+            Ok(None) => {
+                let host = lookup.target().host.as_str();
+                let mut mask = self.exact.get(host).copied().unwrap_or(0);
+                if !self.suffix.is_empty() {
+                    for (dot, _) in host.match_indices('.') {
+                        if let Some(bits) = self.suffix.get(&host[dot + 1..]) {
+                            mask |= bits;
                         }
                     }
-                    mask
                 }
+                mask
             }
+        }
     }
 }
 
@@ -139,13 +130,10 @@ impl State {
     fn sources(&self) -> Vec<Source> {
         self.sessions
             .values()
+            .filter(|s| s.status.clash.is_none())
             .filter_map(|s| {
                 let snapshot = s.status.snapshot.as_ref()?;
-                Some((
-                    s.status.id,
-                    snapshot.resources.clone(),
-                    s.status.clash.is_some(),
-                ))
+                Some((s.status.id, snapshot.resources.clone()))
             })
             .collect()
     }
@@ -154,7 +142,10 @@ impl State {
         &self,
         lookup: GrantLookup<'_>,
     ) -> impl Iterator<Item = (&Uuid, &Slot)> + Clone {
-        let mut all = self.sessions.iter();
+        let mut all = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.status.clash.is_none());
         let indexed = self
             .index
             .current

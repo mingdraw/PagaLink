@@ -21,56 +21,202 @@ fn saved() -> Settings {
 }
 
 #[gpui_kit::test]
-fn mihomo_adds_to_selected_group_and_keeps_the_binding_on_reorder(cx: &mut TestAppContext) {
+fn builtin_rules_page_by_ten_and_scroll_below_the_controls(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+
+    let settings = saved();
+    let id = settings.profiles[0].id;
+    let (client, rx, window) = open_dashboard(cx, 860., 600., settings);
+    let first = cx
+        .update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            client.test_saved_link(id);
+            w.click("exit-manage", cx);
+            let mut policy = editable_policy();
+            policy.rules = 21;
+            policy.catalog = Some(Arc::new(ClashCatalog {
+                routes: (1..=21)
+                    .map(|index| ClashRoute {
+                        target: "Work".into(),
+                        hit: ClashHit {
+                            index,
+                            table: String::new(),
+                            text: format!("DOMAIN,app{index}.test,Work"),
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+            return_clash_policy(&rx, true, policy);
+            w.render_frame(cx);
+            w.click("exit-tab-订阅内置规则", cx);
+            let list = w.find("clash-builtin-scroll").bounds();
+            let search = w.find("clash-rule-search").bounds();
+            let first = w.find("clash-rule-group-0").bounds();
+            assert!(search.bottom() < list.top());
+            assert!(list.bottom() >= px(570.) && list.bottom() < px(600.));
+            assert!(first.top() >= list.top());
+            w.scroll(
+                "clash-builtin-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-640.))),
+                cx,
+            );
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            let last = w.find("clash-rule-group-9").bounds();
+            assert!(last.bottom() <= list.bottom() && last.top() > first.bottom());
+            assert!(w.try_find("clash-rule-group-10").is_none());
+            assert_eq!(w.find("clash-rule-search").bounds(), search);
+            w.click("clash-rule-next", cx);
+            assert_eq!(w.find("clash-rule-group-0").bounds().top(), first.top());
+            w.click("clash-rule-next", cx);
+            assert!(w.find("clash-rule-group-0").visible());
+            assert!(w.try_find("clash-rule-group-1").is_none());
+            assert!(w.try_find("clash-rule-next").is_none());
+            w.click("clash-rule-prev", cx);
+            w.scroll(
+                "clash-builtin-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-640.))),
+                cx,
+            );
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            w.click("clash-rule-search", cx);
+            w.input("app1", cx);
+            assert_eq!(w.find("clash-rule-search").value(), Some("app1"));
+            first
+        })
+        .unwrap();
+    // Let the input's change subscriber run before inspecting the filtered list.
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("clash-rule-prev").is_none());
+        assert!(w.find("clash-rule-next").visible());
+        assert_eq!(w.find("clash-rule-group-0").bounds().top(), first.top());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_rule_keeps_its_mapping_on_reorder_and_warns_when_group_disappears(
+    cx: &mut TestAppContext,
+) {
     let settings = saved();
     let id = settings.profiles[0].id;
     let source = settings.profiles[0].clash_source().unwrap();
     mount(cx, 1080., 1500., settings, |w, client, rx, cx| {
         client.test_saved_link(id);
-        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("exit-manage", cx);
         return_clash_policy(&rx, true, editable_policy());
         w.render_frame(cx);
-        w.click("clash-group-1", cx);
-        w.click("bind-to-group", cx);
+        w.click("exit-tab-出口路由规则", cx);
+        w.click("exit-group-name", cx);
+        w.input("工作", cx);
+        w.click("exit-group-add", cx);
+        apply(client, &rx, w, cx);
+        let group = client.view().config.egress.groups[0].id;
+        return_clash_policy(&rx, true, editable_policy());
+        w.render_frame(cx);
+        w.click("exit-rule-add", cx);
         w.click("域名、IP 地址或网段", cx);
         w.input("*.example.test", cx);
-        w.click("save-rule", cx);
+        w.click("exit-action-4", cx);
+        w.click("exit-rule-save", cx);
         apply(client, &rx, w, cx);
-        let rule = client.view().config.rules[0].clone();
+        let rule = client.view().config.egress.rules[0].clone();
+        assert_eq!(rule.action, pagalink_contracts::EgressAction::Group(group));
+        assert!(client.view().config.rules.is_empty());
+        return_clash_policy(&rx, true, editable_policy());
+        w.render_frame(cx);
+        let fix = SharedString::from(format!("fix-map-{}", rule.id));
+        w.click(fix.clone(), cx);
+        w.click("exit-group-option-1", cx);
+        apply(client, &rx, w, cx);
+        let key = ClashGroupKey::new(source, "Work");
         assert_eq!(
-            rule.kind,
-            RuleKind::ClashGroup(ClashGroupKey::new(source, "Work"))
+            client.view().config.egress.subscriptions[&id].group_map[&group],
+            key
         );
         let mut reordered = editable_policy();
         reordered.groups.reverse();
         return_clash_policy(&rx, true, reordered);
         w.render_frame(cx);
-        w.click("clash-group-0", cx);
-        // The local binding and subscription rule both appear under Work.
-        assert!(w.find("clash-rule-group-1").visible());
-        assert!(w.try_find("clash-rule-group-2").is_none());
-        w.click(SharedString::from(format!("edit-rule-{}", rule.id)), cx);
-        w.click("clash-group-1", cx);
-        w.click("save-rule", cx);
+        assert!(w.try_find(fix.clone()).is_none());
+        w.click(SharedString::from(format!("remove-exit-{group}")), cx);
+        assert!(rx.is_empty());
+        w.click(
+            SharedString::from(format!("exit-edit-rule-{}", rule.id)),
+            cx,
+        );
+        w.click("exit-transport-tcp", cx);
+        w.click("exit-rule-save", cx);
         apply(client, &rx, w, cx);
         let stored = client.view();
-        assert_eq!(stored.config.rules.len(), 1);
-        assert_eq!(stored.config.rules[0].id, rule.id);
+        assert_eq!(stored.config.egress.rules[0].id, rule.id);
         assert_eq!(
-            stored.config.rules[0].kind,
-            RuleKind::ClashGroup(ClashGroupKey::new(source, "Media"))
+            stored.config.egress.subscriptions[&id].group_map[&group],
+            key
         );
         let mut changed = editable_policy();
-        changed.groups.remove(0);
+        changed.groups.remove(1);
         return_clash_policy(&rx, true, changed);
         w.render_frame(cx);
-        w.click(SharedString::from(format!("edit-rule-{}", rule.id)), cx);
-        w.click("save-rule", cx);
-        assert!(rx.is_empty());
-        w.click("clash-group-0", cx);
-        w.click("save-rule", cx);
+        w.click(fix, cx);
+        w.click("exit-group-option-0", cx);
         apply(client, &rx, w, cx);
-        assert_eq!(client.view().config.rules[0].kind, rule.kind);
+        assert_eq!(
+            client.view().config.egress.subscriptions[&id].group_map[&group],
+            ClashGroupKey::new(source, "Media")
+        );
+        assert_eq!(client.view().config.egress.rules[0].action, rule.action);
+    });
+}
+
+#[gpui_kit::test]
+fn offline_exit_choices_use_the_selected_cache_and_switching_online_sends_one_start(
+    cx: &mut TestAppContext,
+) {
+    let mut cfg = saved();
+    let a = cfg.profiles[0].id;
+    let mut other = saved().profiles.remove(0);
+    other.alias = "备用".into();
+    let b = other.id;
+    cfg.profiles.push(other);
+    cfg.egress.selected = Some(a);
+    cfg.tunnel_enabled = false;
+    cfg.tunnel_all = false;
+    mount(cx, 860., 600., cfg, |w, client, rx, cx| {
+        client.test_saved_link(a);
+        client.test_saved_link(b);
+        w.render_frame(cx);
+        return_clash_policy(&rx, true, editable_policy());
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("exit-select-{b}")), cx);
+        apply(client, &rx, w, cx);
+        assert_eq!(client.view().config.egress.selected, Some(b));
+        return_clash_policy(&rx, true, editable_policy());
+        w.render_frame(cx);
+        w.click("exit-mode-Direct", cx);
+        let Action::SaveMihomo(version, next, id, edit) = rx.try_recv().unwrap() else {
+            panic!("an offline mode change must reuse the saved subscription")
+        };
+        assert_eq!(id, b);
+        assert!(edit.link.is_none() && edit.draft.saved());
+        assert_eq!(next.clash_defaults[&b].mode, Some(ClashMode::Direct));
+        assert!(!next.clash_defaults.contains_key(&a));
+        assert!(!next.tunnel_enabled && !next.tunnel_all);
+        validate_edit(&client.view(), &next, Some(&(id, edit))).unwrap();
+        client.apply_test_save(version, next);
+        let mut live = ready_status(b, 2, vec![]);
+        live.clash = Some(Arc::new(editable_policy()));
+        client.test_status(live);
+        w.render_frame(cx);
+        assert!(client.view().egress_locks_tunnel_mode());
+        w.click(SharedString::from(format!("exit-select-{a}")), cx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Start { profile, password: None, .. }) if profile == a)
+        );
+        assert!(rx.is_empty());
     });
 }
 
@@ -82,10 +228,9 @@ fn mihomo_requires_a_successful_pull_for_the_exact_url_even_on_enter(cx: &mut Te
         1400.,
         Settings::default(),
         |w, client, rx, cx| {
-            w.click("first", cx);
-            w.click("VPN 名称", cx);
+            w.click("exit-add", cx);
+            w.click("订阅名称", cx);
             w.input("测试", cx);
-            w.click(Protocol::Mihomo.label(), cx);
             w.click("subscription-url", cx);
             w.input("https://subscription.test/one", cx);
             w.press("enter", cx);
@@ -145,10 +290,9 @@ fn mihomo_certificate_review_requires_the_same_draft_and_an_explicit_confirmatio
     cx: &mut TestAppContext,
 ) {
     mount(cx, 1080., 1400., Settings::default(), |w, _, rx, cx| {
-        w.click("first", cx);
-        w.click("VPN 名称", cx);
+        w.click("exit-add", cx);
+        w.click("订阅名称", cx);
         w.input("测试", cx);
-        w.click(Protocol::Mihomo.label(), cx);
         w.click("subscription-url", cx);
         w.input("https://subscription.test/one", cx);
         for change in [true, false] {
@@ -206,21 +350,20 @@ fn mihomo_offline_rules_switch_distinct_groups_without_fetching_or_connecting(
     let id = settings.profiles[0].id;
     mount(cx, 1080., 1400., settings, |w, client, rx, cx| {
         client.test_saved_link(id);
-        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("exit-manage", cx);
         assert!(w.try_find("check-gateway").is_none());
         return_clash_policy(&rx, true, editable_policy());
         w.render_frame(cx);
         assert_eq!(w.find("clash-group-0").label(), Some("Media · Alpha"));
         assert_eq!(w.find("clash-group-1").label(), Some("Work · Alpha"));
+        w.click("exit-tab-订阅内置规则", cx);
         assert_eq!(w.find("clash-rule-group-1").label(), Some("Alpha"));
         assert!(w.try_find("clash-global").is_none());
         assert!(w.try_find("clash-member-0").is_none());
-        w.click("clash-group-1", cx);
+        w.click("clash-rule-group-1", cx);
         assert!(w.try_find("clash-rule-group-1").is_none());
-        w.click("clash-show-rules", cx);
-        w.click("clash-rule-group-0", cx);
-        assert!(w.try_find("clash-member-0").is_none());
-        w.click("edit-clash-policy", cx);
+        assert!(w.find("clash-member-0").visible());
+        w.click(SharedString::from(format!("exit-edit-{id}")), cx);
         return_editor_link(&rx, id, SAVED_URL);
         w.render_frame(cx);
         assert!(rx.is_empty());
@@ -248,9 +391,11 @@ fn mihomo_offline_rules_switch_distinct_groups_without_fetching_or_connecting(
         w.render_frame(cx);
         assert_eq!(w.find("clash-group-0").label(), Some("Media · Alpha"));
         assert_eq!(w.find("clash-group-1").label(), Some("Work · Beta"));
+        w.click("exit-tab-订阅内置规则", cx);
         assert_eq!(w.find("clash-rule-group-1").label(), Some("Beta"));
+        w.click("exit-tab-订阅与策略组", cx);
         assert!(rx.is_empty());
-        w.click("edit", cx);
+        w.click(SharedString::from(format!("exit-edit-{id}")), cx);
         return_editor_link(&rx, id, SAVED_URL);
         w.render_frame(cx);
         assert!(rx.is_empty());
@@ -325,7 +470,7 @@ fn mihomo_group_pages_keep_plugin_indices_and_reveal_referenced_global(cx: &mut 
         };
         publish(&state, 11);
         w.render_frame(cx);
-        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("exit-manage", cx);
         assert!(w.try_find("clash-group-1").is_none());
         assert_eq!(w.find("clash-group-3").label(), Some("AI · Work → Alpha"));
         assert_eq!(w.find("clash-group-4").label(), Some("Video · 直连 DIRECT"));
@@ -382,23 +527,23 @@ fn mihomo_group_pages_keep_plugin_indices_and_reveal_referenced_global(cx: &mut 
         publish(&state, 13);
         w.render_frame(cx);
         assert!(w.try_find("clash-member-1").is_none());
-        assert!(w.find("clash-show-rules").visible());
+        w.click("exit-tab-订阅内置规则", cx);
+        assert!(w.find("clash-rule-group-0").visible());
         assert!(rx.is_empty());
     });
 }
 
 #[gpui_kit::test]
-fn clash_subscription_choices_survive_read_only_details_and_reopen(cx: &mut TestAppContext) {
+fn clash_subscription_choices_survive_egress_and_reopen(cx: &mut TestAppContext) {
     mount(
         cx,
         1080.,
         1460.,
         Settings::default(),
         |w, client, rx, cx| {
-            w.click("first", cx);
-            w.click("VPN 名称", cx);
+            w.click("exit-add", cx);
+            w.click("订阅名称", cx);
             w.input("订阅", cx);
-            w.click(Protocol::Mihomo.label(), cx);
             w.click("subscription-url", cx);
             w.input("https://subscription.test/fixture", cx);
             w.click("clash-preview", cx);
@@ -420,7 +565,7 @@ fn clash_subscription_choices_survive_read_only_details_and_reopen(cx: &mut Test
             w.render_frame(cx);
             assert!(w.try_find("check-gateway").is_none());
             assert_eq!(w.find("clash-group-1").label(), Some("Work · Beta"));
-            w.click("edit-clash-policy", cx);
+            w.click(SharedString::from(format!("exit-edit-{id}")), cx);
             return_editor_link(&rx, id, "https://subscription.test/fixture");
             w.render_frame(cx);
             assert_eq!(w.find("clash-preview").label(), Some("重新拉取订阅"));
@@ -449,10 +594,10 @@ fn mihomo_failed_replacement_can_restore_the_saved_subscription_without_a_reques
     let id = cfg.profiles[0].id;
     mount(cx, 1080., 1400., cfg, |w, client, rx, cx| {
         client.test_saved_link(id);
-        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("exit-manage", cx);
         return_clash_policy(&rx, true, editable_policy());
         w.render_frame(cx);
-        w.click("edit", cx);
+        w.click(SharedString::from(format!("exit-edit-{id}")), cx);
         return_editor_link(&rx, id, SAVED_URL);
         w.render_frame(cx);
         assert!(w.try_find("clash-restore-link").is_none());
@@ -507,11 +652,11 @@ fn late_editor_read_does_not_replace_typed_query_or_reuse_old_policy(cx: &mut Te
     let before = cfg.profiles[0].clash_source();
     mount(cx, 1080., 1400., cfg, |w, client, rx, cx| {
         client.test_saved_link(id);
-        w.click(SharedString::from(format!("go{id}")), cx);
+        w.click("exit-manage", cx);
         return_clash_policy(&rx, true, editable_policy());
         w.render_frame(cx);
         assert!(rx.is_empty());
-        w.click("edit", cx);
+        w.click(SharedString::from(format!("exit-edit-{id}")), cx);
         w.click("subscription-url", cx);
         let changed = "https://subscription.test/fixture?key=updated";
         w.input(changed, cx);
@@ -539,8 +684,8 @@ fn mihomo_legacy_editor_loads_once_and_revalidates_members_after_refresh(cx: &mu
     let id = settings.profiles[0].id;
     mount(cx, 1080., 1400., settings, |w, client, rx, cx| {
         client.test_saved_link(id);
-        w.click(SharedString::from(format!("go{id}")), cx);
-        w.click("edit", cx);
+        w.click("exit-manage", cx);
+        w.click(SharedString::from(format!("exit-edit-{id}")), cx);
         let Action::PreviewClash {
             saved: true,
             source: None,

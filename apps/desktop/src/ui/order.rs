@@ -278,10 +278,14 @@ pub(super) fn card_source(
     c: Colors,
     cx: &mut Ui,
 ) -> Stateful<Div> {
-    if view.config.profiles.len() < 2 {
+    if view.matrix_profiles().nth(1).is_none() {
         return node;
     }
-    let profile = view.config.profiles[index].id;
+    let profile = view
+        .matrix_profiles()
+        .nth(index)
+        .expect("matrix row in frame")
+        .id;
     let version = view.version;
     let drag = VpnDrag {
         profile,
@@ -316,7 +320,7 @@ pub(super) fn card_source(
 
 pub(super) fn drop_slot(v: &View, drag: DragState, slot_idx: usize, c: Colors) -> impl IntoElement {
     let moving = drag.inside_grid && drag.target != drag.from;
-    let dragged = v.config.profiles.get(drag.from);
+    let dragged = v.matrix_profiles().nth(drag.from);
     let alias = dragged.map_or("VPN", |p| p.alias.as_str()).to_owned();
     let label = if moving {
         format!("松开放置到第 {} 位", slot_idx + 1)
@@ -374,9 +378,9 @@ fn commit_drop(s: &mut Dashboard, drag: &VpnDrag, target_index: usize, cx: &mut 
     let v = s.client.view();
     if s.pending.is_none()
         && drag.version == v.version
-        && let Some(target_profile) = v.config.profiles.get(target_index)
+        && let Some(target_profile) = v.matrix_profiles().nth(target_index)
         && target_profile.id != drag.profile
-        && let Some(from) = v.config.profiles.iter().position(|p| p.id == drag.profile)
+        && let Some(from) = v.matrix_profiles().position(|p| p.id == drag.profile)
         && from != target_index
     {
         s.pending_drop = Some(PendingDrop {

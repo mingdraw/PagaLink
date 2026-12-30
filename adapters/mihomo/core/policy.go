@@ -344,7 +344,9 @@ func compileArchive(ctx context.Context, data []byte, saved defaults, archive *s
 	if archive != nil && archive.replay && len(archive.data) != 0 {
 		return nil, invalid
 	}
-	p.captureHints(cfg)
+	if archive == nil || !archive.omitCapture {
+		p.captureHints(cfg)
+	}
 	p.catalog = p.describe(cfg)
 	if !p.presentable() {
 		return nil, invalid
@@ -655,7 +657,13 @@ func (p *policy) routeBound(ctx context.Context, m *C.Metadata, trace *decision,
 		// An unknown label (including a node with the old group's name)
 		// must never fall through to MATCH or the implicit direct exit.
 		if bound != nil {
-			a = selectLeaf(p.groups[*bound], m, true, trace)
+			switch *bound {
+			case "DIRECT", "REJECT", "REJECT-DROP":
+				a = p.proxies[*bound]
+			default:
+				// Includes GLOBAL and automatic groups, never a bare node.
+				a = selectLeaf(p.groups[*bound], m, true, trace)
+			}
 			if a == nil {
 				if trace != nil {
 					trace.setExit(p.proxies["REJECT"])

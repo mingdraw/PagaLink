@@ -1,5 +1,6 @@
 use crate::{Passwords, SystemVault, Vault};
 mod clash;
+mod egress;
 use clash::StagedSubscription;
 use pagalink_contracts::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -21,10 +22,8 @@ const IDLE_TARGET_VERSION: i64 = 8;
 const PLUGIN_OPTIONS_VERSION: i64 = 9;
 const MIHOMO_VERSION: i64 = 10;
 const BINDINGS_VERSION: i64 = 12;
-const POLICY_VERSION: i64 = 13;
-const EXTENDED_POLICY_VERSION: i64 = 14;
-const CLASH_CACHE_VERSION: i64 = 15;
 pub(crate) const WRAPPED_VERSION: i64 = 16;
+const EGRESS_VERSION: i64 = 17;
 
 // Keep the target in the profile's existing row, outside of the login
 // profile sent to the session process. Older rows have no opt-in.
@@ -175,6 +174,7 @@ impl Store {
             cleanup_pending: false,
             _instance: lock,
         };
+        store.migrate_egress()?;
         store.retry_cleanup();
         Ok(store)
     }
@@ -265,28 +265,6 @@ impl Store {
             _ => Err(Fault::Storage),
         }
     }
-    pub fn update_use_system_proxy(&self) -> Result<bool> {
-        self.db
-            .query_row(
-                "SELECT update_use_proxy FROM preferences WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(store_error)
-    }
-    pub fn set_update_use_system_proxy(&self, enabled: bool) -> Result<()> {
-        match self
-            .db
-            .execute(
-                "UPDATE preferences SET update_use_proxy=?1 WHERE id=1",
-                [enabled],
-            )
-            .map_err(store_error)?
-        {
-            1 => Ok(()),
-            _ => Err(Fault::Storage),
-        }
-    }
     pub fn load(&self) -> Result<Settings> {
         Self::read_settings(&self.db)
     }
@@ -328,16 +306,24 @@ impl Store {
         }
         let entries = rows(db, "SELECT value FROM entries ORDER BY rowid")?;
         let rules = rows(db, "SELECT value FROM rules ORDER BY rowid")?;
-        let (appearance, forbid_forward, tunnel_enabled, tunnel_all): (String, bool, bool, bool) =
-            db
-                .query_row(
-                    "SELECT appearance,forbid_forward,tunnel_enabled,tunnel_all FROM preferences WHERE id=1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .map_err(store_error)?;
+        let (appearance, forbid_forward, tunnel_enabled, tunnel_all, show_egress): (
+            String,
+            bool,
+            bool,
+            bool,
+            bool,
+        ) = db
+            .query_row(
+                "SELECT appearance,forbid_forward,tunnel_enabled,tunnel_all,show_egress FROM preferences WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(store_error)?;
         let appearance = Appearance::parse(&appearance).ok_or(Fault::Storage)?;
+        let egress = Self::read_egress(db)?;
+        egress.validate(&profiles).map_err(|_| Fault::Storage)?;
         Ok(Settings {
+            egress,
             profiles,
             idle_targets,
             clash_defaults,
@@ -347,6 +333,7 @@ impl Store {
             forbid_forward,
             tunnel_enabled,
             tunnel_all,
+            show_egress,
         })
     }
     /// End a desktop tunnel lease without touching routing mode, saved
@@ -492,7 +479,7 @@ impl Store {
         let current_version = tx
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .map_err(store_error)?;
-        if current_version > WRAPPED_VERSION {
+        if current_version > EGRESS_VERSION {
             return Err(Fault::NewerDatabase);
         }
         // total_changes covers writes through this connection; data_version
@@ -507,6 +494,7 @@ impl Store {
         } else {
             Arc::new(Self::read_settings(&tx)?)
         };
+        next.egress.validate_growth(&previous.egress)?;
         let subscription = staged.as_ref().and_then(|s| s.link.map(|key| (s.id, key)));
         if let Some((id, _)) = subscription
             && previous
@@ -557,7 +545,6 @@ impl Store {
         for &id in &retired {
             Self::retire_policy(&tx, id)?;
         }
-        let extended = staged.as_ref().is_some_and(|s| s.extended);
         if let Some(StagedSubscription {
             id,
             link,
@@ -578,31 +565,16 @@ impl Store {
             Self::publish_policy(&tx, id, policy)?;
         }
         // Prevent older versions from silently dropping security-sensitive options.
-        let version = if current_version == WRAPPED_VERSION {
+        let version = if current_version == EGRESS_VERSION
+            || next.egress != EgressConfig::default()
+            || next.profiles.iter().any(|p| p.protocol.is_egress())
+        {
+            if current_version != EGRESS_VERSION || previous.egress != next.egress {
+                Self::write_egress(&tx, &next.egress)?;
+            }
+            EGRESS_VERSION
+        } else if current_version == WRAPPED_VERSION {
             WRAPPED_VERSION
-        } else if tx
-            .query_row("SELECT EXISTS(SELECT 1 FROM clash_runtime)", [], |row| {
-                row.get::<_, bool>(0)
-            })
-            .map_err(store_error)?
-        {
-            CLASH_CACHE_VERSION
-        } else if extended
-            || next
-                .rules
-                .iter()
-                .any(|r| matches!(r.kind, RuleKind::ClashGroup(_)))
-        {
-            EXTENDED_POLICY_VERSION
-        } else if tx
-            .query_row("SELECT EXISTS(SELECT 1 FROM clash_policies)", [], |row| {
-                row.get::<_, bool>(0)
-            })
-            .map_err(store_error)?
-        {
-            // Policies are encrypted. Keep the extended format guard while
-            // any remain, without reading the user's vault on ordinary saves.
-            current_version.max(POLICY_VERSION)
         } else if !next.clash_defaults.is_empty()
             || next
                 .entries
@@ -615,8 +587,6 @@ impl Store {
             })
         {
             BINDINGS_VERSION
-        } else if next.profiles.iter().any(|p| p.protocol == Protocol::Mihomo) {
-            MIHOMO_VERSION
         } else if next.profiles.iter().any(|p| {
             !p.protocol.is_demo() && !matches!(p.protocol, Protocol::ATrust | Protocol::EasyConnect)
         }) {
@@ -692,13 +662,14 @@ impl Store {
             }
         }
         tx.execute(
-            "UPDATE preferences SET dark=?1,forbid_forward=?2,tunnel_enabled=?3,tunnel_all=?4,appearance=?5 WHERE id=1",
+            "UPDATE preferences SET dark=?1,forbid_forward=?2,tunnel_enabled=?3,tunnel_all=?4,appearance=?5,show_egress=?6 WHERE id=1",
             params![
                 next.appearance == Appearance::Dark,
                 next.forbid_forward,
                 next.tunnel_enabled,
                 next.tunnel_all,
-                next.appearance.as_str()
+                next.appearance.as_str(),
+                next.show_egress
             ],
         )
         .map_err(store_error)?;
@@ -935,7 +906,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
     let version = db
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .map_err(store_error)?;
-    if version > WRAPPED_VERSION {
+    if version > EGRESS_VERSION {
         return Err(Fault::NewerDatabase);
     }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")
@@ -971,9 +942,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 "ALTER TABLE preferences ADD COLUMN check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1));"
             ).map_err(store_error)?;
         }
-        if missing("update_use_proxy") {
+        if missing("show_egress") {
             db.execute_batch(
-                "ALTER TABLE preferences ADD COLUMN update_use_proxy INTEGER NOT NULL DEFAULT 0 CHECK(update_use_proxy IN (0,1));"
+                "ALTER TABLE preferences ADD COLUMN show_egress INTEGER NOT NULL DEFAULT 1 CHECK(show_egress IN (0,1));"
             ).map_err(store_error)?;
         }
         if version < BINDINGS_VERSION {
@@ -1005,8 +976,8 @@ fn migrate(db: &mut Connection) -> Result<()> {
             tunnel_enabled INTEGER NOT NULL DEFAULT 0,tunnel_all INTEGER NOT NULL DEFAULT 0,
             appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark')),
             check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1)),
-            update_use_proxy INTEGER NOT NULL DEFAULT 0 CHECK(update_use_proxy IN (0,1)));
-        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1,0);").map_err(store_error)?;
+            show_egress INTEGER NOT NULL DEFAULT 1 CHECK(show_egress IN (0,1)));
+        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1,1);").map_err(store_error)?;
     tx.pragma_update(None, "user_version", BASE_VERSION)
         .map_err(store_error)?;
     tx.commit().map_err(store_error)
@@ -1068,7 +1039,7 @@ mod tests {
             .db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, MIHOMO_VERSION);
+        assert_eq!(version, EGRESS_VERSION);
         let persisted: String = store
             .db
             .query_row("SELECT value FROM profiles", [], |r| r.get(0))
@@ -1214,35 +1185,53 @@ mod tests {
         assert!(db.check_updates_on_startup().unwrap());
     }
     #[test]
-    fn update_proxy_preference_survives_migration_and_vpn_saves() {
+    fn legacy_update_use_proxy_column_is_tolerated() {
         let dir = tempfile::tempdir().unwrap();
         let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
         let db = open();
-        assert!(!db.update_use_system_proxy().unwrap());
         db.db
-            .execute_batch("ALTER TABLE preferences DROP COLUMN update_use_proxy;")
+            .execute_batch(
+                "ALTER TABLE preferences ADD COLUMN update_use_proxy INTEGER NOT NULL DEFAULT 1;",
+            )
             .unwrap();
         drop(db);
         let mut db = open();
-        assert!(!db.update_use_system_proxy().unwrap());
-        db.set_update_use_system_proxy(true).unwrap();
+        let loaded = db.load().unwrap();
+        assert!(loaded.show_egress);
         db.save(&Settings::default()).unwrap();
+        assert!(db.check_updates_on_startup().unwrap());
+    }
+    #[test]
+    fn show_egress_preference_migrates_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let db = open();
+        assert!(db.load().unwrap().show_egress);
+        db.db
+            .execute_batch("ALTER TABLE preferences DROP COLUMN show_egress;")
+            .unwrap();
+        drop(db);
+        let mut db = open();
+        assert!(db.load().unwrap().show_egress);
+        let cfg = Settings {
+            show_egress: false,
+            ..Settings::default()
+        };
+        db.save(&cfg).unwrap();
         assert!(
             db.db
-                .execute("UPDATE preferences SET update_use_proxy=2", [])
+                .execute("UPDATE preferences SET show_egress=2", [])
                 .is_err()
         );
         drop(db);
         let db = open();
-        assert!(db.update_use_system_proxy().unwrap());
+        assert!(!db.load().unwrap().show_egress);
         assert_eq!(
             db.db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
             BASE_VERSION
         );
-        db.set_update_use_system_proxy(false).unwrap();
-        assert!(!db.update_use_system_proxy().unwrap());
     }
     #[test]
     fn appearance_preference_migrates_and_round_trips() {
@@ -1403,7 +1392,7 @@ mod tests {
         assert_eq!(db.save_shared(&cfg), Err(Fault::Stale));
         assert!(db.load().unwrap().rules.is_empty());
         other
-            .pragma_update(None, "user_version", WRAPPED_VERSION + 1)
+            .pragma_update(None, "user_version", EGRESS_VERSION + 1)
             .unwrap();
         assert_eq!(db.save_shared(&cfg), Err(Fault::NewerDatabase));
     }
@@ -2292,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn mihomo_choices_prefixes_and_mappings_reopen_without_exposing_the_source() {
+    fn mihomo_choices_reopen_but_no_longer_accept_enterprise_routes_or_mappings() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(Memory::default());
         let open = || Store::with_vault(dir.path(), vault.clone()).unwrap();
@@ -2331,6 +2320,11 @@ mod tests {
             ..Default::default()
         };
         cfg.entries[0].enabled = true;
+        assert_eq!(store.save(&cfg), Err(Fault::InvalidProfile));
+        cfg.entries.clear();
+        assert_eq!(store.save(&cfg), Err(Fault::InvalidProfile));
+        cfg.rules.clear();
+        cfg.egress.reconcile(&cfg.profiles);
         let link = Secret::new("https://subscription.test/private?source=fixture");
         store
             .save_subscription(&Arc::new(cfg.clone()), id, &link)
@@ -2340,7 +2334,7 @@ mod tests {
                 .db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            BINDINGS_VERSION
+            EGRESS_VERSION
         );
         let row: String = store
             .db
@@ -2359,12 +2353,7 @@ mod tests {
         let store = open();
         let saved = store.load().unwrap();
         assert_eq!(saved, cfg);
-        let routes = saved.manual_routes(id);
-        assert_eq!(routes.len(), 2);
-        assert!(routes[0].allows(&Target::new("fd02:1234::42", 8443).unwrap()));
-        assert!(!routes[0].allows(&Target::new("fd02:1234::42", 80).unwrap()));
-        assert!(routes[1].allows(&Target::new("2001:db8::1", 443).unwrap()));
-        assert!(!routes[1].allows(&Target::new("2001:db8::2", 443).unwrap()));
+        assert!(saved.manual_routes(id).is_empty());
         assert!(
             store
                 .passwords()
@@ -2404,13 +2393,20 @@ mod tests {
             profiles: vec![p],
             ..Default::default()
         };
+        assert_eq!(db.save(&settings), Err(Fault::InvalidProfile));
+        let legacy = settings.rules.pop().unwrap();
         db.save(&settings).unwrap();
+        let tx = db.db.transaction().unwrap();
+        Store::insert_rule(&tx, &legacy).unwrap();
+        tx.execute_batch("DROP TABLE egress; PRAGMA user_version=14;")
+            .unwrap();
+        tx.commit().unwrap();
         let version = |db: &Store| {
             db.db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap()
         };
-        assert_eq!(version(&db), EXTENDED_POLICY_VERSION);
+        assert_eq!(version(&db), 14);
         let row: String = db
             .db
             .query_row("SELECT value FROM rules", [], |r| r.get(0))
@@ -2418,7 +2414,16 @@ mod tests {
         assert!(!row.contains("PrivateGroup"));
         drop(db);
         let mut db = open();
-        assert_eq!(db.load().unwrap(), settings);
+        let mut settings = db.load().unwrap();
+        assert_eq!(settings.egress.selected, Some(legacy.profile));
+        assert!(settings.rules.is_empty());
+        assert_eq!(settings.egress.rules[0].id, legacy.id);
+        assert_eq!(settings.egress.rules[0].port, Some(8443));
+        assert!(settings.egress.subscriptions.is_empty());
+        assert_eq!(
+            settings.egress.remove_group(settings.egress.groups[0].id),
+            Err(Fault::InvalidProfile)
+        );
         let mut invalid = settings.clone();
         invalid.profiles[0] = Profile {
             id: settings.profiles[0].id,
@@ -2426,9 +2431,13 @@ mod tests {
         };
         assert_eq!(db.save(&invalid), Err(Fault::InvalidProfile));
         assert_eq!(db.load().unwrap(), settings);
-        settings.rules.clear();
+        settings.egress.rules.clear();
+        settings
+            .egress
+            .remove_group(settings.egress.groups[0].id)
+            .unwrap();
         db.save(&settings).unwrap();
-        assert_eq!(version(&db), MIHOMO_VERSION);
+        assert_eq!(version(&db), EGRESS_VERSION);
     }
 
     #[test]

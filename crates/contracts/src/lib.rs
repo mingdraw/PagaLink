@@ -1,10 +1,12 @@
 //! Data shared by the desktop and the session process. Nothing here dials a host.
 #![forbid(unsafe_code)]
 
+mod egress;
 mod grants;
 mod model;
 mod plugin;
 pub mod wire;
+pub use egress::*;
 pub use grants::{GrantLookup, Grants};
 pub use model::*;
 pub use plugin::*;
@@ -408,15 +410,15 @@ pub enum Fault {
     #[error("{0}")]
     Subscription(#[from] SubscriptionFailure),
     /// IPC 29. A route was explicitly pinned to a group that no longer exists.
-    #[error("手动绑定的策略组已失效，请在「资源与路由」中重新选择策略组")]
+    #[error("出口分组未映射或策略组已失效，请在「流量出口」中检查分组映射")]
     ClashGroupMissing,
-    #[error("缺少可用的节点缓存，请在「编辑分流」中拉取订阅并保存一次")]
+    #[error("缺少可用的节点缓存，请在「编辑订阅」中拉取订阅并保存一次")]
     ClashCacheMissing,
     #[error("当前 VPN 插件、网关或所选节点不支持 UDP 转发")]
     UdpUnsupported,
     // Local negotiation errors. Never add these to the frozen v20 fault table.
     #[serde(skip)]
-    #[error("主程序与该 VPN 插件没有共同的通信版本，请更换兼容的插件")]
+    #[error("主程序与插件版本不兼容或缺少所需功能，请在「插件管理」中检查并更新插件")]
     PluginVersion,
     #[serde(skip)]
     #[error("主程序或该 VPN 插件缺少必要的通信能力，已停止连接")]

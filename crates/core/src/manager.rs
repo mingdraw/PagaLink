@@ -247,6 +247,7 @@ struct Slot {
     saved_session: Option<SessionUpdate>,
     clash_update: Option<ClashUpdate>,
     clash_recheck: bool,
+    clash_egress: bool,
     datagrams: bool,
     allow_save: bool,
     credentials_revoked: bool,
@@ -271,6 +272,7 @@ impl Slot {
             saved_session: None,
             clash_update: None,
             clash_recheck: false,
+            clash_egress: false,
             datagrams: false,
             allow_save: false,
             credentials_revoked: false,
@@ -398,12 +400,19 @@ impl Slot {
         &mut self,
         target: &Target,
         revision: u64,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashOverride>,
     ) -> Result<Flow> {
         let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
         self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
         let mut flow = mux.register_for(self.next_flow, target.clone(), Transport::Udp)?;
-        flow.request_udp(revision, target.clone(), binding)?;
+        if let Some(policy) = binding {
+            if !self.clash_egress {
+                return Err(Fault::PluginVersion);
+            }
+            flow.request_egress(revision, target.clone(), policy)?;
+        } else {
+            flow.request_udp(revision, target.clone(), None)?;
+        }
         Ok(flow)
     }
     fn register_flow(
@@ -413,7 +422,7 @@ impl Slot {
         revision: u64,
         prompts: bool,
         purpose: TcpPurpose,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashOverride>,
     ) -> Result<Flow> {
         let mux = self.mux.as_ref().ok_or(Fault::ProfileOffline)?;
         self.next_flow = self.next_flow.checked_add(1).ok_or(Fault::Busy)?;
@@ -424,16 +433,10 @@ impl Slot {
         let nodes = (prompts && profile.protocol.plugin().capabilities.node_review)
             .then(|| self.nodes.trust(profile));
         if let Some(binding) = binding {
-            if profile.protocol != Protocol::Mihomo
-                || self
-                    .status
-                    .plugin_version
-                    .as_ref()
-                    .is_none_or(|p| p.ipc < 29)
-            {
+            if !profile.protocol.is_egress() || !self.clash_egress {
                 return Err(Fault::PluginVersion);
             }
-            flow.request_clash(revision, target.clone(), binding, purpose)?;
+            flow.request_egress(revision, target.clone(), binding)?;
         } else {
             flow.request(revision, target.clone(), nodes, purpose)?;
         }
@@ -473,6 +476,12 @@ impl State {
                 .resources
                 .allows_if(target, |r| !matches!(r.pattern, Pattern::Network(_)))
     }
+    fn egress_for(&self, target: &Target) -> Option<&Slot> {
+        if !target.clash_destination() {
+            return None;
+        }
+        self.sessions.values().find(|s| s.status.clash.is_some())
+    }
     fn candidates(
         &self,
         bound: Option<Uuid>,
@@ -480,8 +489,6 @@ impl State {
         transport: Transport,
     ) -> (Vec<Uuid>, bool) {
         let mut owners = vec![];
-        let mut clash = vec![];
-        let mut matching = vec![];
         let mut reserved = false;
         let mut skipped = false;
         let lookup = GrantLookup::new(target);
@@ -490,61 +497,33 @@ impl State {
             let Some(snap) = &slot.status.snapshot else {
                 continue;
             };
-            if transport == Transport::Udp && !slot.datagrams {
-                // An older plugin may publish a protocol-neutral subnet. It
-                // still owns it, but cannot compete with a usable UDP path.
-                reserved |=
-                    slot.status.clash.is_none() && lookup.allows_if(&snap.resources, |_| true);
+            let allowed = (transport != Transport::Udp || slot.datagrams)
+                && lookup.allows_if(&snap.resources, usable);
+            if !allowed && !lookup.allows_if(&snap.resources, |_| true) {
                 continue;
             }
-            if slot.status.clash.is_some() {
-                if slot.status.phase == Phase::Ready && target.clash_destination() {
-                    clash.push(id);
-                    if lookup.allows_if(&snap.resources, usable) {
-                        matching.push(id);
-                    }
-                }
-                continue;
-            }
-            if !lookup.allows_if(&snap.resources, usable) {
-                // A TCP-only ACL must not route the UDP peer into an unrelated
-                // subscription's catch-all or the physical interface.
-                reserved |= lookup.allows_if(&snap.resources, |_| true);
-                continue;
-            }
+            // The physical LAN exception applies to the subnet itself, even
+            // for an older Tailscale plugin that cannot carry UDP. All other
+            // single-protocol ACLs still reserve the target on both transports.
             if bound.is_none() && self.local_subnet(id, snap, target) {
                 skipped = true;
-            } else if slot.status.phase != Phase::Ready {
+            } else if !allowed || slot.status.phase != Phase::Ready {
                 reserved = true;
             } else {
                 owners.push(id);
             }
         }
-        // A subscription's MATCH, DIRECT and even concrete domain hints must
-        // never claim enterprise traffic simply because its VPN is refreshing.
-        // An explicit user selection among concrete live matches is respected.
-        if !clash.is_empty() {
-            if bound.is_some() {
-                owners.extend(clash);
-            } else if !owners.is_empty() && !matching.is_empty() {
-                let mut combined = owners.clone();
-                combined.extend(matching);
-                if !self
-                    .router
-                    .decide_live(None, target, combined.clone())
-                    .rules
-                    .is_empty()
-                {
-                    owners = combined;
-                }
-            } else if owners.is_empty() && !reserved && !skipped {
-                let assigned = self.router.decide(None, target);
-                if assigned.owners.is_empty() {
-                    owners = if matching.is_empty() { clash } else { matching };
-                } else {
-                    owners.extend(clash.into_iter().filter(|id| assigned.owners.contains(id)));
-                }
-            }
+        // The exit is a separate, lower-priority tier. No subscription hint,
+        // preference or explicit probe may override a protected destination.
+        if owners.is_empty()
+            && !reserved
+            && !skipped
+            && let Some(exit) = self.egress_for(target)
+            && exit.status.phase == Phase::Ready
+            && bound.is_none_or(|id| id == exit.status.id.profile)
+            && self.router.decide(None, target).owners.is_empty()
+        {
+            owners.push(exit.status.id.profile);
         }
         (owners, skipped)
     }
@@ -570,11 +549,31 @@ impl State {
             other => other?,
         };
         if let Some(profile) = self.profiles.get(&id) {
-            *route = ConnectionRoute::Vpn {
-                alias: profile.alias.clone(),
-                protocol: profile.protocol,
-                source: decision.source.unwrap_or(Source::Automatic),
-                pattern: rule.map(|r| r.pattern.clone()),
+            *route = if profile.protocol.is_egress() {
+                if bound.is_some() && !self.candidates(None, target, transport).0.contains(&id) {
+                    return Err(
+                        if self
+                            .sessions
+                            .get(&id)
+                            .is_some_and(|s| s.status.phase == Phase::Ready)
+                        {
+                            Fault::AccessDenied
+                        } else {
+                            Fault::ProfileOffline
+                        },
+                    );
+                }
+                ConnectionRoute::Egress {
+                    alias: profile.alias.clone(),
+                    rule_index: None,
+                }
+            } else {
+                ConnectionRoute::Vpn {
+                    alias: profile.alias.clone(),
+                    protocol: profile.protocol,
+                    source: decision.source.unwrap_or(Source::Automatic),
+                    pattern: rule.map(|r| r.pattern.clone()),
+                }
             };
         }
         Ok(Some(id))
@@ -593,34 +592,25 @@ impl State {
         let lookup = GrantLookup::new(target);
         let mut relevant = self.relevant(lookup);
         if transport == Transport::Udp
-            && relevant.clone().any(|(_, s)| {
-                !s.datagrams
-                    && s.status.phase == Phase::Ready
-                    && (s.status.clash.is_some() && target.clash_destination()
-                        || s.status
-                            .snapshot
-                            .as_ref()
-                            .is_some_and(|snap| lookup.allows_if(&snap.resources, |_| true)))
+            && relevant.clone().any(|(&id, s)| {
+                !s.datagrams && s.status.phase == Phase::Ready && self.claimed_by(id, s, lookup)
             })
         {
             return Some(Fault::UdpUnsupported);
         }
-        if relevant.clone().any(|(_, s)| {
+        if relevant.clone().any(|(&id, s)| {
             s.status.phase == Phase::Ready
                 && s.status.snapshot.as_ref().is_some_and(|snap| {
                     lookup.allows_if(&snap.resources, |r| !r.channel.supports(transport))
+                        && !self.local_subnet(id, snap, target)
                 })
         }) {
             return Some(Fault::AccessDenied);
         }
-        if relevant
-            .clone()
-            .any(|(&id, s)| self.claimed_by(id, s, lookup))
-            || relevant.any(|(_, s)| {
-                s.status.clash.is_some()
-                    && s.status.phase != Phase::Ready
-                    && target.clash_destination()
-            })
+        if relevant.any(|(&id, s)| self.claimed_by(id, s, lookup))
+            || self
+                .egress_for(target)
+                .is_some_and(|s| s.status.phase != Phase::Ready)
         {
             return Some(Fault::ProfileOffline);
         }
@@ -685,6 +675,7 @@ pub struct Engine {
 }
 #[derive(Debug)]
 pub struct Diagnosis {
+    pub egress_match: Option<crate::EgressMatch>,
     pub decision: Decision,
     pub authorization: Result<u64>,
     pub advertised_by: Vec<Uuid>,
@@ -827,29 +818,8 @@ impl Engine {
             ..
         } = &mut *state;
         for (id, slot) in sessions.iter().filter(|(_, s)| s.status.phase.active()) {
-            if router.has_clash_bindings(*id)
-                && slot
-                    .status
-                    .plugin_version
-                    .as_ref()
-                    .is_some_and(|p| p.ipc < 29)
-            {
-                return Err(Fault::PluginVersion);
-            }
             if clash_defaults.get(id) != config.clash_defaults.get(id) {
                 return Err(Fault::Busy);
-            }
-            if slot
-                .status
-                .clash
-                .as_ref()
-                .is_some_and(|c| c.catalog.is_none())
-                && router
-                    .manual_routes(*id)
-                    .iter()
-                    .any(|r| matches!(r.pattern, Pattern::Network6(_)))
-            {
-                return Err(Fault::PluginVersion);
             }
             let (old, next) = (previous.get(id), profiles.get(id));
             if old != next
@@ -875,12 +845,17 @@ impl Engine {
                 slot.sync_idle(config.idle_targets.get(id));
             }
             let routes = router.manual_routes(*id);
-            if (router.has_clash_bindings(*id) || old_router.has_clash_bindings(*id))
+            if let Some(clash) = &slot.status.clash
+                && router.egress_changed(old_router, *id)
                 && let Some(mux) = &slot.mux
             {
-                // A group-only edit leaves the capture hints unchanged. Revoke
-                // just the affected old/pending streams before new opens.
-                mux.retain(|t| router.clash_binding(*id, t) == old_router.clash_binding(*id, t));
+                mux.retain_for(|t, transport| {
+                    let action = |r: &Router| {
+                        r.match_egress(*id, t, transport, clash)
+                            .map(|hit| hit.map(|h| h.action))
+                    };
+                    action(router) == action(old_router)
+                });
             }
             if !slot.status.phase.active() || routes == old_router.manual_routes(*id) {
                 continue;
@@ -893,9 +868,6 @@ impl Engine {
             if let Some(m) = &slot.mux {
                 let manual: HashSet<_> = routes.iter().collect();
                 m.retain_for(|t, transport| {
-                    if slot.status.clash.is_some() {
-                        return t.clash_destination();
-                    }
                     snapshot.resources.allows_if(t, |r| {
                         r.channel.supports(transport) && approved_manual(r, &manual)
                     })
@@ -985,6 +957,18 @@ impl Engine {
         target: &Target,
         transport: Transport,
     ) -> Diagnosis {
+        self.diagnose_with_exit(bound, target, transport, None)
+    }
+
+    /// Optionally explain an inactive cached subscription, without authorizing
+    /// it or contacting its provider. Never preview a protected destination.
+    pub fn diagnose_with_exit(
+        &self,
+        bound: Option<Uuid>,
+        target: &Target,
+        transport: Transport,
+        saved: Option<(Uuid, &ClashState)>,
+    ) -> Diagnosis {
         let state = self.state.lock().unwrap();
         // Only diagnostics need a sorted copy of all candidates before ranking.
         let (mut advertised_by, skipped) = state.candidates(bound, target, transport);
@@ -993,6 +977,7 @@ impl Engine {
             .decide_live(bound, target, advertised_by.clone());
         if state.shutting_down || state.controller_late(SystemTime::now()) {
             return Diagnosis {
+                egress_match: None,
                 decision,
                 authorization: Err(Fault::ProfileOffline),
                 advertised_by: vec![],
@@ -1001,11 +986,17 @@ impl Engine {
                 recent_clash: None,
             };
         }
+        advertised_by.retain(|id| {
+            !state
+                .sessions
+                .get(id)
+                .is_some_and(|s| s.status.clash.is_some())
+        });
         advertised_by.sort_unstable();
         let owner = decision
             .owner()
             .and_then(|id| state.sessions.get(&id).ok_or(Fault::ProfileOffline));
-        let authorization = match owner {
+        let mut authorization = match owner {
             Err(Fault::NoRoute) => Err(state
                 .unowned_fault(target, transport)
                 .unwrap_or(Fault::NoRoute)),
@@ -1015,6 +1006,38 @@ impl Engine {
         if skipped && authorization == Err(Fault::NoRoute) {
             decision.source = Some(Source::LocalNetwork);
         }
+        let egress_match = owner
+            .ok()
+            .and_then(|s| {
+                let clash = s.status.clash.as_ref()?;
+                let id = s.status.id.profile;
+                if bound.is_some() && !state.candidates(None, target, transport).0.contains(&id) {
+                    if authorization.is_ok() {
+                        authorization = Err(Fault::AccessDenied);
+                    }
+                    return None;
+                }
+                let hit = state.router.explain_egress(id, target, transport, clash);
+                if let Some(rule) = &hit.rule {
+                    authorization = authorization.and_then(|rev| {
+                        rule.action.as_ref().map_err(|e| *e)?;
+                        s.clash_egress.then_some(rev).ok_or(Fault::PluginVersion)
+                    });
+                }
+                Some(hit)
+            })
+            .or_else(|| {
+                let (id, clash) = saved?;
+                (bound.is_none()
+                    && !skipped
+                    && authorization == Err(Fault::NoRoute)
+                    && target.clash_destination()
+                    && state
+                        .profiles
+                        .get(&id)
+                        .is_some_and(|p| p.protocol.is_egress()))
+                .then(|| state.router.explain_egress(id, target, transport, clash))
+            });
         let recent = owner
             .ok()
             .and_then(|s| s.path_history.get(target, bound.is_none(), transport));
@@ -1023,6 +1046,7 @@ impl Engine {
             Transport::Udp => (None, recent.map(Observation::outcome)),
         };
         Diagnosis {
+            egress_match,
             decision,
             authorization,
             advertised_by,
@@ -1646,9 +1670,80 @@ impl Engine {
         }
         result
     }
+    /// A local REJECT-DROP must discard the incoming SYN before the virtual
+    /// TCP stack can acknowledge it. This is a final, local decision. Never
+    /// predict a subscription rule, unwrap a policy group or open a socket.
+    pub fn discard_egress_syn(&self, target: &Target) -> bool {
+        let start = self.connections.begin();
+        let mut evidence = DialEvidence::default();
+        let mut state = self.state.lock().unwrap();
+        if state.shutting_down || state.controller_late(SystemTime::now()) || !target.valid() {
+            return false;
+        }
+        let Ok(Some(id)) = state.open_owner(None, target, &mut evidence.path.route, Transport::Tcp)
+        else {
+            return false;
+        };
+        let ConnectionRoute::Egress { rule_index, .. } = &mut evidence.path.route else {
+            return false;
+        };
+        let State {
+            sessions, router, ..
+        } = &mut *state;
+        let Some(slot) = sessions.get_mut(&id) else {
+            return false;
+        };
+        let Some(clash) = &slot.status.clash else {
+            return false;
+        };
+        if !slot.clash_egress || slot.authorize(target).is_err() {
+            return false;
+        }
+        let Ok(Some(policy)) = router.match_egress(id, target, Transport::Tcp, clash) else {
+            return false;
+        };
+        if policy.action != ClashAction::RejectDrop {
+            return false;
+        }
+        *rule_index = Some(policy.rule_index);
+        evidence.path.clash = Some(Arc::new(ClashTrace {
+            mode: clash.mode,
+            rule: Some(policy.hit()),
+            sub_rule: None,
+            groups: vec![],
+            exit: ClashExit::RejectDrop,
+        }));
+        let attempt = PathAttempt {
+            when: Instant::now(),
+            elapsed: Duration::ZERO,
+            result: Err(Fault::ClashRejected),
+            unified: true,
+        };
+        let tag = slot.path_history.tag(target, true, Transport::Tcp);
+        slot.path_history.record(tag, attempt, &evidence);
+        let changed = attempt.changed_outcome(slot.status.last_tcp.replace(attempt));
+        drop(state);
+        self.connections.record(
+            start,
+            target.to_string(),
+            Transport::Tcp,
+            evidence.path,
+            attempt.result,
+        );
+        if changed {
+            self.notify_change();
+        }
+        true
+    }
     /// Never send a VPN destination outside the tunnel on the same port
     /// (including during a policy reload or with a protocol-specific ACL).
     pub fn unclaimed(&self, target: &Target) -> bool {
+        self.unclaimed_for(target, Transport::Tcp, false)
+    }
+
+    /// During a policy transition, a stale full plan must still fail closed.
+    /// Only a confirmed physical LAN exception can override either exit guard.
+    pub fn unclaimed_for(&self, target: &Target, transport: Transport, exit_guard: bool) -> bool {
         let lookup = GrantLookup::new(target);
         let state = self.state.lock().unwrap();
         !state.shutting_down
@@ -1657,10 +1752,8 @@ impl Engine {
             // A MATCH, a rule set or a compound rule cannot be represented
             // by a split-route hint. Do not let plain UDP or an existing
             // direct TCP relay bypass such a policy while it is active.
-            && !state.relevant(lookup).any(|(&id, slot)| {
-                state.claimed_by(id, slot, lookup)
-                    || (slot.status.clash.is_some() && target.clash_destination())
-            })
+            && !state.relevant(lookup).any(|(&id, slot)| state.claimed_by(id, slot, lookup))
+            && ((!exit_guard && state.egress_for(target).is_none()) || state.candidates(None, target, transport).1)
     }
     async fn open_at(
         &self,
@@ -1735,7 +1828,15 @@ impl Engine {
             }
             // Even a short foreground attempt between ticks restarts idle time.
             s.idle.cancel_check();
-            let binding = router.clash_binding(id, target);
+            let binding = if let Some(clash) = &s.status.clash {
+                let hit = router.explain_egress(id, target, transport, clash);
+                if let ConnectionRoute::Egress { rule_index, .. } = &mut path.route {
+                    *rule_index = hit.rule.as_ref().map(|rule| rule.index);
+                }
+                hit.into_override()?
+            } else {
+                None
+            };
             let flow = if transport == Transport::Udp {
                 s.register_udp(target, rev, binding)?
             } else {
@@ -1902,6 +2003,16 @@ impl Engine {
                 .get(&profile)
                 .ok_or(Fault::InvalidProfile)?
                 .clone();
+            if cfg.protocol.is_egress()
+                && st.sessions.iter().any(|(other, s)| {
+                    st.profiles
+                        .get(other)
+                        .is_some_and(|p| p.protocol.is_egress())
+                        && (s.status.phase.active() || !*s.finished.borrow())
+                })
+            {
+                return Err(Fault::Busy);
+            }
             let cfg = match approved {
                 Some(pin) if pin.not_after > now() && resume.is_none() => {
                     pin.confirmed_profile(&cfg)?
@@ -2010,9 +2121,6 @@ impl Engine {
         let mut stdout = child.stdout.take().ok_or(Fault::ProcessLost)?;
         let defaults = {
             let state = self.state.lock().unwrap();
-            if state.router.has_clash_bindings(id.profile) && !ipc.clash_bindings() {
-                return Err(Fault::PluginVersion);
-            }
             state.clash_defaults.get(&id.profile).cloned()
         };
         let init = self.with_policy(id, |_, routes, _, _| {
@@ -2079,6 +2187,7 @@ impl Engine {
                     && s.status.attempts == 0;
                 s.mux = Some(mux.clone());
                 s.datagrams = ipc.datagrams();
+                s.clash_egress = ipc.clash_egress();
                 s.clash_recheck = cfg.protocol == Protocol::Mihomo && ipc.clash_cache();
                 for part in parts {
                     out.send(part)?;
@@ -2434,6 +2543,11 @@ impl Engine {
         let done = {
             let mut st = self.state.lock().unwrap();
             let s = st.sessions.get_mut(&profile)?;
+            // Batch stops and exit switches also visit old slots. Keep a
+            // terminal authentication failure until a new login supersedes it.
+            if !s.status.phase.active() && *s.finished.borrow() {
+                return Some(s.finished.clone());
+            }
             let published = s.status.snapshot.is_some();
             s.stop();
             let done = s.finished.clone();
@@ -2479,14 +2593,19 @@ impl Engine {
         };
         self.disconnect_many(ids).await;
     }
-    /// Revoke every affected session before waiting for any plugin to exit.
-    pub async fn disconnect_many(&self, ids: impl IntoIterator<Item = Uuid>) {
+    /// Revoke synchronously so callers can publish Stopping before waiting.
+    pub fn disconnect_many<I: IntoIterator<Item = Uuid>>(
+        &self,
+        ids: I,
+    ) -> impl Future<Output = ()> + use<I> {
         let pending: Vec<_> = ids
             .into_iter()
             .filter_map(|id| self.begin_disconnect(id))
             .collect();
-        for mut done in pending {
-            let _ = done.wait_for(|v| *v).await;
+        async move {
+            for mut done in pending {
+                let _ = done.wait_for(|v| *v).await;
+            }
         }
     }
 }
@@ -2494,6 +2613,34 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn switching_revokes_before_waiting_and_keeps_finished_errors_visible() {
+        let engine = Engine::new(&Settings::default()).unwrap();
+        let (closed, waiting) = watch::channel(false);
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut active = Slot::new(engine.id(a), CancellationToken::new(), waiting);
+        active.status.phase = Phase::Ready;
+        let mut failed = Slot::new(
+            engine.id(b),
+            CancellationToken::new(),
+            watch::channel(true).1,
+        );
+        failed.status.phase = Phase::Reauthenticate;
+        failed.status.error = Some(Fault::Authentication);
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .extend([(a, active), (b, failed)]);
+        let pending = engine.disconnect_many([a, b]);
+        assert_eq!(engine.status(a).unwrap().phase, Phase::Stopping);
+        assert_eq!(engine.status(b).unwrap().error, Some(Fault::Authentication));
+        closed.send(true).unwrap();
+        pending.await;
+    }
 
     #[test]
     fn a_superseded_clash_refresh_waits_for_revalidation_before_saving() {
@@ -2867,6 +3014,23 @@ mod tests {
         assert!(engine.transparent(home.clone()).await.unwrap().is_none());
         assert!(engine.unclaimed(&home));
         assert_eq!(engine.diagnose(Some(node.id), &home).authorization, Ok(1));
+        let legacy_udp = engine.diagnose_for(None, &home, Transport::Udp);
+        assert_eq!(legacy_udp.decision.source, Some(Source::LocalNetwork));
+        assert_eq!(legacy_udp.authorization, Err(Fault::NoRoute));
+        assert!(
+            engine
+                .transparent_udp(home.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.unclaimed_for(&home, Transport::Udp, true));
+        assert_eq!(
+            engine
+                .diagnose_for(Some(node.id), &home, Transport::Udp)
+                .authorization,
+            Err(Fault::UdpUnsupported)
+        );
         engine
             .state
             .lock()

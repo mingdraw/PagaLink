@@ -10,8 +10,9 @@ use pagalink_tun_protocol::{self as wire, Reply, VERSION, release::Hello};
 use std::{
     ffi::{OsStr, OsString},
     io,
+    os::windows::process::CommandExt,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
     time::Duration,
 };
@@ -25,6 +26,7 @@ use windows_service::{
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -184,7 +186,12 @@ pub(super) fn powershell() -> io::Result<Command> {
     let system = String::from_utf16(&system[..n]).map_err(io::Error::other)?;
     let shell = Path::new(&system).join(r"WindowsPowerShell\v1.0");
     let mut command = Command::new(shell.join("powershell.exe"));
+    // The GUI subsystem of the elevated helper does not extend to its children.
     command
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .current_dir(&system)
         .env("PSModulePath", shell.join("Modules"))
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);

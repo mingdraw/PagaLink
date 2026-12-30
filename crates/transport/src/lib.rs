@@ -78,6 +78,11 @@ pub enum LoginEvent {
     },
     Preparing,
 }
+/// Only the session translates negotiated IPC frames into these directions.
+pub enum ClashRequest {
+    Legacy(ClashBinding),
+    Egress(ClashOverride),
+}
 #[derive(Clone)]
 pub struct Prompts {
     sender: mpsc::Sender<LoginEvent>,
@@ -85,6 +90,7 @@ pub struct Prompts {
     /// Negotiated for this login only. The address never enters IPC.
     pub report_atrust_mac: bool,
     pub clash_defaults: Option<ClashDefaults>,
+    pub legacy_clash_routes: bool,
     pub clash_cache: Option<Arc<ClashCache>>,
     pub resume: Option<Arc<Secret>>,
 }
@@ -97,6 +103,7 @@ impl Prompts {
                 certificate_review: false,
                 report_atrust_mac: false,
                 clash_defaults: None,
+                legacy_clash_routes: false,
                 clash_cache: None,
                 resume: None,
             },
@@ -301,7 +308,7 @@ pub trait Tunnel: Send + Sync {
     async fn dial_clash_udp(
         &self,
         target: Target,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashRequest>,
     ) -> (Result<Udp>, Option<Box<ClashTrace>>) {
         if binding.is_some() {
             return (Err(Fault::Protocol), None);
@@ -312,7 +319,7 @@ pub trait Tunnel: Send + Sync {
     async fn dial_clash(
         &self,
         target: Target,
-        binding: Option<ClashBinding>,
+        binding: Option<ClashRequest>,
     ) -> (Result<Tcp>, Option<Box<ClashTrace>>) {
         if binding.is_some() {
             return (Err(Fault::Protocol), None);

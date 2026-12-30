@@ -156,7 +156,7 @@ enum Command {
     ToggleSocks(Uuid, u64),
     #[cfg(target_os = "linux")]
     ToggleTunnel(u64),
-    StopAll,
+    StopMatrix,
     Exit,
 }
 
@@ -198,10 +198,19 @@ struct MenuState {
     #[cfg(target_os = "linux")]
     tunnel: Option<bool>,
     vpns: Vec<Vpn>,
+    egress: Option<Vpn>,
 }
 
 impl MenuState {
     fn read(view: &View) -> Self {
+        let entry = |p: &pagalink_contracts::Profile| Vpn {
+            id: p.id,
+            name: p.alias.clone(),
+            protocol: p.protocol.label(),
+            phase: view.phase(p.id),
+            label: view.phase_label(p.id),
+            session: view.sessions.get(&p.id).map(|s| s.id),
+        };
         Self {
             version: view.version,
             entrance: view.unified_status(),
@@ -228,25 +237,21 @@ impl MenuState {
                 && (view.service == pagalink_tun::ServiceState::Ready
                     || view.config.tunnel_enabled))
                 .then_some(view.config.tunnel_enabled),
-            vpns: view
-                .config
-                .profiles
-                .iter()
-                .map(|p| Vpn {
-                    id: p.id,
-                    name: p.alias.clone(),
-                    protocol: p.protocol.label(),
-                    phase: view.phase(p.id),
-                    label: view.phase_label(p.id),
-                    session: view.sessions.get(&p.id).map(|s| s.id),
-                })
-                .collect(),
+            vpns: view.matrix_profiles().map(entry).collect(),
+            egress: view.selected_egress().map(entry),
         }
     }
 
     fn summary(&self) -> String {
         let online = self.vpns.iter().filter(|p| p.phase == Phase::Ready).count();
         format!("VPN 在线  {online} / {}", self.vpns.len())
+    }
+
+    fn egress_title(&self) -> String {
+        self.egress.as_ref().map_or_else(
+            || "流量出口 · 未配置".into(),
+            |p| format!("流量出口 · {} · {}", p.name, p.label),
+        )
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -270,7 +275,8 @@ impl MenuState {
             &MenuItem::new(&self.entrance, false, None),
             &MenuItem::new(self.summary(), false, None),
             &PredefinedMenuItem::separator(),
-            &item("断开全部连接", Command::StopAll, can_stop),
+            &item("断开全部企业 VPN", Command::StopMatrix, can_stop),
+            &item(&self.egress_title(), page(Page::Egress), true),
             &item("统一路由", page(Page::Rules), true),
             &item("路由诊断", page(Page::Diagnose), true),
             &item("设置与日志", page(Page::Preferences), true),
@@ -369,8 +375,8 @@ fn dispatch(
                 }
             }
         }
-        Command::StopAll => {
-            if client.send(Action::StopAll).is_err() {
+        Command::StopMatrix => {
+            if client.send(Action::StopMatrix).is_err() {
                 *show = Some(Destination::Main);
             }
         }

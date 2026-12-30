@@ -280,6 +280,22 @@ fn target(dst: SocketAddr) -> Option<Target> {
 }
 
 impl Router {
+    fn discard_syn(&self, dst: SocketAddr) -> bool {
+        if !self.rules.borrow().check_tcp_drop
+            || (dst.port() == 53 && (dst.ip() == RESOLVER || !virtual_ip(dst.ip())))
+        {
+            return false;
+        }
+        {
+            let link = self.link.borrow();
+            if link.parked() || link.bypass.contains(&dst) {
+                return false;
+            }
+        }
+        self.flow_target(dst)
+            .is_some_and(|target| self.engine.discard_egress_syn(&target))
+    }
+
     // The engine logs VPN decisions itself. Only log a physical exit here,
     // after the final bypass check and actual socket attempt. Exclude control
     // traffic and DNS payloads from the application connection list.
@@ -326,8 +342,10 @@ impl Router {
         // A gateway's HTTPS bootstrap exception never grants a business
         // datagram permission to bypass the VPN at the same port.
         (transport == Transport::Tcp && link.bypass.contains(&dst))
-            || (!self.rules.borrow().clash
-                && target(dst).is_some_and(|t| self.engine.unclaimed(&t)))
+            || target(dst).is_some_and(|t| {
+                self.engine
+                    .unclaimed_for(&t, transport, self.rules.borrow().clash)
+            })
     }
 
     // Retain the transfer future (including partially written buffers) while
@@ -525,7 +543,7 @@ impl Router {
 
     /// A virtual address is meaningful only while its original name is still
     /// managed. Never use the synthetic IP as a destination on any socket.
-    fn udp_target(&self, dst: SocketAddr) -> Option<Target> {
+    fn flow_target(&self, dst: SocketAddr) -> Option<Target> {
         if !virtual_ip(dst.ip()) {
             return target(dst);
         }
@@ -561,7 +579,7 @@ impl Router {
         match upstream {
             Some(route) => self.udp_direct_allowed(dst, route),
             None => self
-                .udp_target(dst)
+                .flow_target(dst)
                 .is_some_and(|t| !self.engine.unclaimed(&t)),
         }
     }
@@ -615,7 +633,7 @@ impl Router {
                 }
             }
         } else {
-            let Some(t) = self.udp_target(dst) else {
+            let Some(t) = self.flow_target(dst) else {
                 record(ConnectionRoute::ExpiredAddress, Err(Fault::NoRoute));
                 return false;
             };
@@ -972,6 +990,7 @@ pub async fn run(
         link,
         reports,
     };
+    let admission = router.clone();
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .mtu(MTU)
         .stack_buffer_size(limits.packets)
@@ -980,7 +999,10 @@ pub async fn run(
         .tcp_recv_buffer_size(limits.tcp_window)
         .tcp_send_buffer_size(limits.tcp_window)
         .tcp_stream_buffer_size(limits.tcp_staging)
-        .tcp_admission(move |src, dst| flows.admit((src, dst)))
+        .tcp_admission(move |src, dst| {
+            let permit = flows.admit((src, dst))?;
+            (!admission.discard_syn(dst)).then_some(permit)
+        })
         .enable_udp(true)
         .enable_tcp(true)
         .build()?;

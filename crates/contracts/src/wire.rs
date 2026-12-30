@@ -17,7 +17,7 @@ pub use clash_cache::*;
 /// Frozen build-38 bootstrap and legacy session encoding.
 pub const BASELINE: u16 = 20;
 /// Highest implemented session protocol. Never used to guess a peer's version.
-pub const VERSION: u16 = 31;
+pub const VERSION: u16 = 32;
 /// Maximum unfragmented IPv4 UDP payload. Entrances also enforce their MTU.
 pub const MAX_DATAGRAM: usize = 65_507;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -448,6 +448,14 @@ pub enum Message {
         target: Target,
         binding: Option<ClashBinding>,
     },
+    /// IPC 32. Only a local egress rule can request a one-flow override.
+    OpenEgress {
+        flow: u64,
+        revision: u64,
+        target: Target,
+        transport: crate::Transport,
+        policy: ClashOverride,
+    },
 }
 
 impl Message {
@@ -468,6 +476,7 @@ impl Message {
                 | Self::Notice(_)
                 | Self::ClashPublish { .. }
                 | Self::ClashPolicy { .. }
+                | Self::OpenEgress { .. }
                 | Self::ClashCachePart(_)
                 | Self::Stream {
                     signal: Signal::ClashResult(..),

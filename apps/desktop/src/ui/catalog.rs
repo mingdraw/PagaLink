@@ -35,6 +35,7 @@ enum Scope {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    pub(super) show_egress: bool,
     pub(super) query: String,
     listing: Listing,
     page: usize,
@@ -309,6 +310,9 @@ impl Catalog {
         match self.listing {
             Listing::Online => {
                 for (profile, (id, owner)) in owners.iter().enumerate() {
+                    if v.config.profiles[profile].protocol.is_egress() {
+                        continue;
+                    }
                     let Some(grants) = v.live_grants(*id) else {
                         continue;
                     };
@@ -432,7 +436,9 @@ impl Dashboard {
             .count();
         let listing = self.catalog.listing;
         let top = row().child(header("统一路由", v.unified_status(), c));
-        self.catalog.update(v, self.value(0, cx));
+        if !self.catalog.show_egress {
+            self.catalog.update(v, self.value(0, cx));
+        }
         let mut tabs = row().gap(px(6.)).flex_wrap();
         for (id, name, count, tab) in [
             ("show-online", "在线路由", total, Listing::Online),
@@ -454,18 +460,38 @@ impl Dashboard {
                     ""
                 },
                 format!("{name}  {count}"),
-                if listing == tab {
+                if listing == tab && !self.catalog.show_egress {
                     Style::On
                 } else {
                     Style::Normal
                 },
                 move |d, _, _| {
+                    d.catalog.show_egress = false;
                     d.catalog.switch(tab);
                     d.scroll.set_offset(point(px(0.), px(0.)));
                 },
             ));
         }
-        let panel = col().child(top.child(tabs));
+        tabs = tabs.child(btn(
+            cx,
+            c,
+            "show-egress",
+            "",
+            format!("出口规则  {}", v.config.egress.rules.len()),
+            if self.catalog.show_egress {
+                Style::On
+            } else {
+                Style::Normal
+            },
+            |s, _, _| {
+                s.catalog.show_egress = true;
+                s.scroll.set_offset(point(px(0.), px(0.)));
+            },
+        ));
+        let panel = col().child(top.flex_wrap().child(tabs));
+        if self.catalog.show_egress {
+            return panel.child(self.egress_rules(v, c, cx));
+        }
         let filters = segments(
             c,
             cx,

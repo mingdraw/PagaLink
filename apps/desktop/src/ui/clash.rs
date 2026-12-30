@@ -5,7 +5,7 @@ mod bindings;
 mod groups;
 mod preview;
 use pagalink_contracts::wire::{
-    ClashChoice, ClashExit, ClashGroupKey, ClashHit, ClashMode, ClashRoute, ClashState, ClashTrace,
+    ClashChoice, ClashExit, ClashGroupKey, ClashHit, ClashMode, ClashState, ClashTrace,
     ClashWarning,
 };
 pub(super) use preview::{EditorLink, Preview};
@@ -36,6 +36,9 @@ fn selected_parents<'a>(
 }
 
 pub(super) fn rule_text(hit: &ClashHit) -> String {
+    if let Some(text) = hit.text.strip_prefix("EGRESS,") {
+        return format!("出口规则 #{}  {}", hit.index, text);
+    }
     if hit.index == 0
         && let Some(pattern) = hit.text.strip_prefix("BIND,")
     {
@@ -122,10 +125,18 @@ pub(super) fn trace_panel(
 #[derive(Default)]
 pub(super) struct Picker {
     group: Option<usize>,
-    binding_page: Option<usize>,
+    pub(super) binding_page: Option<usize>,
     pub(super) member_page: Option<usize>,
     rule_page: usize,
+    rule_scroll: ScrollHandle,
     pub(super) all_rules: bool,
+}
+
+impl Picker {
+    fn set_rule_page(&mut self, page: usize) {
+        self.rule_page = page;
+        self.rule_scroll.set_offset(point(px(0.), px(0.)));
+    }
 }
 
 const GROUPS: usize = 6;
@@ -141,7 +152,7 @@ impl Dashboard {
                         if index == 0 {
                             s.clash.member_page = None;
                         } else {
-                            s.clash.rule_page = 0;
+                            s.clash.set_rule_page(0);
                         }
                         cx.notify();
                     }
@@ -150,9 +161,11 @@ impl Dashboard {
         self.clash_filters = Some(inputs);
     }
 
-    fn choose_clash(&mut self, session: Option<(SessionId, u64)>, choice: ClashChoice) {
+    pub(super) fn choose_clash(&mut self, session: Option<(SessionId, u64)>, choice: ClashChoice) {
         if let Some((id, revision)) = session {
             self.send(Action::Clash(id, revision, choice));
+        } else if matches!(self.page, Page::Home | Page::Egress) {
+            self.persist_exit_choice(choice);
         } else if matches!(self.page, Page::Edit(_))
             && let Some(preview) = &mut self.clash_preview
         {
@@ -160,7 +173,7 @@ impl Dashboard {
         }
     }
 
-    fn show_group(&mut self, group: Option<usize>, window: &mut Window, cx: &mut Ui) {
+    pub(super) fn show_group(&mut self, group: Option<usize>, window: &mut Window, cx: &mut Ui) {
         self.clash = Picker {
             group,
             ..Default::default()
@@ -173,6 +186,10 @@ impl Dashboard {
     // Switching from the rules table should keep the user's place in that
     // table. A node filter from the previous group does not apply here.
     fn select_rule_group(&mut self, group: usize, w: &mut Window, cx: &mut Ui) {
+        if self.page == Page::Egress {
+            self.egress.tab = egress::Tab::Subscriptions;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
         self.clash.group = Some(group);
         self.clash.member_page = None;
         if let Some(filters) = &self.clash_filters {
@@ -187,20 +204,11 @@ impl Dashboard {
         c: Colors,
         cx: &mut Ui,
     ) -> Div {
-        let details = matches!(self.page, Page::Details(_));
-        let saved = details && session.is_none();
-        let read_only = saved || policy.mode == ClashMode::Direct;
-        let bindings = self.bound_routes(policy);
-        let mut counts = format!("{} 个节点 · {} 条配置规则", policy.nodes, policy.rules);
-        if !bindings.is_empty() {
-            counts.push_str(&format!(" · {} 条手动绑定", bindings.len()));
-        }
+        let counts = format!("{} 个节点 · {} 条配置规则", policy.nodes, policy.rules);
         let mut heading = row()
             .flex_wrap()
             .child(title(
-                if saved {
-                    "已保存分流"
-                } else if session.is_some() {
+                if session.is_some() {
                     "当前分流"
                 } else {
                     "订阅分流"
@@ -216,10 +224,7 @@ impl Dashboard {
             (ClashMode::Direct, "clash-direct", "直连"),
         ] {
             let on = policy.mode == mode;
-            if saved {
-                if on {
-                    heading = heading.child(badge(format!("{label}模式"), c.cyan, c.soft(c.cyan)));
-                }
+            if self.page == Page::Egress {
                 continue;
             }
             heading = heading.child(btn(
@@ -240,22 +245,18 @@ impl Dashboard {
             ));
         }
         let description = match policy.mode {
-            ClashMode::Rule if !bindings.is_empty() => {
-                "优先匹配手动绑定，再按配置顺序分流。点击策略组可查看关联规则和所选节点。"
+            ClashMode::Rule if self.page == Page::Egress && session.is_none() => {
+                "使用缓存的节点和规则。离线切换节点会保存为下次启用时的选择。"
             }
-            ClashMode::Rule if saved => {
-                "连接时使用本地缓存。点击策略组查看关联规则，在「编辑分流」中切换节点或更新订阅。"
+            ClashMode::Rule if self.page == Page::Egress => {
+                "当前会话先匹配出口路由规则，再按订阅分流。切换节点只影响新连接。"
             }
             ClashMode::Rule if session.is_none() => {
                 "从下方规则定位策略组，再选择节点。指向同一策略组的规则共用该组的选择。"
             }
             ClashMode::Rule => "按配置顺序匹配首条生效的规则。切换策略只影响新连接。",
-            ClashMode::Global => {
-                "全局模式跳过分流规则，交给此 VPN 的新连接统一使用 GLOBAL 策略组。"
-            }
-            ClashMode::Direct => {
-                "直连模式跳过分流规则和策略组，交给此 VPN 的新连接都走原网络出口。"
-            }
+            ClashMode::Global => "全局模式跳过分流规则，剩余流量统一使用 GLOBAL 策略组。",
+            ClashMode::Direct => "直连模式跳过分流规则和策略组，剩余流量走原网络出口。",
         };
         let mut panel = card(c)
             .gap(px(10.))
@@ -298,23 +299,17 @@ impl Dashboard {
                 c.warn,
             ));
         }
-        if self.client.view().capabilities.supports_tunnel && session.is_some() {
-            panel = panel.child(subtitle(
-                "「仅 VPN 流量」接管可识别的域名和网段。要匹配其他目标，请选择「全部流量」。",
-                c,
-            ));
-        }
         let groups = &policy.groups;
         let automatic = policy
             .catalog
             .as_ref()
             .map_or(&[][..], |v| v.automatic.as_slice());
         let names = policy.group_names().collect::<Vec<_>>();
-        if policy.mode == ClashMode::Direct && !details {
+        if policy.mode == ClashMode::Direct {
             return panel;
         }
         if names.is_empty() {
-            return self.group_rules(panel, policy, &bindings, "", c, cx);
+            return self.group_rules(panel, policy, "", c, cx);
         }
         let missing = groups.iter().position(|g| g.selected.is_none());
         if let Some(i) = missing {
@@ -344,9 +339,9 @@ impl Dashboard {
                 .unwrap_or(0),
         };
         let mut visible = groups::visible_groups(policy, &names);
-        if let Some(i) = names.iter().position(|&name| name == "GLOBAL")
+        if self.page == Page::Egress
+            && let Some(i) = names.iter().position(|&name| name == "GLOBAL")
             && !visible.contains(&i)
-            && bindings.iter().any(|r| r.target == "GLOBAL")
         {
             visible.push(i);
         }
@@ -399,8 +394,7 @@ impl Dashboard {
         let query = search
             .map(|v| v.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
-        if !read_only
-            && group.is_some_and(|g| g.members.len() > MEMBERS || !query.is_empty())
+        if group.is_some_and(|g| g.members.len() > MEMBERS || !query.is_empty())
             && let Some(field) = search
         {
             bar = bar.child(
@@ -415,9 +409,6 @@ impl Dashboard {
         }
         panel = panel.child(line(c)).child(bar).child(tabs);
         let scope = names[index];
-        if read_only {
-            return self.group_rules(panel, policy, &bindings, scope, c, cx);
-        }
         let Some(group) = group else {
             let auto = &automatic[index - groups.len()];
             panel = panel.child(text(
@@ -440,7 +431,7 @@ impl Dashboard {
                     c.ink,
                 ));
             }
-            return self.group_rules(panel, policy, &bindings, scope, c, cx);
+            return self.group_rules(panel, policy, scope, c, cx);
         };
         let selected = group.selected.map(usize::from);
         let current = selected
@@ -501,7 +492,6 @@ impl Dashboard {
             return self.group_rules(
                 panel.child(subtitle("此组内没有匹配的节点", c)),
                 policy,
-                &bindings,
                 scope,
                 c,
                 cx,
@@ -529,19 +519,35 @@ impl Dashboard {
                 )
             })));
         }
-        self.group_rules(panel, policy, &bindings, scope, c, cx)
+        self.group_rules(panel, policy, scope, c, cx)
+    }
+
+    pub(super) fn subscription_rules(&self, policy: &ClashState, c: Colors, cx: &mut Ui) -> Div {
+        let panel = card(c).flex_1().min_h_0().p(px(14.)).gap(px(8.)).child(
+            row()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(12.))
+                .child(title("订阅内置规则", 16., c.ink))
+                .child(subtitle(
+                    "只读预览。规则模式下先检查出口路由规则，未命中再按下列顺序匹配。",
+                    c,
+                )),
+        );
+        self.group_rules(panel, policy, "", c, cx)
     }
 
     fn group_rules(
         &self,
         mut panel: Div,
         policy: &ClashState,
-        bindings: &[ClashRoute],
         name: &str,
         c: Colors,
         cx: &mut Ui,
     ) -> Div {
-        if policy.mode != ClashMode::Rule && !matches!(self.page, Page::Details(_)) {
+        if (self.page == Page::Egress && self.egress.tab != egress::Tab::Builtin)
+            || (policy.mode != ClashMode::Rule && self.page != Page::Egress)
+        {
             return panel;
         }
         let Some(catalog) = &policy.catalog else {
@@ -550,7 +556,8 @@ impl Dashboard {
                 c,
             ));
         };
-        const ROWS: usize = 4;
+        let builtin = self.page == Page::Egress;
+        let page_size = if builtin { 10 } else { 4 };
         let all = self.clash.all_rules || name.is_empty();
         let sources = (!all).then(|| selected_parents(policy, name));
         let search = self.clash_filters.as_ref().map(|v| &v[1]);
@@ -558,9 +565,9 @@ impl Dashboard {
             .map(|f| f.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
         let mut total = 0;
-        let hits = bindings
+        let hits = catalog
+            .routes
             .iter()
-            .chain(&catalog.routes)
             .filter(|r| {
                 if sources
                     .as_ref()
@@ -575,7 +582,7 @@ impl Dashboard {
                     || r.target.to_lowercase().contains(&query)
             })
             .collect::<Vec<_>>();
-        let pages = hits.len().div_ceil(ROWS);
+        let pages = hits.len().div_ceil(page_size);
         let page = self.clash.rule_page.min(pages.saturating_sub(1));
         let mut bar = row()
             .flex_wrap()
@@ -610,34 +617,12 @@ impl Dashboard {
                     Style::Link,
                     move |s, _, _| {
                         s.clash.all_rules = !all;
-                        s.clash.rule_page = 0;
+                        s.clash.set_rule_page(0);
                     },
                 ))
             })
             .child(div().flex_1());
-        if let Page::Details(id) = self.page
-            && let Some(source) = self
-                .client
-                .view()
-                .profile(id)
-                .and_then(Profile::clash_source)
-            && !name.is_empty()
-        {
-            let key = ClashGroupKey::new(source, name);
-            bar = bar.child(btn(
-                cx,
-                c,
-                "bind-to-group",
-                "plus",
-                "添加到本组",
-                Style::Normal,
-                move |s, w, cx| {
-                    s.go(Page::Rule(id), w, cx);
-                    s.rule_kind = RuleKind::ClashGroup(key);
-                },
-            ));
-        }
-        if (total > ROWS || !query.is_empty())
+        if (builtin || total > page_size || !query.is_empty())
             && let Some(f) = search
         {
             bar = bar.child(
@@ -658,7 +643,7 @@ impl Dashboard {
                 "chevron-left",
                 "上一页",
                 Style::Link,
-                move |s, _, _| s.clash.rule_page = page - 1,
+                move |s, _, _| s.clash.set_rule_page(page - 1),
             ));
         }
         if pages > 1 {
@@ -672,10 +657,10 @@ impl Dashboard {
                 "chevron-right",
                 "下一页",
                 Style::Link,
-                move |s, _, _| s.clash.rule_page = page + 1,
+                move |s, _, _| s.clash.set_rule_page(page + 1),
             ));
         }
-        panel = panel.child(line(c)).child(bar);
+        panel = panel.child(line(c)).child(bar.flex_none());
         if hits.is_empty() {
             panel = panel.child(subtitle(
                 if all || !query.is_empty() {
@@ -689,20 +674,18 @@ impl Dashboard {
         let editing = matches!(self.page, Page::Edit(_));
         let rows = hits
             .into_iter()
-            .skip(page * ROWS)
-            .take(ROWS)
+            .skip(page * page_size)
+            .take(page_size)
             .enumerate()
             .map(|(slot, r)| {
                 let mut label = rule_text(&r.hit);
-                if r.hit.index == 0 && r.hit.text.starts_with("BIND,") {
-                    label.push_str("  →  ");
-                    label.push_str(&r.target);
-                }
                 if !all && r.target != name {
                     label.push_str("  ·  经上级策略组");
                 }
                 let line = text(label, 12.5, c.ink).font_family(mono_font()).min_w_0();
-                let rule = row().child(line.flex_1());
+                let rule = row()
+                    .when(builtin, |r| r.flex_none().min_h(px(32.)))
+                    .child(line.flex_1());
                 let switch = policy
                     .groups
                     .iter()
@@ -758,7 +741,23 @@ impl Dashboard {
                     rule.child(subtitle(note, c).flex_none())
                 }
             });
-        panel.children(rows).when(catalog.truncated, |p| {
+        let panel = if builtin {
+            let scroll = div().id("clash-builtin-scroll");
+            #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+            let scroll = gpui_kit::test::TestSupportExt::test_support(scroll);
+            panel.child(
+                scroll
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.clash.rule_scroll)
+                    .child(col().flex_none().w_full().gap(px(6.)).children(rows)),
+            )
+        } else {
+            panel.children(rows)
+        };
+        panel.when(catalog.truncated, |p| {
             p.child(subtitle(
                 "规则较多，仅展示部分条目。内核仍按完整配置分流。",
                 c,

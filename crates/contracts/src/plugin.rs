@@ -53,7 +53,16 @@ pub struct PluginBuild {
 }
 
 impl Protocol {
-    /// Protocols offered for user-created profiles. Fixtures never appear here.
+    /// Enterprise VPNs offered in the connection matrix.
+    pub const MATRIX_SUPPORTED: &'static [Self] = &[
+        Self::ATrust,
+        Self::EasyConnect,
+        Self::FortiClient,
+        Self::AnyConnect,
+        Self::Tailscale,
+        Self::PagaGateway,
+    ];
+    /// Installed plugins, including the separate traffic egress.
     pub const SUPPORTED: &'static [Self] = &[
         Self::ATrust,
         Self::EasyConnect,
@@ -134,7 +143,8 @@ impl PluginSpec {
     }
 
     pub fn accepts_route(self, route: &Resource) -> bool {
-        route.manual()
+        self.id != Protocol::Mihomo.plugin().id
+            && route.manual()
             && (self.ipv6_tcp || !matches!(route.pattern, crate::Pattern::Network6(_)))
             && if route.dns_only() {
                 self.capabilities.manual_domain

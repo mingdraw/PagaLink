@@ -142,6 +142,19 @@ impl ksni::Tray for Indicator {
                 Some(Command::ToggleSocks(id, self.state.version)),
             ));
         }
+        items.push(Self::item(&self.state.egress_title(), page(Page::Egress)));
+        if let Some(exit) = &self.state.egress
+            && let Some((_, action)) = exit.action(self.state.version)
+        {
+            items.push(Self::item(
+                if exit.phase.active() {
+                    "停用出口"
+                } else {
+                    "启用出口"
+                },
+                Some(action),
+            ));
+        }
         if self.state.conflicts > 0 {
             items.push(Self::item(
                 &format!("处理 {} 项路由冲突", self.state.conflicts),
@@ -193,8 +206,8 @@ impl ksni::Tray for Indicator {
                 .iter()
                 .any(|vpn| vpn.phase.active() && vpn.phase != Phase::Stopping);
             items.push(Self::item(
-                "断开全部连接",
-                can_stop.then_some(Command::StopAll),
+                "断开全部企业 VPN",
+                can_stop.then_some(Command::StopMatrix),
             ));
         }
         items.extend([

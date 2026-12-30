@@ -13,6 +13,7 @@ enum Filter {
     #[default]
     All,
     Vpn,
+    Egress,
     Direct,
     Miss,
     Failed,
@@ -41,6 +42,7 @@ fn accepts(e: &Connection, filter: Filter, query: &str) -> bool {
     let matches_filter = match filter {
         Filter::All => true,
         Filter::Vpn => matches!(e.path.route, Route::Vpn { .. }),
+        Filter::Egress => matches!(e.path.route, Route::Egress { .. }),
         Filter::Direct => {
             matches!(e.path.route, Route::Original | Route::Local)
                 || trace.is_some_and(|t| matches!(t.exit, ClashExit::Direct))
@@ -54,6 +56,8 @@ fn accepts(e: &Connection, filter: Filter, query: &str) -> bool {
     matches_filter && query.split_whitespace().all(|term| {
         let has = |s: &str| s.to_lowercase().contains(term);
         has(&e.target) || has(e.transport.label())
+            || matches!(&e.path.route, Route::Egress { alias, rule_index }
+                if has(alias) || has("流量出口 剩余流量出口 Clash Mihomo") || rule_index.is_some_and(|i| has(&format!("#{i}"))))
             || matches!(&e.path.route, Route::Vpn { alias, protocol, pattern, .. }
                 if has(alias) || has(protocol.label()) || pattern.as_ref().is_some_and(|p| pattern_contains(p,term)))
             || trace.is_some_and(|t| {
@@ -77,7 +81,19 @@ fn route_labels(e: &Connection) -> (String, String) {
         protocol,
     } = &e.path.route
     else {
-        let (a, b) = match e.path.route {
+        let (a, b) = match &e.path.route {
+            Route::Egress { alias, rule_index } => {
+                let label = format!("流量出口 · {alias}");
+                let detail =
+                    rule_index.map_or_else(|| "订阅分流".into(), |i| format!("出口规则 #{i}"));
+                return match &e.path.clash {
+                    Some(t) => {
+                        let (chain, rule) = trace_labels(t);
+                        (format!("{label} · {chain}"), format!("{detail} · {rule}"))
+                    }
+                    None => (label, detail),
+                };
+            }
             Route::Original => ("未命中 VPN", "原出口直连"),
             Route::Local => ("局域网例外", "本地接口直连"),
             Route::Unmatched => ("未命中 VPN", "当前入口禁止回退"),
@@ -105,6 +121,11 @@ fn route_labels(e: &Connection) -> (String, String) {
         };
         return (origin, detail);
     };
+    let (chain, rule) = trace_labels(t);
+    (format!("{alias} · {chain}"), rule)
+}
+
+fn trace_labels(t: &pagalink_contracts::wire::ClashTrace) -> (String, String) {
     let rule = t
         .rule
         .as_ref()
@@ -127,11 +148,11 @@ fn route_labels(e: &Connection) -> (String, String) {
         .chain([exit])
         .collect::<Vec<_>>()
         .join(" → ");
-    (format!("{alias} · {chain}"), rule)
+    (chain, rule)
 }
 
 pub(super) fn recent_unmanaged(e: &Connection, c: Colors) -> Option<String> {
-    if matches!(e.path.route, Route::Vpn { .. }) {
+    if matches!(e.path.route, Route::Vpn { .. } | Route::Egress { .. }) {
         return None;
     }
     let (route, path) = route_labels(e);
@@ -261,6 +282,10 @@ fn item(e: &Connection, expanded: bool, latest: u64, c: Colors, cx: &mut Ui) -> 
                 c,
             ));
         }
+        if let Route::Egress { alias, rule_index } = &e.path.route {
+            let kind = rule_index.map_or_else(|| "订阅分流".into(), |i| format!("出口规则 #{i}"));
+            info = info.child(subtitle(format!("流量出口  ·  {alias}  ·  {kind}"), c));
+        }
         if let Err(fault) = e.result {
             info = info.child(text(fault.to_string(), 13., tint));
         }
@@ -340,6 +365,7 @@ impl Dashboard {
             &[
                 (Filter::All, "log-all", "全部"),
                 (Filter::Vpn, "log-vpn", "经 VPN"),
+                (Filter::Egress, "log-egress", "出口"),
                 (Filter::Direct, "log-direct", "直连"),
                 (Filter::Miss, "log-miss", "未命中"),
                 (Filter::Failed, "log-failed", "异常"),
@@ -434,11 +460,9 @@ pub(super) fn seed(engine: &pagalink_core::Engine) {
             result,
         );
     };
-    let proxy = || Route::Vpn {
+    let proxy = || Route::Egress {
         alias: "日常网络".into(),
-        protocol: Protocol::Mihomo,
-        source: Source::Automatic,
-        pattern: None,
+        rule_index: None,
     };
     let trace = |index, text: &str, groups: Vec<String>, exit| {
         Some(Arc::new(ClashTrace {

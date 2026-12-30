@@ -53,7 +53,7 @@ func encode(value any, out unsafe.Pointer, capacity C.int) C.int {
 // never partially alters live policy or enables a default direct outbound.
 //
 //export PLApply
-func PLApply(data unsafe.Pointer, length C.int, replay C.int, save C.archiveCallback, destination unsafe.Pointer, preview C.int, choices *C.char, home *C.char, out unsafe.Pointer, capacity C.int) (result C.int) {
+func PLApply(data unsafe.Pointer, length C.int, replay C.int, save C.archiveCallback, destination unsafe.Pointer, preview, legacyCapture C.int, choices *C.char, home *C.char, out unsafe.Pointer, capacity C.int) (result C.int) {
 	// Only errors before publish are recoverable. A failure across the
 	// commit boundary must stop the session, never resume a stale snapshot.
 	defer func() {
@@ -68,7 +68,7 @@ func PLApply(data unsafe.Pointer, length C.int, replay C.int, save C.archiveCall
 	if choices != nil && json.Unmarshal([]byte(C.GoString(choices)), &saved) != nil {
 		return -1
 	}
-	archive := &sourceArchive{replay: replay != 0}
+	archive := &sourceArchive{replay: replay != 0, omitCapture: legacyCapture == 0}
 	p, err := compileArchive(ctx, C.GoBytes(data, length), saved, archive)
 	if errors.Is(err, choiceMissing) {
 		return -4

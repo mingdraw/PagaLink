@@ -1033,6 +1033,48 @@ async fn clash_cache_is_bounded_scoped_and_requires_ipc30() {
     assert!(matches!(reader.finish(Uuid::new_v4()), Err(Fault::Stale)));
 }
 
+#[test]
+fn one_flow_egress_requires_both_ipc32_clash_offers() {
+    let offer = IpcOffer::MIHOMO;
+    let open = Message::OpenEgress {
+        flow: 1,
+        revision: 1,
+        target: Target::new("site.test", 443).unwrap(),
+        transport: crate::Transport::Udp,
+        policy: ClashOverride {
+            action: ClashAction::Group("Video".into()),
+            rule_index: 1,
+            label: "EGRESS,DOMAIN,site.test".into(),
+        },
+    };
+    for old in [
+        IpcOffer { max: 31, ..offer },
+        IpcOffer {
+            supported: offer.supported & !CLASH_EGRESS,
+            ..offer
+        },
+    ] {
+        let ipc = offer.negotiate(old).unwrap().session(session());
+        assert!(!ipc.clash_egress());
+        assert_eq!(ipc.permits(&open), Err(Fault::PluginVersion));
+    }
+    assert!(
+        offer
+            .negotiate(offer)
+            .unwrap()
+            .session(session())
+            .permits(&open)
+            .is_ok()
+    );
+    assert!(
+        !IpcOffer::CURRENT
+            .negotiate(IpcOffer::CURRENT)
+            .unwrap()
+            .session(session())
+            .clash_egress()
+    );
+}
+
 #[tokio::test]
 async fn udp_requires_both_offers_ipc31_and_an_exact_compatible_binding() {
     use crate::{Channel, Pattern, Transport};

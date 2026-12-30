@@ -201,40 +201,50 @@ impl Dashboard {
         let old = id.and_then(|id| v.profile(id));
         let same_identity = self.same_idle_identity(old, cx);
         // Wrap whole groups so a narrow editor never leaves one long label alone.
-        let radios =
-            row()
-                .w_full()
-                .gap(px(8.))
-                .flex_wrap()
-                .children(Protocol::SUPPORTED.chunks(4).map(|group| {
-                    row()
-                        .flex_1()
-                        .min_w(px(if group.len() == 4 { 485. } else { 392. }))
-                        .gap(px(8.))
-                        .children(group.iter().map(|&p| {
-                            btn(
-                                cx,
-                                c,
-                                p.label(),
-                                Glyph::Vpn(p),
-                                p.label(),
-                                Style::Protocol(p == self.protocol),
-                                move |s, w, cx| s.select_protocol(p, w, cx),
-                            )
-                        }))
-                }));
+        let radios = row().w_full().gap(px(8.)).flex_wrap().children(
+            Protocol::MATRIX_SUPPORTED.chunks(3).map(|group| {
+                row()
+                    .flex_1()
+                    .min_w(px(400.))
+                    .gap(px(8.))
+                    .children(group.iter().map(|&p| {
+                        btn(
+                            cx,
+                            c,
+                            p.label(),
+                            Glyph::Vpn(p),
+                            p.label(),
+                            Style::Protocol(p == self.protocol),
+                            move |s, w, cx| s.select_protocol(p, w, cx),
+                        )
+                    }))
+            }),
+        );
         let capabilities = self.protocol.plugin().capabilities;
         let viewport_h = f32::from(window.viewport_size().height);
         let compact = (520.0..660.0).contains(&viewport_h);
         let mut form = card(c)
             .when(compact, |form| form.gap(px(7.)).py(px(10.)).px(px(14.)))
-            .child(self.input("VPN 名称", &self.fields[0], c).w_full())
             .child(
-                col()
-                    .gap(px(5.))
-                    .child(title("VPN 类型", 12.5, c.ink))
-                    .child(radios),
+                self.input(
+                    if self.protocol.is_egress() {
+                        "订阅名称"
+                    } else {
+                        "VPN 名称"
+                    },
+                    &self.fields[0],
+                    c,
+                )
+                .w_full(),
             )
+            .when(!self.protocol.is_egress(), |form| {
+                form.child(
+                    col()
+                        .gap(px(5.))
+                        .child(title("VPN 类型", 12.5, c.ink))
+                        .child(radios),
+                )
+            })
             .child(self.protocol_fields(c, cx))
             .when(self.protocol != Protocol::Mihomo, |form| {
                 form.child(line(c))
@@ -250,7 +260,7 @@ impl Dashboard {
         } else if !same_identity {
             form = form.child(text(
                 if self.protocol == Protocol::Mihomo {
-                    "更换订阅会清除原登录信息并停用固定映射。请核对订阅来源和路由归属。"
+                    "更换订阅链接后，请核对默认代理组和自定义分组映射。未映射的规则会拒绝连接。"
                 } else {
                     "更换连接类型、服务或身份会清除原登录信息，停用固定映射和空闲保活。保存后可重新指定保活目标。"
                 },
@@ -278,12 +288,17 @@ impl Dashboard {
                 c.warn,
             ));
         }
-        let back = id.map_or(Page::Home, Page::Details);
+        let back = if self.protocol.is_egress() {
+            Page::Egress
+        } else {
+            id.map_or(Page::Home, Page::Details)
+        };
         let connecting = self.protocol == Protocol::Mihomo && self.login_profile.is_some();
         let label = match (self.review_identity.is_some(), connecting) {
             (true, true) => "确认归属并连接",
             (true, false) => "确认保留归属并保存",
             (false, true) => "保存并连接",
+            (false, false) if self.protocol.is_egress() => "保存订阅",
             (false, false) => "保存连接",
         };
         let can_save = self.protocol != Protocol::Mihomo
@@ -311,7 +326,9 @@ impl Dashboard {
                     .gap(px(if compact { 1. } else { 2. }))
                     .child(
                         title(
-                            if id.is_some() {
+                            if self.protocol.is_egress() {
+                                if id.is_some() { "编辑出口订阅" } else { "添加出口订阅" }
+                            } else if id.is_some() {
                                 "编辑连接"
                             } else {
                                 "添加 VPN"
@@ -332,7 +349,7 @@ impl Dashboard {
                                 } else if old.is_some_and(|p| matches!(p.options, ConnectionOptions::Mihomo { .. }) && v.saved.contains(&p.id)) {
                                     "连接时直接使用缓存的节点和规则。可在这里切换节点，或重新拉取订阅。"
                                 } else {
-                                    "先拉取订阅，再确认分流规则和节点，最后保存连接。请只使用可信订阅。"
+                                    "请先拉取可信的 Clash 订阅，确认分流规则和节点后保存。"
                                 }
                             } else if id.is_some_and(|id| v.phase(id).active()) {
                                 "仅修改空闲保活可保持连接。修改其他资料会先断开当前会话。"
@@ -419,7 +436,7 @@ impl Dashboard {
                 return Ok(());
             }
             let (Some(draft), Some(preview)) = (&draft, &self.clash_preview) else {
-                self.error = Some("请先成功拉取订阅并确认分流和节点，再保存连接。".into());
+                self.error = Some("请先成功拉取订阅并确认分流和节点，再保存订阅。".into());
                 return Ok(());
             };
             if preview.version != view.version {
@@ -529,36 +546,25 @@ impl Dashboard {
             if !same_identity && self.review_identity.as_ref() != Some(&profile) {
                 let count = config.rules.iter().filter(|r| r.profile == id).count();
                 if count > 0 {
-                    let group_note = if config
-                        .rules
-                        .iter()
-                        .any(|r| r.profile == id && matches!(r.kind, RuleKind::ClashGroup(_)))
-                    {
-                        if profile.protocol == Protocol::Mihomo {
-                            "更换配置来源后，请为手动绑定重新选择策略组。未重新选择时，规则模式会拒绝匹配的连接。"
-                        } else {
-                            "切换 VPN 类型后，Clash 策略组绑定将移除。"
-                        }
-                    } else {
-                        ""
-                    };
                     self.review_identity = Some(profile);
                     self.error = Some(format!(
-                        "此 VPN 有 {count} 条路由规则。保存后，普通域名或 IP 绑定和已确认归属将指向新身份，原有首选和旧版补充路由会移除。{group_note}请核对后再保存。"
+                        "此 VPN 有 {count} 条路由规则。保存后，普通域名或 IP 绑定和已确认归属将指向新身份，原有首选和旧版补充路由会移除。请核对后再保存。"
                     ));
                     return Ok(());
                 }
             }
-            if p.protocol == Protocol::Mihomo && profile.protocol != Protocol::Mihomo {
-                config
-                    .rules
-                    .retain(|r| r.profile != id || !matches!(r.kind, RuleKind::ClashGroup(_)));
+            if p.protocol.is_egress() != profile.protocol.is_egress() {
+                return Err(Fault::InvalidProfile);
             }
             *p = profile;
         } else {
             config.profiles.push(profile);
         }
         if let Some(draft) = draft {
+            config.egress.reconcile(&config.profiles);
+            if view.active_egress().is_none() {
+                config.egress.selected = Some(id);
+            }
             Router::validate(&config)?;
             if self.pending.is_none() {
                 if self.login_profile.is_some() {
@@ -573,7 +579,7 @@ impl Dashboard {
                         draft,
                     },
                 ))?;
-                self.pending = Some((view.version, Page::Details(id)));
+                self.pending = Some((view.version, Page::Egress));
             }
         } else {
             self.save_at(view.version, config, Page::Details(id));
@@ -778,19 +784,20 @@ impl Dashboard {
     }
     pub(super) fn delete(&self, id: Uuid, v: &View, c: Colors, cx: &mut Ui) -> Div {
         let name = v.profile(id).map_or("", |p| &p.alias);
+        let exit = v.profile(id).is_some_and(|p| p.protocol.is_egress());
         components::sheet_frame(
-            "删除连接",
+            if exit { "删除出口订阅" } else { "删除连接" },
             format!("确认删除「{name}」？"),
             c.bad,
             c,
             col()
                 .child(text(
-                    "将断开此 VPN，移除相关路由、TCP 映射和保存的登录凭据。其他 VPN 保持运行。",
+                    if exit { "将删除此订阅、缓存和策略组映射。跨订阅出口规则、自定义分组和企业 VPN 会保留。" } else { "将断开此 VPN，移除相关路由、TCP 映射和保存的登录凭据。其他 VPN 保持运行。" },
                     14.,
                     c.ink,
                 ))
                 .child(
-                    cancel_row(cx, c, "cancel-delete", Page::Details(id)).child(btn(
+                    cancel_row(cx, c, "cancel-delete", if exit { Page::Egress } else { Page::Details(id) }).child(btn(
                         cx,
                         c,
                         "delete",
@@ -805,7 +812,7 @@ impl Dashboard {
                             config.entries.retain(|e| e.kind.profile() != Some(id));
                             config.rules.retain(|r| r.profile != id);
                             s.selected.remove(&id);
-                            s.save(config, Page::Home);
+                            s.save(config, if exit { Page::Egress } else { Page::Home });
                         },
                     )),
                 ),
@@ -848,10 +855,10 @@ impl Dashboard {
             col()
                 .gap(px(6.))
                 .child(row().flex_wrap().gap(px(6.)).child(back_chip).when(
-                    v.config.profiles.len() > 1,
+                    v.matrix_profiles().nth(1).is_some(),
                     |r| {
                         r.child(div().w(px(1.)).h(px(12.)).bg(rgb(c.line)))
-                            .children(v.config.profiles.iter().map(|item| {
+                            .children(v.matrix_profiles().map(|item| {
                                 let pid = item.id;
                                 let active = pid == id;
                                 let p_phase = v.phase(pid);
@@ -1014,52 +1021,11 @@ impl Dashboard {
                 );
         }
         status = status.child(state_line).child(line(c));
-        let can_inspect = p.protocol != Protocol::Mihomo
-            && p.gateway_probe() != GatewayProbe::None
-            && !phase.active();
+        let can_inspect = p.gateway_probe() != GatewayProbe::None && !phase.active();
         if !can_inspect {
             self.login_check = None;
         }
-        if p.protocol == Protocol::Mihomo {
-            let saved = if v.saved.contains(&id) {
-                "订阅链接已加密保存"
-            } else {
-                "请编辑连接并填写订阅链接"
-            };
-            let info = match state {
-                Some(s) if s.phase == Phase::Ready => format!("{saved}  ·  {}", View::attempt(s)),
-                _ => saved.to_owned(),
-            };
-            status = status.child(
-                row()
-                    .child(subtitle(info, c).flex_1().min_w_0().truncate())
-                    .when_some(
-                        state.filter(|s| s.phase == Phase::Ready).map(|s| s.id),
-                        |r, session| {
-                            r.child(btn(
-                                cx,
-                                c,
-                                "refresh",
-                                "refresh-cw",
-                                "更新订阅",
-                                Style::Normal,
-                                move |s, _, _| s.send(Action::Refresh(session)),
-                            ))
-                        },
-                    )
-                    .when(!phase.active() && v.saved.contains(&id), |r| {
-                        r.child(btn(
-                            cx,
-                            c,
-                            "edit-clash-policy",
-                            "pencil",
-                            "编辑分流",
-                            Style::Normal,
-                            move |s, w, cx| s.go(Page::Edit(Some(id)), w, cx),
-                        ))
-                    }),
-            );
-        } else if !p.protocol.is_demo() {
+        if !p.protocol.is_demo() {
             let mut identity = row()
                 .child(subtitle(connection::identity_label(p.protocol), c).flex_none())
                 .child(
@@ -1145,9 +1111,7 @@ impl Dashboard {
             && s.challenge.is_none()
             && approval.is_none()
         {
-            if p.protocol != Protocol::Mihomo {
-                status = status.child(subtitle(View::attempt(s), c));
-            }
+            status = status.child(subtitle(View::attempt(s), c));
             if s.phase == Phase::Ready
                 && let Some(retry) = s.derp_retry
             {
@@ -1214,7 +1178,7 @@ impl Dashboard {
         } else if !p.node_certificates.is_empty() {
             status = status.child(self.saved_nodes(p, v, c, cx));
         }
-        if p.protocol != Protocol::Mihomo && v.can_connect(id) && !phase.active() {
+        if v.can_connect(id) && !phase.active() {
             status = status.child(
                 row()
                     .child(icon("key-round", 16., c.sub))
@@ -1328,16 +1292,6 @@ impl Dashboard {
         if self.login_check.is_some() {
             panel = panel.child(self.methods_panel(p, v, c, cx));
         }
-        if !phase.active() && p.protocol == Protocol::Mihomo && v.saved.contains(&id) {
-            panel = panel.child(self.saved_clash_panel(v, p, c, cx));
-        } else {
-            self.clash_preview = None;
-        }
-        if let Some(s) = state.filter(|s| s.phase == Phase::Ready)
-            && let (Some(policy), Some(snapshot)) = (&s.clash, &s.snapshot)
-        {
-            panel = panel.child(self.clash_panel(Some((s.id, snapshot.revision)), policy, c, cx));
-        }
         let mut grants = card(c);
         let mut top = row()
             .flex_wrap()
@@ -1391,7 +1345,6 @@ impl Dashboard {
                 }
             }
             let (source, last) = match p.protocol {
-                Protocol::Mihomo => ("分流入口", "最近检查"),
                 Protocol::Tailscale => ("网络路由", "最近同步"),
                 Protocol::PagaGateway => ("验证目标", "最近检查"),
                 _ => ("网关", "最近同步"),
@@ -1405,17 +1358,15 @@ impl Dashboard {
                     c.blue,
                     c.tint,
                 ))
-                .when(p.protocol != Protocol::Mihomo, |row| {
-                    row.child(btn(
-                        cx,
-                        c,
-                        "refresh",
-                        "refresh-cw",
-                        "刷新",
-                        Style::Normal,
-                        move |s, _, _| s.send(Action::Refresh(key)),
-                    ))
-                });
+                .child(btn(
+                    cx,
+                    c,
+                    "refresh",
+                    "refresh-cw",
+                    "刷新",
+                    Style::Normal,
+                    move |s, _, _| s.send(Action::Refresh(key)),
+                ));
         }
         grants = grants.child(top.child(btn(
             cx,
@@ -1458,7 +1409,6 @@ impl Dashboard {
                     .iter()
                     .any(|r| r.profile == id && r.kind.is_explicit() && !r.pattern.is_ip());
             let hint: SharedString = match p.protocol {
-                Protocol::Mihomo => "规则模式优先匹配手动绑定，再按配置顺序分流。可在「路由诊断」查看实际出口。".into(),
                 Protocol::Tailscale if !has_published => "暂未获取到可用节点。请在控制服务中确认设备授权和访问策略。".into(),
                 Protocol::Tailscale => "节点地址和可用名称来自当前网络。实际访问受对端状态和访问策略限制。".into(),
                 Protocol::PagaGateway => "连接时已验证目标。刷新仅检查中转服务，实际访问由远端 Client 逐次授权。可通过域名或 IP 绑定、TCP 映射添加其他目标。".into(),
@@ -1510,9 +1460,6 @@ impl Dashboard {
                         r.ports()
                     };
                     let (channel, tint) = match r.channel {
-                        Channel::GatewayRoute if p.protocol == Protocol::Mihomo => {
-                            ("Clash 分流", c.blue)
-                        }
                         Channel::NativeTcp if p.protocol == Protocol::PagaGateway => {
                             ("验证目标", c.blue)
                         }
@@ -1570,14 +1517,13 @@ impl Dashboard {
             }
         } else {
             let hint = match &p.options {
-                ConnectionOptions::Mihomo { .. } => "连接后显示实际接管的域名和网段。",
                 ConnectionOptions::Tailnet { .. } => {
                     "连接后将显示控制服务提供的节点地址、可用名称和已接收的子网路由。"
                 }
                 ConnectionOptions::Relay { .. } => {
                     "连接时会通过中转验证指定的 TCP 目标。可提前添加其他获准目标的路由或映射。"
                 }
-                ConnectionOptions::Standard => "连接后自动获取网关下发的地址、端口和域名规则。",
+                _ => "连接后自动获取网关下发的地址、端口和域名规则。",
             };
             grants = grants.child(subtitle(hint, c));
         }

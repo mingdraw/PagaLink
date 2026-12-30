@@ -7,6 +7,22 @@ $exe = Join-Path $dir 'pagalink-network-service.exe'
 $bin = '"' + $exe + '" serve'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $files = @('pagalink-network-service.exe','client.json','wintun.dll','Wintun-LICENSE.txt')
+function New-ServiceControlStartInfo([string]$arguments) {
+    # sc.exe is a separate console process. Only pass the fixed commands below.
+    $start = [Diagnostics.ProcessStartInfo]::new($sc, $arguments)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    return $start
+}
+function Invoke-ServiceControl([string]$arguments) {
+    $process = [Diagnostics.Process]::Start((New-ServiceControlStartInfo $arguments))
+    try {
+        $process.WaitForExit()
+        return $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
+}
 function Assert-SafePath([string]$path) {
     if (Test-Path -LiteralPath $path) {
         $item = Get-Item -LiteralPath $path -Force
@@ -62,8 +78,7 @@ foreach ($file in $files) { Assert-SafePath (Join-Path $dir $file) }
 if ($env:PAGALINK_ACTION -eq 'remove') {
     Stop-PagaLinkNetwork
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
-        & $sc delete $name
-        if ($LASTEXITCODE) { throw 'Cannot delete service' }
+        if (Invoke-ServiceControl "delete $name") { throw 'Cannot delete service' }
     }
     foreach ($file in $files) {
         $target = Join-Path $dir $file
@@ -138,15 +153,15 @@ try {
         if (!$previous) {
             New-Service -Name $name -BinaryPathName $bin -DisplayName 'PagaLink Network' -StartupType Automatic
         }
-        & $sc failure $name reset= 86400 actions= restart/5000/restart/15000/restart/60000
-        if ($LASTEXITCODE) { throw 'Cannot configure recovery' }
-        & $sc failureflag $name 1
-        if ($LASTEXITCODE) { throw 'Cannot enable recovery on service errors' }
+        if (Invoke-ServiceControl "failure $name reset= 86400 actions= restart/5000/restart/15000/restart/60000") {
+            throw 'Cannot configure recovery'
+        }
+        if (Invoke-ServiceControl "failureflag $name 1") { throw 'Cannot enable recovery on service errors' }
         Start-Service -Name $name
     } catch {
         Stop-PagaLinkNetwork
         if (!$previous -and (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
-            & $sc delete $name
+            [void](Invoke-ServiceControl "delete $name")
         }
         foreach ($file in $files) {
             $old = Join-Path $backup $file

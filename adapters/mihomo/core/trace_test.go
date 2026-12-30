@@ -211,7 +211,10 @@ rules:
 	bound("Skip", "", rejected, "Skip")
 	masked := label("https://group.example.test/private")
 	bound(masked, "", rejected, masked)
-	for _, name := range []string{"", "A", "DIRECT", "removed"} {
+	bound("DIRECT", "DIRECT", nil)
+	bound("REJECT", "", rejected)
+	bound("GLOBAL", "A", nil, "GLOBAL", "Main")
+	for _, name := range []string{"", "A", "removed"} {
 		bound(name, "", choiceMissing)
 	}
 	check(t, p, "app.site.test:443", "DIRECT")

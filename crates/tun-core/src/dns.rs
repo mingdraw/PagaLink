@@ -2,7 +2,8 @@
 //! the system resolver. The selected VPN resolves it when TCP is opened. No
 //! correlation by a real IP shared between two private networks is necessary.
 use pagalink_contracts::{
-    ConnectionOptions, EntryKind, Pattern, Phase, Protocol, RuleKind, Settings, Uuid, normalize,
+    ConnectionOptions, EgressAction, EntryKind, Pattern, Phase, Protocol, RuleKind, Settings,
+    Transport, Uuid, normalize,
 };
 use pagalink_core::{LocalNetworks, ProfileStatus};
 pub use pagalink_transport::egress::{Resolver, resolvers, virtual_ip};
@@ -19,8 +20,11 @@ pub use pagalink_tun_protocol::RESOLVER;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Policy {
+    /// Persisted user preference; the exit can only widen the current plan.
+    pub user_all: bool,
     pub all_traffic: bool,
     pub clash: bool,
+    pub(crate) check_tcp_drop: bool,
     exact: BTreeSet<String>,
     suffix: BTreeSet<String>,
     gateways: BTreeSet<String>,
@@ -39,7 +43,7 @@ impl Policy {
         local: &LocalNetworks,
     ) -> Self {
         let mut policy = Self {
-            all_traffic: settings.tunnel_all,
+            user_all: settings.tunnel_all,
             // A non-VPN port at an otherwise captured LAN address needs the
             // physical interface even when no Tailnet is currently active.
             local: local.clone(),
@@ -49,9 +53,15 @@ impl Policy {
             // The subscriber and Mihomo bind their own outbound sockets.
             // Never make a subscription URL a machine-wide bypass for another
             // VPN's hostname or IP, even if the TCP port also matches.
-            if p.protocol != Protocol::Mihomo
-                && let Ok(address) = p.endpoint()
-            {
+            if p.protocol.is_egress() {
+                // Even when connected to an older plugin, its capture hints
+                // are never enterprise routes or split DNS suffixes.
+                policy.clash |= sessions.get(&p.id).is_some_and(|s| {
+                    matches!(s.phase, Phase::Ready | Phase::Preparing) && s.clash.is_some()
+                });
+                continue;
+            }
+            if let Ok(address) = p.endpoint() {
                 policy.gateways.insert(address.host.clone());
                 if sessions.get(&p.id).is_some_and(|s| s.phase.active()) {
                     if let Ok(ip) = address.host.parse() {
@@ -75,12 +85,20 @@ impl Policy {
                 .filter(|s| matches!(s.phase, Phase::Ready | Phase::Preparing))
                 && let Some(snapshot) = &session.snapshot
             {
-                policy.clash |= p.protocol == Protocol::Mihomo && session.clash.is_some();
                 for resource in snapshot.resources.iter() {
                     policy.add_resource(p.protocol, &resource.pattern);
                 }
             }
         }
+        policy.all_traffic = policy.user_all || policy.clash;
+        // Only a local rule can be decided before the TCP handshake. This
+        // flag is an optimization; the engine always verifies the live policy.
+        policy.check_tcp_drop = policy.clash
+            && settings.egress.rules.iter().any(|rule| {
+                rule.enabled
+                    && rule.transport != Some(Transport::Udp)
+                    && rule.action == EgressAction::RejectDrop
+            });
         // Offline explicit ownership still denies a direct connection. A
         // preference alone never claims an IP; manual IP grants come from
         // the live session snapshot, including active fixed mappings.
@@ -609,6 +627,31 @@ mod tests {
         let offline = Policy::new(&cfg, &sessions, &LocalNetworks::default());
         assert!(offline.ranges.is_empty());
         assert_eq!(offline.domains(), "private.test");
+        let mut cfg = cfg;
+        cfg.profiles[1].protocol = Protocol::Mihomo;
+        let mut exit = status(b, "10.40.0.0/16");
+        exit.clash = Some(std::sync::Arc::new(pagalink_contracts::wire::ClashState {
+            mode: pagalink_contracts::wire::ClashMode::Rule,
+            rules: 1,
+            nodes: 1,
+            limited: false,
+            groups: vec![],
+            warning: None,
+            catalog: None,
+        }));
+        for preference in [false, true] {
+            cfg.tunnel_all = preference;
+            sessions.insert(b, exit.clone());
+            let active = Policy::new(&cfg, &sessions, &LocalNetworks::default());
+            assert!(active.clash && active.all_traffic && active.ranges.is_empty());
+            assert_eq!(active.user_all, preference);
+            assert_eq!(active.full_domains(), ".\nprivate.test");
+            assert!(!cfg.tunnel_enabled);
+            sessions.clear();
+            let stopped = Policy::new(&cfg, &sessions, &LocalNetworks::default());
+            assert_eq!(stopped.all_traffic, preference);
+            assert_eq!(stopped.full_domains(), "private.test");
+        }
     }
     #[test]
     fn scoped_upstreams_and_truncation_preserve_the_question() {

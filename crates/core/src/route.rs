@@ -57,7 +57,46 @@ pub struct Router {
     preferred: Box<[Rule]>,
     first_point: usize,
     manual: HashMap<Uuid, Vec<Resource>>,
-    clash_profiles: HashSet<Uuid>,
+    egress: EgressConfig,
+    sources: HashMap<Uuid, Uuid>,
+}
+
+/// A local decision, never a prediction of the node an automatic group will use.
+#[derive(Clone)]
+pub struct EgressMatch {
+    pub subscription: Uuid,
+    pub mode: wire::ClashMode,
+    pub rule: Option<EgressHit>,
+}
+
+#[derive(Clone)]
+pub struct EgressHit {
+    pub index: u32,
+    pub label: String,
+    pub action: Result<wire::ClashAction>,
+}
+
+impl std::fmt::Debug for EgressMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressMatch")
+            .field("mode", &self.mode)
+            .field("index", &self.rule.as_ref().map(|r| r.index))
+            .finish_non_exhaustive()
+    }
+}
+
+impl EgressMatch {
+    pub fn into_override(self) -> Result<Option<wire::ClashOverride>> {
+        self.rule
+            .map(|hit| {
+                Ok(wire::ClashOverride {
+                    rule_index: hit.index,
+                    label: hit.label,
+                    action: hit.action?,
+                })
+            })
+            .transpose()
+    }
 }
 impl Router {
     const LINEAR_LIMIT: usize = 16;
@@ -172,15 +211,8 @@ impl Router {
                 }
             }
             match rule.kind {
-                RuleKind::Explicit | RuleKind::ClashGroup(_) => {
-                    if matches!(rule.kind, RuleKind::ClashGroup(_))
-                        && (*protocol != Protocol::Mihomo
-                            || !rule
-                                .manual_resource()
-                                .is_some_and(|r| protocol.plugin().accepts_route(&r)))
-                    {
-                        return Err(Fault::InvalidTarget);
-                    }
+                RuleKind::ClashGroup(_) => return Err(Fault::InvalidProfile),
+                RuleKind::Explicit => {
                     if matches!(rule.pattern, Pattern::Range(_, _)) {
                         return Err(Fault::InvalidTarget);
                     }
@@ -241,6 +273,12 @@ impl Router {
     pub fn compile(config: &Settings) -> Result<Self> {
         let mut result = Self {
             manual: Self::check_settings(config)?,
+            egress: config.egress.clone(),
+            sources: config
+                .profiles
+                .iter()
+                .filter_map(|p| p.clash_source().map(|s| (p.id, s)))
+                .collect(),
             ..Self::default()
         };
         // A small preference-only list is already in lookup order.
@@ -257,12 +295,8 @@ impl Router {
         let mut choices = Vec::new();
         for rule in &config.rules {
             match rule.kind {
-                RuleKind::Explicit | RuleKind::ClashGroup(_) => {
-                    if matches!(rule.kind, RuleKind::ClashGroup(_)) {
-                        result.clash_profiles.insert(rule.profile);
-                    }
-                    result.explicit.push(rule.clone());
-                }
+                RuleKind::Explicit => result.explicit.push(rule.clone()),
+                RuleKind::ClashGroup(_) => return Err(Fault::InvalidProfile),
                 RuleKind::Confirmed => result.confirmed.push(rule.clone()),
                 RuleKind::Preferred { .. } => choices.push((point(&rule.pattern), rule)),
                 RuleKind::SupplementalBinding => {}
@@ -286,31 +320,67 @@ impl Router {
     pub(crate) fn manual_routes(&self, id: Uuid) -> &[Resource] {
         self.manual.get(&id).map_or(&[], Vec::as_slice)
     }
-    pub(crate) fn has_clash_bindings(&self, id: Uuid) -> bool {
-        self.clash_profiles.contains(&id)
+    pub(crate) fn egress_changed(&self, old: &Self, id: Uuid) -> bool {
+        self.egress.rules != old.egress.rules
+            || self.egress.subscriptions.get(&id) != old.egress.subscriptions.get(&id)
     }
-    // Even a dedicated mapping or a diagnostic first picks the VPN. Within
-    // that profile apply the same address/port ranking as the unified entry.
-    pub(crate) fn clash_binding(&self, id: Uuid, target: &Target) -> Option<wire::ClashBinding> {
-        if !self.has_clash_bindings(id) {
-            return None;
+
+    /// Keep the matching position even if its mapping was removed or expired.
+    pub fn explain_egress(
+        &self,
+        subscription: Uuid,
+        target: &Target,
+        transport: Transport,
+        state: &wire::ClashState,
+    ) -> EgressMatch {
+        let rule = (state.mode == wire::ClashMode::Rule)
+            .then(|| self.egress.first_match(target, transport))
+            .flatten()
+            .map(|(index, rule)| {
+                let resolve = |group| {
+                    let source = *self
+                        .sources
+                        .get(&subscription)
+                        .ok_or(Fault::InvalidProfile)?;
+                    let default = EgressSubscriptionPolicy::default();
+                    let policy = self
+                        .egress
+                        .subscriptions
+                        .get(&subscription)
+                        .unwrap_or(&default);
+                    policy
+                        .resolve(group, source, state)
+                        .map(|name| wire::ClashAction::Group(name.to_owned()))
+                };
+                let action = match rule.action {
+                    EgressAction::Direct => Ok(wire::ClashAction::Direct),
+                    EgressAction::Reject => Ok(wire::ClashAction::Reject),
+                    EgressAction::RejectDrop => Ok(wire::ClashAction::RejectDrop),
+                    EgressAction::DefaultProxy => resolve(None),
+                    EgressAction::Group(id) => resolve(Some(id)),
+                };
+                EgressHit {
+                    index,
+                    label: rule.label(),
+                    action,
+                }
+            });
+        EgressMatch {
+            subscription,
+            mode: state.mode,
+            rule,
         }
-        let ip = target.host.parse::<IpAddr>().ok();
-        let key = ip.map_or(Point::Name(&target.host), Point::Ip);
-        let rule = self.ranked_rules(Some(key), |r| {
-            r.profile == id
-                && r.kind.is_explicit()
-                && r.port.is_none_or(|port| port == target.port)
-                && r.pattern.matches_with_ip(&target.host, ip)
-        })?;
-        let RuleKind::ClashGroup(group) = rule.kind else {
-            return None;
-        };
-        Some(wire::ClashBinding {
-            group,
-            pattern: rule.pattern.clone(),
-            port: rule.port,
-        })
+    }
+
+    pub fn match_egress(
+        &self,
+        subscription: Uuid,
+        target: &Target,
+        transport: Transport,
+        state: &wire::ClashState,
+    ) -> Result<Option<wire::ClashOverride>> {
+        self.explain_egress(subscription, target, transport, state)
+            .into_override()
     }
     // A saved preference can only rank eligible VPNs. An explicit assignment
     // or confirmed ownership, on the other hand, already claims the target.
@@ -446,8 +516,8 @@ mod tests {
             .owner()
     }
     #[test]
-    fn mihomo_binding_follows_address_then_port_within_the_chosen_profile() {
-        let (mut cfg, id, other) = fixture();
+    fn egress_rules_are_ordered_and_do_not_grant_enterprise_routes() {
+        let (mut cfg, id, _) = fixture();
         let subscription = Uuid::new_v4();
         cfg.profiles[0] = Profile {
             id,
@@ -456,36 +526,76 @@ mod tests {
             options: ConnectionOptions::Mihomo { subscription },
             ..Profile::demo(false)
         };
-        let key = |name| wire::ClashGroupKey::new(subscription, name);
-        let bind = |pat, port, name| rule(id, pat, port, RuleKind::ClashGroup(key(name)));
-        cfg.rules = vec![
-            bind("*.example.test", Some(443), "Work"),
-            bind("app.example.test", None, "Media"),
-            bind("192.0.2.0/24", None, "Work"),
-            bind("192.0.2.0/24", Some(443), "Media"),
-            bind("192.0.2.12", None, "Single"),
+        let group = Uuid::new_v4();
+        cfg.egress.reconcile(&cfg.profiles);
+        cfg.egress.groups.push(EgressGroup {
+            id: group,
+            name: "Media".into(),
+        });
+        let entry = |pat, transport, action| EgressRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            matcher: EgressMatcher::parse(pat, false).unwrap(),
+            port: Some(443),
+            transport,
+            action,
+        };
+        cfg.egress.rules = vec![
+            entry("*.example.test", Some(Transport::Udp), EgressAction::Reject),
+            entry("app.example.test", None, EgressAction::Group(group)),
+            entry("app.example.test", None, EgressAction::Direct),
+            entry("2001:db8::/32", None, EgressAction::DefaultProxy),
         ];
+        let mut state = wire::ClashState {
+            mode: wire::ClashMode::Rule,
+            rules: 1,
+            nodes: 1,
+            limited: false,
+            groups: vec![],
+            warning: None,
+            catalog: None,
+        };
         let router = Router::compile(&cfg).unwrap();
-        for (host, port, group) in [
-            ("example.test", 443, None),
-            ("web.example.test", 80, None),
-            ("web.example.test", 443, Some("Work")),
-            ("app.example.test", 443, Some("Media")),
-            ("192.0.2.12", 443, Some("Single")),
-            ("192.0.2.13", 443, Some("Media")),
-            ("192.0.2.13", 80, Some("Work")),
-        ] {
-            let target = Target::new(host, port).unwrap();
-            assert!(router.clash_binding(other, &target).is_none());
-            assert_eq!(
-                router.clash_binding(id, &target).map(|b| b.group),
-                group.map(key)
-            );
-        }
-        cfg.rules.push(bind("192.0.2.0/24", Some(443), "Work"));
-        assert_eq!(Router::validate(&cfg), Err(Fault::RouteAmbiguous));
-        cfg.rules.pop();
-        cfg.rules[0].profile = other;
+        let target = Target::new("app.example.test", 443).unwrap();
+        assert_eq!(router.decide(None, &target).owner(), Err(Fault::NoRoute));
+        assert_eq!(
+            router
+                .match_egress(id, &target, Transport::Udp, &state)
+                .unwrap()
+                .unwrap()
+                .rule_index,
+            1
+        );
+        assert_eq!(
+            router
+                .match_egress(id, &target, Transport::Tcp, &state)
+                .err(),
+            Some(Fault::ClashGroupMissing)
+        );
+        let v6 = Target::new("2001:db8::1", 443).unwrap();
+        assert!(
+            matches!(router.match_egress(id, &v6, Transport::Tcp, &state).unwrap().unwrap().action, wire::ClashAction::Group(name) if name == "GLOBAL")
+        );
+        state.mode = wire::ClashMode::Global;
+        assert!(
+            router
+                .match_egress(id, &target, Transport::Udp, &state)
+                .unwrap()
+                .is_none()
+        );
+        cfg.rules
+            .push(rule(id, "app.example.test", None, RuleKind::Explicit));
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
+        cfg.rules.clear();
+        cfg.entries.push(Entry {
+            id: Uuid::new_v4(),
+            enabled: true,
+            port: 1080,
+            kind: EntryKind::Forward {
+                profile: id,
+                target,
+            },
+        });
         assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
     }
 
@@ -521,13 +631,10 @@ mod tests {
             ..Profile::demo(false)
         };
         cfg.rules.push(binding);
-        let router = Router::compile(&cfg).unwrap();
-        let grants = router.manual_routes(id);
-        assert_eq!(grants.len(), 2);
-        assert!(!grants[0].allows(&target));
-        assert!(grants[1].allows(&target));
-        assert_eq!(router.decide(None, &target).owner(), Err(Fault::NoRoute));
-        assert_eq!(decide(&cfg, "2001:db8:42::8", 8443), Ok(id));
+        // IPv6 goes through the exit matcher, never a fixed VPN mapping.
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
+        cfg.entries.clear();
+        assert_eq!(Router::validate(&cfg), Err(Fault::InvalidProfile));
     }
 
     #[test]

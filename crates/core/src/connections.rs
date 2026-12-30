@@ -21,6 +21,10 @@ pub use pagalink_contracts::Transport;
 
 #[derive(Clone, Default)]
 pub enum ConnectionRoute {
+    Egress {
+        alias: String,
+        rule_index: Option<u32>,
+    },
     Vpn {
         alias: String,
         protocol: Protocol,
@@ -58,7 +62,9 @@ pub struct Connection {
 impl DialPath {
     fn label_bytes(&self) -> usize {
         let vpn = match &self.route {
-            ConnectionRoute::Vpn { alias, .. } => alias.len(),
+            ConnectionRoute::Vpn { alias, .. } | ConnectionRoute::Egress { alias, .. } => {
+                alias.len()
+            }
             _ => 0,
         };
         let Some(trace) = &self.clash else { return vpn };

@@ -702,14 +702,108 @@ async fn preview_does_not_connect_and_saved_choices_follow_names_across_reorderi
     engine.shutdown().await;
 }
 
-fn group_binding(p: &Profile, pattern: &str, port: Option<u16>, group: &str) -> Rule {
-    Rule {
-        id: Uuid::new_v4(),
-        profile: p.id,
-        kind: RuleKind::ClashGroup(ClashGroupKey::new(p.clash_source().unwrap(), group)),
-        pattern: Pattern::parse(pattern).unwrap(),
-        port,
+fn exit_settings(
+    p: &Profile,
+    transport: Transport,
+    rules: &[(&str, Option<u16>, &str)],
+) -> Settings {
+    let mut settings = Settings {
+        profiles: vec![p.clone()],
+        ..Default::default()
+    };
+    settings.egress.reconcile(&settings.profiles);
+    for &(pattern, port, name) in rules {
+        let group = Uuid::new_v4();
+        settings.egress.groups.push(EgressGroup {
+            id: group,
+            name: name.into(),
+        });
+        settings
+            .egress
+            .subscriptions
+            .entry(p.id)
+            .or_default()
+            .group_map
+            .insert(group, ClashGroupKey::new(p.clash_source().unwrap(), name));
+        settings.egress.rules.push(EgressRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            matcher: EgressMatcher::parse(pattern, false).unwrap(),
+            port,
+            transport: Some(transport),
+            action: EgressAction::Group(group),
+        });
     }
+    settings
+}
+
+#[tokio::test]
+async fn ordered_exit_actions_override_only_matching_flows_and_keep_real_traces() {
+    let server = Endpoint::new().await;
+    let p = subscription(&server);
+    serve(server, config(proxy(b'A').await, proxy(b'B').await));
+    let mut settings = exit_settings(&p, Transport::Tcp, &[("app.site.test", Some(443), "Web")]);
+    let policy = settings.egress.subscriptions.get_mut(&p.id).unwrap();
+    policy.group_map.clear();
+    let engine = Engine::new(&settings)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
+    let id = connect(&engine, &p);
+    let rev = ready(&engine, id).await.snapshot.unwrap().revision;
+    let target = Target::new("app.site.test", 443).unwrap();
+    assert_eq!(
+        engine
+            .verify_path(None, id, rev, target.clone())
+            .await
+            .result,
+        Err(Fault::ClashGroupMissing)
+    );
+    assert_eq!(
+        engine.diagnose(None, &target).authorization,
+        Err(Fault::ClashGroupMissing)
+    );
+    settings.egress.rules[0].action = EgressAction::DefaultProxy;
+    engine.configure(&settings).unwrap();
+    let probe = engine.verify_path(None, id, rev, target.clone()).await;
+    assert!(probe.result.is_ok());
+    assert_eq!(probe.clash.unwrap().groups, ["Web"]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = Target::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let rule = &mut settings.egress.rules[0];
+    rule.matcher = EgressMatcher::parse("127.0.0.1", false).unwrap();
+    rule.port = Some(local.port);
+    rule.transport = None;
+    for (action, exit) in [
+        (EgressAction::Reject, ClashExit::Reject),
+        (EgressAction::RejectDrop, ClashExit::RejectDrop),
+        (EgressAction::Direct, ClashExit::Direct),
+    ] {
+        settings.egress.rules[0].action = action;
+        engine.configure(&settings).unwrap();
+        for transport in [Transport::Tcp, Transport::Udp] {
+            let probe = engine
+                .verify_path_for(None, id, rev, local.clone(), transport)
+                .await;
+            if action == EgressAction::Direct {
+                assert!(probe.result.is_ok(), "{:?}", probe.result);
+            } else {
+                assert_eq!(probe.result, Err(Fault::ClashRejected));
+            }
+            let trace = probe.clash.unwrap();
+            assert!(trace.exit == exit && trace.groups.is_empty());
+            let hit = trace.rule.as_ref().unwrap();
+            assert_eq!(hit.index, 1);
+            assert_eq!(hit.text, settings.egress.rules[0].label());
+        }
+    }
+    timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(engine.status(p.id).unwrap().id, id);
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -722,16 +816,18 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
         .replace("proxy-groups:", &format!("  - {{name: Six, type: socks5, server: 127.0.0.1, port: {port}}}\nproxy-groups:"))
         .replace("rules:", "  - {name: Video, type: select, proxies: [Beta, Web]}\n  - {name: IPv6, type: select, proxies: [Six]}\n  - {name: Deny, type: select, proxies: [REJECT]}\nrules:");
     let document = serve(server, doc.clone());
-    let mut settings = Settings {
-        profiles: vec![p.clone()],
-        rules: vec![
-            group_binding(&p, "*.site.test", None, "Deny"),
-            group_binding(&p, "app.site.test", Some(443), "Video"),
-            group_binding(&p, "2001:db8:3::/64", Some(8443), "IPv6"),
+    let mut settings = exit_settings(
+        &p,
+        Transport::Tcp,
+        &[
+            ("app.site.test", Some(443), "Video"),
+            ("*.site.test", None, "Deny"),
+            ("2001:db8:3::/64", Some(8443), "IPv6"),
         ],
-        ..Default::default()
-    };
-    let engine = engine(settings.profiles.clone(), settings.rules.clone());
+    );
+    let engine = Engine::new(&settings)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
     let id = connect(&engine, &p);
     let rev = ready(&engine, id).await.snapshot.unwrap().revision;
     let target = Target::new("app.site.test", 443).unwrap();
@@ -743,7 +839,7 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
     assert_eq!(trace.groups, ["IPv6"]);
     assert_eq!(
         trace.rule.as_ref().unwrap().text,
-        "BIND,2001:db8:3::/64,TCP,8443"
+        "EGRESS,IP-CIDR6,2001:db8:3::/64,TCP,8443"
     );
     let probe = engine.verify_path(None, id, rev, target.clone()).await;
     assert!(probe.result.is_ok(), "{:?}", probe.result);
@@ -751,7 +847,7 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
     assert_eq!(trace.groups, ["Video"]);
     assert_eq!(
         trace.rule.as_ref().unwrap().text,
-        "BIND,app.site.test,TCP,443"
+        "EGRESS,DOMAIN,app.site.test,TCP,443"
     );
     assert!(matches!(&trace.exit, ClashExit::Node(n) if n == "Beta"));
     let denied = Target::new("app.site.test", 80).unwrap();
@@ -785,8 +881,8 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
         ["Video", "Web"]
     );
     echo(&mut app, b"existing connection").await;
-    // Changing only the group must not require a new subscription or a reconnect.
-    settings.rules[1].kind = settings.rules[0].kind;
+    // Reordering rules changes priority even when a narrower rule also matches.
+    settings.egress.rules.swap(0, 1);
     engine.configure(&settings).unwrap();
     assert!(matches!(
         engine.open(None, target.clone()).await,
@@ -804,7 +900,7 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
         engine.open(None, target.clone()).await,
         Err(Fault::ClashRejected)
     ));
-    settings.rules[1].kind = group_binding(&p, "app.site.test", Some(443), "Video").kind;
+    settings.egress.rules.swap(0, 1);
     engine.configure(&settings).unwrap();
     let web = "  - {name: Web, type: select, proxies: [Alpha, Beta]}\n";
     let previous = ready(&engine, id).await.snapshot.unwrap().revision;
@@ -837,10 +933,13 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
         engine.open(Some(p.id), target.clone()).await,
         Err(Fault::ClashGroupMissing)
     ));
-    let missing = engine.diagnose(Some(p.id), &target).recent_clash.unwrap();
-    assert!(missing.groups.is_empty() && matches!(missing.exit, ClashExit::Reject));
+    let missing = engine.diagnose(Some(p.id), &target);
+    assert_eq!(missing.authorization, Err(Fault::ClashGroupMissing));
+    let rule = missing.egress_match.unwrap().rule.unwrap();
+    assert_eq!(rule.index, 1);
+    assert!(matches!(rule.action, Err(Fault::ClashGroupMissing)));
     // Deleting the bindings restores the untouched subscription rule.
-    settings.rules.clear();
+    settings.egress.rules.clear();
     engine.configure(&settings).unwrap();
     ready(&engine, id).await;
     drop(marked(&engine, p.id, b'A').await);
@@ -856,7 +955,7 @@ async fn group_bindings_are_per_flow_follow_selections_and_reject_missing_groups
 }
 
 #[tokio::test]
-async fn ipv6_cidr_and_manual_prefix_keep_split_route_trace_and_original_tcp_authority() {
+async fn ipv6_cidr_keeps_the_original_tcp_authority_without_advertising_split_routes() {
     let server = Endpoint::new().await;
     let p = subscription(&server);
     let ip = "2001:db8:1::9".parse::<std::net::Ipv6Addr>().unwrap();
@@ -866,18 +965,8 @@ async fn ipv6_cidr_and_manual_prefix_keep_split_route_trace_and_original_tcp_aut
         "  - MATCH,REJECT",
         "  - IP-CIDR6,2001:db8:1::/64,Web,no-resolve\n  - MATCH,REJECT",
     );
-    let binding = Rule {
-        id: Uuid::new_v4(),
-        profile: p.id,
-        kind: RuleKind::Explicit,
-        pattern: Pattern::parse("2001:db8::/32").unwrap(),
-        port: Some(8443),
-    };
-    let engine = engine(vec![p.clone()], vec![binding.clone()]);
-    assert!(matches!(
-        engine.transparent(target.clone()).await,
-        Err(Fault::ProfileOffline)
-    ));
+    let engine = engine(vec![p.clone()], vec![]);
+    assert!(engine.transparent(target.clone()).await.unwrap().is_none());
     serve(server, doc);
     let preview = engine
         .preview_clash(
@@ -889,20 +978,10 @@ async fn ipv6_cidr_and_manual_prefix_keep_split_route_trace_and_original_tcp_aut
     assert_eq!(preview.catalog.as_ref().unwrap().routes[3].hit.index, 4);
     let id = connect(&engine, &p);
     let snapshot = ready(&engine, id).await.snapshot.unwrap();
-    assert!(
-        snapshot
-            .resources
-            .iter()
-            .any(|r| r.channel == Channel::Manual && r.allows(&target))
-    );
-    assert!(
-        snapshot
-            .resources
-            .iter()
-            .any(|r| r.channel == Channel::GatewayRoute && r.allows(&target))
-    );
+    assert!(snapshot.resources.is_empty());
     let diag = engine.diagnose(None, &target);
-    assert_eq!(diag.decision.rules, vec![binding.id]);
+    assert!(diag.decision.rules.is_empty());
+    assert_eq!(diag.egress_match.unwrap().subscription, p.id);
     let probe = engine
         .verify_path(None, id, snapshot.revision, target.clone())
         .await;
@@ -1148,6 +1227,22 @@ async fn negotiated_subscription_respects_previous_plugin_capabilities() {
         ));
     }
     echo(&mut first, b"existing connection").await;
+    let mut mapped = exit_settings(&p, Transport::Tcp, &[("app.site.test", Some(443), "Web")]);
+    mapped.egress.rules[0].action = EgressAction::Reject;
+    engine.configure(&mapped).unwrap();
+    let expected = if ipc < 32 {
+        Fault::PluginVersion
+    } else {
+        Fault::ClashRejected
+    };
+    assert!(matches!(engine.open(None,target.clone()).await,Err(e) if e == expected));
+    if ipc < 32 {
+        assert_eq!(
+            engine.diagnose(None, &target).authorization,
+            Err(Fault::PluginVersion)
+        );
+    }
+    engine.configure(&settings).unwrap();
     if ipc < 30 {
         let strict = engine.clone().with_clash_cache_source(Arc::new(|_| {
             panic!("old plugin must not see cached material")
@@ -1432,21 +1527,31 @@ async fn two_subscriptions_never_share_an_outbound_or_leak_an_offline_binding() 
         kind: RuleKind::Explicit,
     };
     let engine = engine(vec![left.clone(), right.clone(), offline], vec![rule]);
-    let ids = (connect(&engine, &left), connect(&engine, &right));
-    let (l, r) = tokio::join!(ready(&engine, ids.0), ready(&engine, ids.1));
-    assert_ne!(l.pid, r.pid);
+    let id = connect(&engine, &left);
+    let second_login = || {
+        engine.connect(
+            right.id,
+            Secret::new(format!("{}/policy.yml?test=only", right.gateway)),
+        )
+    };
+    assert_eq!(second_login(), Err(Fault::Busy));
+    ready(&engine, id).await;
+    assert_eq!(second_login(), Err(Fault::Busy));
     assert!(matches!(
         engine.transparent(reserved).await,
         Err(Fault::ProfileOffline)
     ));
     let name = Target::new("app.site.test", 443).unwrap();
-    assert!(matches!(
-        engine.open(None, name.clone()).await,
-        Err(Fault::RouteAmbiguous)
-    ));
-    let _first = marked(&engine, left.id, b'A').await;
-    let mut second = marked(&engine, right.id, b'B').await;
+    assert_eq!(engine.diagnose(None, &name).decision.owner(), Ok(left.id));
+    let mut first = marked(&engine, left.id, b'A').await;
     engine.disconnect(left.id).await;
+    assert_eq!(
+        timeout(WAIT, first.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    let id = second_login().unwrap();
+    ready(&engine, id).await;
+    let mut second = marked(&engine, right.id, b'B').await;
     assert!(matches!(
         engine.open(Some(left.id), name.clone()).await,
         Err(Fault::ProfileOffline)
@@ -1457,7 +1562,7 @@ async fn two_subscriptions_never_share_an_outbound_or_leak_an_offline_binding() 
 }
 
 #[tokio::test]
-async fn enterprise_routes_win_over_clash_unless_the_user_selects_a_matching_subscription() {
+async fn enterprise_routes_always_win_over_clash_even_for_an_explicit_exit_probe() {
     let server = Endpoint::new().await;
     let p = subscription(&server);
     let office = Profile::demo(false);
@@ -1488,7 +1593,7 @@ async fn enterprise_routes_win_over_clash_unless_the_user_selects_a_matching_sub
     assert_eq!(&greeting, b"A 10.0.0.8:5432\n");
     assert!(matches!(
         engine.open(Some(p.id), target.clone()).await,
-        Err(Fault::ClashRejected)
+        Err(Fault::AccessDenied)
     ));
     cfg.rules.push(Rule {
         id: Uuid::new_v4(),
@@ -1497,12 +1602,15 @@ async fn enterprise_routes_win_over_clash_unless_the_user_selects_a_matching_sub
         port: Some(target.port),
         kind: RuleKind::Preferred { last: target.port },
     });
-    engine.configure(&cfg).unwrap();
-    assert_eq!(engine.diagnose(None, &target).decision.owner(), Ok(p.id));
-    assert!(matches!(
-        engine.transparent(target.clone()).await,
-        Err(Fault::ClashRejected)
-    ));
+    assert_eq!(engine.configure(&cfg), Err(Fault::InvalidProfile));
+    assert_eq!(
+        engine.diagnose(None, &target).decision.owner(),
+        Ok(office.id)
+    );
+    assert_eq!(
+        engine.diagnose(Some(p.id), &target).authorization,
+        Err(Fault::AccessDenied)
+    );
     echo(&mut app, b"previous enterprise session stays open").await;
     engine.disconnect(p.id).await;
     assert_eq!(
@@ -1632,29 +1740,85 @@ async fn virtual_tcp(
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn split_ipv6_packet_uses_bound_cidr_and_reports_one_real_decision() {
+async fn local_drop_suppresses_syn_ack_but_never_claims_an_enterprise_binding() {
+    let server = Endpoint::new().await;
+    let p = subscription(&server);
+    serve(server, config(proxy(b'A').await, proxy(b'B').await));
+    let mut settings = exit_settings(&p, Transport::Tcp, &[("192.0.2.0/24", None, "Web")]);
+    settings.egress.rules[0].action = EgressAction::RejectDrop;
+    let office = Profile::demo(false);
+    settings.rules.push(Rule {
+        id: Uuid::new_v4(),
+        profile: office.id,
+        kind: RuleKind::Explicit,
+        pattern: Pattern::Network("192.0.2.9/32".parse().unwrap()),
+        port: Some(8443),
+    });
+    settings.profiles.push(office);
+    settings.tunnel_enabled = true;
+    let engine = Engine::new(&settings)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
+    let id = connect(&engine, &p);
+    ready(&engine, id).await;
+    assert!(!engine.discard_egress_syn(&Target::new("192.0.2.9", 8443).unwrap()));
+    let (device, host) = tokio::net::UnixDatagram::pair().unwrap();
+    let attempt = async {
+        let mut frame = vec![0, 0, 0, 2];
+        etherparse::PacketBuilder::ipv4([198, 19, 0, 1], [192, 0, 2, 9], 64)
+            .tcp(42001, 443, 110, 65535)
+            .syn()
+            .write(&mut frame, &[])
+            .unwrap();
+        host.send(&frame).await.unwrap();
+        while engine.connections().snapshot().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut reply = [0; 1504];
+        assert!(
+            timeout(Duration::from_millis(100), host.recv(&mut reply))
+                .await
+                .is_err()
+        );
+    };
+    tokio::select! {
+        r=pagalink_tun::test_packets(device,engine.clone(),&settings)=>panic!("packet pump exited: {r:?}"),
+        done=timeout(WAIT,attempt)=>done.expect("silent drop timed out"),
+    }
+    let log = engine.connections().snapshot();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].result, Err(Fault::ClashRejected));
+    let trace = log[0].path.clash.as_ref().unwrap();
+    assert!(matches!(trace.exit, ClashExit::RejectDrop));
+    assert_eq!(trace.rule.as_ref().unwrap().index, 1);
+    let path = engine.diagnose(None, &Target::new("192.0.2.9", 443).unwrap());
+    assert_eq!(path.recent_clash.as_ref(), Some(trace));
+    engine.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn full_ipv6_packet_uses_egress_cidr_and_reports_one_real_decision() {
     let server = Endpoint::new().await;
     let p = subscription(&server);
     let ip = "fd37:1234::9".parse::<std::net::Ipv6Addr>().unwrap();
     let proxy_port = proxy_for(b'6', Some((ip, 8443))).await;
-    let settings = Settings {
-        profiles: vec![p.clone()],
-        rules: vec![group_binding(&p, "fd37:1234::/64", Some(8443), "Route")],
-        tunnel_enabled: true,
-        ..Settings::default()
-    };
-    let engine = engine(settings.profiles.clone(), settings.rules.clone());
+    let mut settings = exit_settings(
+        &p,
+        Transport::Tcp,
+        &[("fd37:1234::/64", Some(8443), "Route")],
+    );
+    settings.tunnel_enabled = true;
+    let engine = Engine::new(&settings)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
     let doc = format!(
         "proxies: [{{name: Six, type: socks5, server: 127.0.0.1, port: {proxy_port}}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Six]}}]\nrules: ['MATCH,REJECT']"
     );
     serve(server, doc);
     let session = connect(&engine, &p);
     let snapshot = ready(&engine, session).await.snapshot.unwrap();
-    assert_eq!(snapshot.resources.len(), 1);
-    assert_eq!(
-        snapshot.resources.iter().next().unwrap().channel,
-        Channel::Manual
-    );
+    assert!(snapshot.resources.is_empty());
     let (device, host) = tokio::net::UnixDatagram::pair().unwrap();
     tokio::select! {
         r=pagalink_tun::test_packets(device,engine.clone(),&settings)=>panic!("unexpected packet pump exit: {r:?}"),
@@ -1663,14 +1827,18 @@ async fn split_ipv6_packet_uses_bound_cidr_and_reports_one_real_decision() {
     let events = engine.connections().snapshot();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].target, "[fd37:1234::9]:8443");
-    assert!(
-        matches!(&events[0].path.route, pagalink_core::connections::ConnectionRoute::Vpn{pattern:Some(net),..} if net==&settings.rules[0].pattern)
-    );
+    assert!(matches!(
+        &events[0].path.route,
+        pagalink_core::connections::ConnectionRoute::Egress {
+            rule_index: Some(1),
+            ..
+        }
+    ));
     let trace = events[0].path.clash.as_ref().unwrap();
     assert_eq!(trace.groups, ["Route"]);
     assert_eq!(
         trace.rule.as_ref().unwrap().text,
-        "BIND,fd37:1234::/64,TCP,8443"
+        "EGRESS,IP-CIDR6,fd37:1234::/64,TCP,8443"
     );
     assert!(matches!(&trace.exit, ClashExit::Node(n) if n=="Six"));
     engine.shutdown().await;

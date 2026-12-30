@@ -30,7 +30,7 @@ use windows_sys::Win32::{
         Pipes::GetNamedPipeServerProcessId,
         Threading::{GetExitCodeProcess, WaitForSingleObject},
     },
-    UI::Shell::*,
+    UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
 };
 
 const REPAIR: &str = "虚拟网卡组件不可用，请在连接概览中更新组件";
@@ -73,6 +73,7 @@ fn elevate(action: ServiceAction) -> io::Result<()> {
         lpVerb: verb.as_ptr(),
         lpFile: helper.as_ptr(),
         lpParameters: arg.as_ptr(),
+        nShow: SW_HIDE,
         ..Default::default()
     };
     // SAFETY: all strings stay alive. The elevated helper accepts fixed verbs
