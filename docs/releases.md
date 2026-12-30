@@ -2,9 +2,9 @@
 
 ## 使用者如何更新
 
-**升级到 v0.1.5 时，Windows 和 Linux 用户请手动下载完整安装包。** 旧版更新器会拒绝新增的 `pagalink-network-service`。先断开 VPN、从托盘退出并[备份配置目录](../README.md#本机数据与回滚)，保留旧副本，再将新版解压到新目录。凭据迁移后数据库会升到版本 16，旧版无法打开。恢复旧配置也可能需要重新登录。已安装的网卡组件可能需要手动更新授权。
+**v0.1.5 用户可在「设置 → 应用更新」中升级到 v0.1.6。** macOS 也支持从 v0.1.4 在应用内更新。安装 v0.1.6 后即可使用下方介绍的更新弹窗和系统代理选项。
 
-macOS 可从 v0.1.4 在应用内更新。v0.1.3 或更早版本的更新器会拒绝新增的 Mihomo 插件，请按[安装说明](../README.md#下载与安装)手动更换完整应用。
+Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network-service`，macOS 的 v0.1.3 及更早版本会拒绝新增的 Mihomo 插件。请先断开 VPN、从托盘退出并[备份配置目录](../README.md#本机数据与回滚)，保留旧副本，再按[安装说明](../README.md#下载与安装)手动更换完整应用。Windows 和 Linux 凭据迁移后数据库会升到版本 16，旧版无法打开。恢复旧配置也可能需要重新登录。已安装的网卡组件可能需要手动更新授权。
 
 首次安装需要从 [PagaLink Releases](https://github.com/mingdraw/PagaLink/releases) 取得对应平台的完整应用。从构建 51 起，程序按系统和处理器架构选取安装包。使用构建 50 的用户请手动更换同版本的新包。在「设置与日志 → 应用更新」查看当前版本和发布说明。每次正常启动默认检查一次。关闭「启动时检查新版本」后仍可手动检查。
 
@@ -15,12 +15,12 @@ macOS 可从 v0.1.4 在应用内更新。v0.1.3 或更早版本的更新器会�
 
 | 平台 | 正式版附件示例 | 安装后保留的目录名 |
 | --- | --- | --- |
-| Linux x86-64 | `pagalink_v0.1.5_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
-| Linux ARM64 | `pagalink_v0.1.5_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
-| macOS Intel | `pagalink_v0.1.5_macos_amd64.dmg` | `PagaLink.app` |
-| macOS Apple 芯片 | `pagalink_v0.1.5_macos_arm64.dmg` | `PagaLink.app` |
-| Windows x64 | `pagalink_v0.1.5_windows_amd64.zip` | `PagaLink-Windows-x64` |
-| Windows ARM64 | `pagalink_v0.1.5_windows_arm64.zip` | `PagaLink-Windows-arm64` |
+| Linux x86-64 | `pagalink_v0.1.6_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
+| Linux ARM64 | `pagalink_v0.1.6_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
+| macOS Intel | `pagalink_v0.1.6_macos_amd64.dmg` | `PagaLink.app` |
+| macOS Apple 芯片 | `pagalink_v0.1.6_macos_arm64.dmg` | `PagaLink.app` |
+| Windows x64 | `pagalink_v0.1.6_windows_amd64.zip` | `PagaLink-Windows-x64` |
+| Windows ARM64 | `pagalink_v0.1.6_windows_arm64.zip` | `PagaLink-Windows-arm64` |
 
 请把完整目录放到当前用户可写的位置，个人文件另存。目录被改名、只读、文件不全、有额外文件或链接时，请从发布页下载并在新目录中解压，保留原副本。切换应用前明确退出，关闭窗口通常会保留托盘和 VPN。
 
@@ -98,7 +98,7 @@ git log --oneline --no-merges --fixed-strings --grep='chore(release): prepare '
 传入与当前源码版本一致的标签，可预览 GitHub 发布正文。
 
 ```sh
-python3 scripts/release_notes.py v0.1.5
+python3 scripts/release_notes.py v0.1.6
 ```
 
 [生成脚本](../scripts/release_notes.py)选择当前提交可达、版本低于目标且与本次同类型的最高稳定标签。主程序忽略插件标签，插件按标识独立计算，只读取对应适配器、会话和相关共享库的变更。首次发布从已有历史开始。独立插件从对应主程序基线或该基线之后的同插件标签开始。
