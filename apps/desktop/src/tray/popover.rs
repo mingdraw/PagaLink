@@ -403,6 +403,49 @@ impl Render for PopoverPart {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanelFrame {
+    /// macOS draws its own rounded border over a blurred translucent window.
+    Rounded { outer: f32, footer_bottom: f32 },
+    /// Windows 11 DWM owns the native rounded corners, shadow, and 1 px border.
+    NativeDwm,
+    /// Windows 10 (or headless Windows) falls back to square corners with a 1 px border.
+    SquareBordered,
+}
+
+impl PanelFrame {
+    fn outer_radius(self) -> Option<f32> {
+        match self {
+            Self::Rounded { outer, .. } => Some(outer),
+            Self::NativeDwm | Self::SquareBordered => None,
+        }
+    }
+
+    fn footer_bottom_radius(self) -> Option<f32> {
+        match self {
+            Self::Rounded { footer_bottom, .. } => Some(footer_bottom),
+            Self::NativeDwm | Self::SquareBordered => None,
+        }
+    }
+
+    fn draw_border(self) -> bool {
+        !matches!(self, Self::NativeDwm)
+    }
+}
+
+fn panel_frame(is_windows: bool, win_native_chrome: bool) -> PanelFrame {
+    if !is_windows {
+        PanelFrame::Rounded {
+            outer: 13.,
+            footer_bottom: 12.,
+        }
+    } else if win_native_chrome {
+        PanelFrame::NativeDwm
+    } else {
+        PanelFrame::SquareBordered
+    }
+}
+
 pub(crate) struct TrayPopover {
     client: Client,
     telemetry: Arc<Mutex<Telemetry>>,
@@ -417,6 +460,7 @@ pub(crate) struct TrayPopover {
     last_shown: usize,
     frame: Arc<View>,
     dark: bool,
+    win_native_chrome: bool,
     header_part: Entity<PopoverPart>,
     row_parts: HashMap<Uuid, Entity<PopoverPart>>,
     _search_sub: Option<Subscription>,
@@ -458,6 +502,11 @@ impl TrayPopover {
             .config
             .appearance
             .is_dark(crate::desktop::is_system_dark(window.appearance()));
+        #[cfg(target_os = "windows")]
+        let win_native_chrome =
+            super::windows::apply_popover_chrome(theme::Colors::new(dark).border_glow, dark);
+        #[cfg(not(target_os = "windows"))]
+        let win_native_chrome = false;
         let weak = cx.weak_entity();
         let header_part = cx.new(|_| PopoverPart {
             popover: weak.clone(),
@@ -494,6 +543,7 @@ impl TrayPopover {
             last_shown: total,
             frame: view,
             dark,
+            win_native_chrome,
             header_part,
             row_parts,
             _search_sub: None,
@@ -1078,12 +1128,14 @@ impl TrayPopover {
             .border_color(rgb(c.line))
             .child(list);
 
+        let frame = panel_frame(cfg!(target_os = "windows"), self.win_native_chrome);
+
         let footer = row()
             .flex_none()
             .h(px(FOOTER_H))
             .px(px(10.))
             .gap(px(4.))
-            .rounded_b(px(12.))
+            .when_some(frame.footer_bottom_radius(), |d, r| d.rounded_b(px(r)))
             .bg(rgb(c.rail))
             .border_t_1()
             .border_color(rgb(c.line))
@@ -1136,13 +1188,14 @@ impl TrayPopover {
             );
 
         col()
-            .w(px(POPOVER_WIDTH))
+            .w_full()
             .h_full()
             .gap(px(0.))
-            .rounded(px(13.))
+            .when_some(frame.outer_radius(), |d, r| d.rounded(px(r)))
             .bg(c.popover_bg())
-            .border_1()
-            .border_color(rgb(c.border_glow))
+            .when(frame.draw_border(), |d| {
+                d.border_1().border_color(rgb(c.border_glow))
+            })
             .shadow(vec![BoxShadow {
                 inset: true,
                 color: rgba(if c.dark { 0xffffff0d } else { 0xffffff80 }).into(),
@@ -1364,6 +1417,13 @@ impl Render for TrayPopover {
             .is_dark(crate::desktop::is_system_dark(window.appearance()));
         if dark != self.dark {
             self.dark = dark;
+            #[cfg(target_os = "windows")]
+            {
+                self.win_native_chrome = super::windows::apply_popover_chrome(
+                    theme::Colors::new(dark).border_glow,
+                    dark,
+                );
+            }
             self.notify_all_parts(cx);
         }
         let old = std::mem::replace(&mut self.frame, view.clone());
@@ -2209,5 +2269,34 @@ mod tests {
             assert_header_layout(w);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn panel_frame_matches_platform_and_windows_dwm_capability() {
+        use super::{PanelFrame, panel_frame};
+
+        let mac = panel_frame(false, false);
+        assert_eq!(
+            mac,
+            PanelFrame::Rounded {
+                outer: 13.,
+                footer_bottom: 12.,
+            }
+        );
+        assert_eq!(mac.outer_radius(), Some(13.));
+        assert_eq!(mac.footer_bottom_radius(), Some(12.));
+        assert!(mac.draw_border());
+
+        let win11 = panel_frame(true, true);
+        assert_eq!(win11, PanelFrame::NativeDwm);
+        assert_eq!(win11.outer_radius(), None);
+        assert_eq!(win11.footer_bottom_radius(), None);
+        assert!(!win11.draw_border());
+
+        let win10 = panel_frame(true, false);
+        assert_eq!(win10, PanelFrame::SquareBordered);
+        assert_eq!(win10.outer_radius(), None);
+        assert_eq!(win10.footer_bottom_radius(), None);
+        assert!(win10.draw_border());
     }
 }
