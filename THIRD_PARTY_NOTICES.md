@@ -14,6 +14,8 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 | china-operator-ip 2026-12-28 | [gaoyifan/china-operator-ip @ aacde8b](https://github.com/gaoyifan/china-operator-ip/blob/aacde8b11d4b545105e5257817d3e5be64f07b23/china46.txt) | [MIT](adapters/mihomo/core/geoip/LICENSE-MIT)，仅 Mihomo 插件内置 `GEOIP,CN` 双栈网段表。见[来源与校验信息](adapters/mihomo/core/geoip/README.md)。 |
 | GPUI Kit、GPUI 与其他依赖 | [Cargo.lock](Cargo.lock) | 依赖版本以锁文件为准。打包时按目标平台生成组件清单与随包许可文件，部分为构建或测试依赖。 |
 
+[Mihomo 构建脚本](adapters/mihomo/build.rs)在临时副本中修改 v1.19.36 的 `component/dialer/dialer.go`，为回环 UDP 对端选择同地址族的本地回环地址。在线构建和离线源码包使用相同修改，保留上游许可和原始模块。
+
 ## 分发
 
 [Go 依赖清单脚本](scripts/mihomo.py)按目标架构收集内核、Go 标准库、实际链接的 Go 模块和内置 CN 网段表。许可与版权说明随 `licenses.zip` 提供，依赖归属为 Mihomo 插件。离线源码包包含 `adapters/mihomo/core/vendor` 下的对应模块源码和 `geoip` 目录的网段表。运行时按需下载的[其他地理库](https://github.com/MetaCubeX/meta-rules-dat)不随应用分发。
