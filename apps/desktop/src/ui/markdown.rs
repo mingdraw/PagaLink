@@ -61,7 +61,7 @@ pub(super) enum Block {
         alert: Option<AlertKind>,
         lines: Vec<String>,
     },
-    CodeBlock {
+    Code {
         lang: String,
         lines: Vec<String>,
     },
@@ -220,7 +220,7 @@ pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
         let trimmed = raw.trim();
         if let Some((lang, mut lines)) = code_block.take() {
             if trimmed.starts_with("```") {
-                blocks.push(Block::CodeBlock { lang, lines });
+                blocks.push(Block::Code { lang, lines });
             } else {
                 lines.push(raw.to_owned());
                 code_block = Some((lang, lines));
@@ -269,7 +269,7 @@ pub(super) fn parse_blocks(source: &str) -> Vec<Block> {
     }
 
     if let Some((lang, lines)) = code_block {
-        blocks.push(Block::CodeBlock { lang, lines });
+        blocks.push(Block::Code { lang, lines });
     }
     flush_quote(&mut blocks, &mut quote_lines);
     flush_paragraph(&mut blocks, &mut paragraph);
@@ -650,7 +650,7 @@ pub(super) fn render(source: &str, c: Colors) -> Div {
                         ),
                 );
             }
-            Block::CodeBlock { lang, lines } => {
+            Block::Code { lang, lines } => {
                 let code = if lines.is_empty() {
                     String::new()
                 } else {
@@ -729,7 +729,7 @@ mod tests {
                     lines: vec!["小心 `config.toml`".into()],
                 },
                 Block::Rule,
-                Block::CodeBlock {
+                Block::Code {
                     lang: "sh".into(),
                     lines: vec!["echo hi".into()],
                 },

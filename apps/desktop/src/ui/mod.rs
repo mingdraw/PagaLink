@@ -1296,12 +1296,13 @@ impl Dashboard {
         &self,
         v: &View,
         unresolved: usize,
-        viewport_w: f32,
-        topbar_h: f32,
+        topbar_size: Size<f32>,
         chrome: TopbarChrome,
         c: Colors,
         cx: &mut Ui,
     ) -> AnyElement {
+        let viewport_w = topbar_size.width;
+        let topbar_h = topbar_size.height;
         #[cfg(target_os = "linux")]
         let linux_csd = chrome.client_decorated;
         #[cfg(not(target_os = "linux"))]
@@ -2098,7 +2099,7 @@ impl Render for Dashboard {
             }))
             .child(match &self.overview {
                 Some(parts) => parts.topbar(),
-                None => self.topbar(&view, unresolved, viewport_w, topbar_h, chrome, c, cx),
+                None => self.topbar(&view, unresolved, topbar_size, chrome, c, cx),
             })
             .child(main.child(content))
             .children(palette)

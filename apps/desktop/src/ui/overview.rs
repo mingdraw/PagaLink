@@ -102,8 +102,7 @@ impl Render for Part {
                     None => dashboard.topbar(
                         v,
                         parts.unresolved,
-                        parts.topbar_size.width,
-                        parts.topbar_size.height,
+                        parts.topbar_size,
                         parts.chrome,
                         parts.colors,
                         cx,
