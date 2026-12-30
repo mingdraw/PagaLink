@@ -11,7 +11,7 @@
 - **多 VPN 并发与同址隔离**：每个活动 VPN 独占一个普通权限会话进程（`pagalink-session-<类型>`），单条会话断开、失效或崩溃不影响其他 VPN 的长连接。
 - **先选 VPN，再解析与连接**：按域名、IP 和端口从在线候选中选路；遇到重叠路由可在「统一路由 → 路由冲突」指定首选 VPN，或使用独立回环端口的固定 TCP 映射分别访问。
 - **现代仪表盘与托盘控制**：顶部统一胶囊导航、三卡仪表盘（实时吞吐、通道分布、虚拟网卡 / 本机代理）、自适应多列 VPN 卡片矩阵、`⌘K / Ctrl+K` 命令面板，以及 macOS/Windows GPU 绘制托盘控制面板（Linux 提供精简 D-Bus 菜单）。
-- **平台原生入口与防回环**：macOS 通过手动安装的按需 `utun` 接管流量（默认「仅 VPN 流量」，可选「全部流量」），外层网关与节点连接始终走原网络出口；Windows / Linux 提供默认关闭的回环统一 SOCKS5h 入口。
+- **虚拟网卡与本机入口** 桌面源码支持 macOS `utun`、Windows Wintun 和 Linux TUN。组件需手动安装，默认选「仅 VPN 流量」。Windows / Linux 另保留默认关闭的回环 SOCKS5h 入口。外层连接无法绑定所需物理出口时停止。
 - **[Clash 分流](docs/mihomo.md)** 首次拉取 HTTPS 订阅，选好各策略组的节点并保存。连接、重连直接使用加密缓存，无需访问订阅站点。详情页离线显示已保存的规则和选择，在线显示实际分流。可在「编辑分流」改选节点或重新拉取。顶部「日志」显示每条接管连接的实际选路，也能筛选未命中和异常。
 - **安全与独立插件更新** 提供分项凭据保护，使用 macOS 钥匙串、Windows 凭据库或 Linux Secret Service。当前主程序支持 IPC 20–31。Clash 的缓存连接和订阅拉取至少需要 Mihomo 插件 0.1.6 和 IPC 30。业务 UDP 需要主程序与对应插件协商 IPC 31 的 `DATAGRAMS` 能力。首次使用新类型需完整更新应用。
 
@@ -24,6 +24,8 @@
 | ![托盘控制面板](docs/images/tray-popover.png) | ![统一路由](docs/images/routes.png) | ![命令面板](docs/images/command-palette.png) |
 
 ## 下载与安装
+
+**版本范围** 下表是已发布的 v0.1.4。Windows / Linux 虚拟网卡、无头内核和移动端示例是后续源码变更，尚待平台实机验收。首次迁入含网卡服务的新版本时，Windows / Linux 请手动替换完整目录，并提前备份配置。详见[组件安装与验证](docs/headless-and-tun.md)。
 
 > **从 v0.1.3 或更早版本升级时，请手动下载完整安装包。** 旧版更新器会拒绝新增的 Mihomo 插件。请先断开 VPN 并从托盘退出 PagaLink，保留旧副本，再按下表安装新版。
 
@@ -58,6 +60,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 3. **启用网络入口**：
    - **macOS**：在「连接概览」的「虚拟网卡」卡片首次点击「安装组件」并完成授权，后续选择「仅 VPN 流量」（默认）或「全部流量」直接启停，无需再次授权。应用不监听 SOCKS5 端口，请取消指向旧端口的系统/浏览器代理。
    - **Windows / Linux**：在「连接概览」按需启用回环统一 SOCKS5 入口（默认从 `28080` 起避让占用，用户名 `pagalink`，随机密码每次重建轮换），按域名分流请使用远程解析（SOCKS5h）。
+   - **Windows / Linux 新版源码** 在「本机代理」点「虚拟网卡」进入设置。Windows 需要主程序和服务都带有效的同一发布者签名，Linux 需要 systemd、polkit 及可分域的 systemd-resolved。手动安装后再启用。启用时概览显示网卡，本机代理移至设置，两者独立开关。组件不可用时仍可手动启用代理或使用固定映射。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
 4. **日常操作与快捷键**：
    - 在 VPN 详情页通过「添加路由 → 域名或 IP 绑定」填写域名、IP 或 CIDR 网段和可选端口。Mihomo 还要[选择目标策略组](docs/mihomo.md#把手动路由添加到策略组)，也可直接在组内点「添加到本组」。支持补充路由的企业 VPN 在缺少可用网段时按授权范围使用绑定，旧版手动 IP 路由迁入后保留端口和冲突优先级。
@@ -98,6 +101,7 @@ cargo fmt --all -- --check
 | 单独构建插件或在兼容底包副本中替换插件 | `python3 scripts/build-release.py --plugin mihomo` 或 `python3 scripts/update-plugin.py easyconnect --from-dir "dist/build-$build" --out-dir dist/trial-ec` |
 | 跨进程隔离 / 登录 / 插件 / 协议回归 | `cargo test --locked -p pagalink-session --test isolation --test gateway_login --test plugins --test protocols` |
 | macOS 网卡安装脚本检查（不装组件） | `python3 scripts/check-macos-service.py` |
+| 构建移动端绑定与两个冒烟工程 | `bash scripts/build-mobile.sh all release`，见[工具链和运行说明](docs/headless-and-tun.md#移动端构建与宿主接入) |
 | 跨版本 IPC 混装检查 | `python3 scripts/test-ipc-compat.py --baseline dist/build-38 --current "dist/build-$build" --smoke` |
 
 应用图标由 [scripts/brand.swift](scripts/brand.swift) 绘制（在 Mac 运行 `bash scripts/brand.sh` 重新生成资源），托盘图标为 [packaging/PagaLink-tray.svg](packaging/PagaLink-tray.svg)。各 VPN 使用独立的 [SVG 图标](apps/desktop/assets/vpn)，`currentColor` 为主色，继承的 `fill` 为辅助色。调整浅色、深色主题的配色只需修改 [vpn_icons.rs](apps/desktop/src/ui/vpn_icons.rs) 中对应的两组颜色。
@@ -113,6 +117,7 @@ cargo fmt --all -- --check
 | Linux | `$XDG_DATA_HOME/pagalink/`（默认 `~/.local/share/pagalink/`） |
 
 - 配置保存在 `config.sqlite`，未做全库加密。旧版订阅需要数据库版本 10。迁移旧版手动路由、保存 IP 绑定、IPv6 路由或预选策略会使用版本 12。离线分流列表需要版本 13，策略组绑定和扩展列表需要版本 14。**保存可连接的 Clash 缓存后使用版本 15，构建 73 及更早版本无法读取。** 订阅站点域名和端口可见，分流列表和节点缓存分别加密。完整订阅链接、密码、访问令牌、设备身份和可恢复会话由系统凭据库分项保护。验证码、点选位置和预授权密钥不保存。
+- **跨版本回退** Windows、Linux 和移动端首次建立分项加密存储时将数据库提升到版本 16。旧程序不能打开，迁移后恢复旧数据库也可能需要重新登录。macOS 沿用已有密文格式和按功能选择的版本。
 - 运行日志按 VPN 分目录写入 `logs/vpn-<编号>/YYYY-MM-DD.log`（UTC 日滚动，保留 7 天），不含账号、密码、验证码、令牌或业务目标。顶部「日志」里的连接记录只保存在内存中。反馈问题时使用「复制脱敏报告」。
 - 升级前先明确退出应用并备份整个配置目录；旧版本拒绝打开更高版本的数据库。应用更新支持在「设置 → 应用更新」中检查、下载并校验重启安装，详见[自动更新与发布](docs/releases.md)。
 
@@ -121,6 +126,7 @@ cargo fmt --all -- --check
 | 文档 | 内容 |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | 架构边界、进程生命周期、IPC、路由/DNS、macOS `utun` 与适配器决策 |
+| [docs/headless-and-tun.md](docs/headless-and-tun.md) | 无头控制面、五端网卡与出口、组件安装回退、移动端 SDK 和实机验收 |
 | [docs/protocols.md](docs/protocols.md) | 七种 VPN 协议配置、认证域、终端授信、证书例外、空闲保活与排查 |
 | [docs/mihomo.md](docs/mihomo.md) | 订阅链接、规则顺序、策略组、平台接管范围和多 VPN 分流 |
 | [docs/plugins.md](docs/plugins.md) | 插件注册表、IPC 20–31 兼容性、单插件构建与新增协议步骤 |
@@ -135,4 +141,5 @@ cargo fmt --all -- --check
 - [libreatrust-core（aTrust）](third_party/libreatrust-core/PAGALINK.md)
 - [ec-compat（EasyConnect）](third_party/ec-compat/PAGALINK.md)
 - [tailscale-rs（Tailscale / Headscale）](third_party/tailscale-rs/PAGALINK.md)
-- [netstack-smoltcp（macOS utun TCP 栈）](third_party/netstack-smoltcp/PAGALINK.md)
+- [netstack-smoltcp（虚拟网卡本地协议栈）](third_party/netstack-smoltcp/PAGALINK.md)
+- [hyper-util（外层 HTTP 建连前的套接字设置）](third_party/hyper-util/PAGALINK.md)

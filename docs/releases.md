@@ -4,6 +4,8 @@
 
 **从 v0.1.3 或更早版本升级到 v0.1.4 时，请手动下载完整安装包。** 旧版更新器会拒绝新增的 Mihomo 插件。请先断开 VPN，从托盘退出 PagaLink，保留旧副本，再按[安装说明](../README.md#下载与安装)打开新版。
 
+Windows 和 Linux 首次升级到带 `pagalink-network-service` 的版本也要替换完整应用。先退出并备份配置目录，启动后分项凭据数据库会升到版本 16。更换程序或路径后，已装的网卡组件可能需要手动更新授权。旧版配置副本不保证恢复系统凭据。
+
 首次安装需要从 [PagaLink Releases](https://github.com/mingdraw/PagaLink/releases) 取得对应平台的完整应用。从构建 51 起，程序按系统和处理器架构选取安装包。使用构建 50 的用户请手动更换同版本的新包。在「设置与日志 → 应用更新」查看当前版本和发布说明。每次正常启动默认检查一次。关闭「启动时检查新版本」后仍可手动检查。
 
 1. 发现新版后点「查看更新」。选「稍后」会收起本次提示，仍可从设置页下载。
@@ -33,6 +35,10 @@
 - 替换只处理程序目录。回退不恢复配置、凭据或系统组件。重要升级前应备份[本机数据](../README.md#本机数据与回滚)。如果替换期间系统断电或文件被占用，请先退出全部实例，核对原目录和备份，再手动还原完整程序。
 
 ### 新增随包资源
+
+Windows / Linux 的服务程序按独立 Cargo 构建生成，与主程序同目录分发。Linux 包另带 systemd unit 和 polkit 策略。完整清单由[打包脚本](../scripts/archives.py)和[客户端](../apps/desktop/src/update/package.rs)逐项核对。服务及策略归入桌面组件，不能通过单插件更新替换。请从已包含这些文件的兼容底包制作单插件升级。
+
+Windows 默认未签名的包支持原有本机入口。签名构建使用 `PAGALINK_WINDOWS_SIGNER` 指定 `CurrentUser\My` 中代码签名证书的指纹，[打包脚本](../scripts/package-windows.ps1)用同一证书签署并校验主程序和服务。没有有效签名时不能安装网卡组件。安装时才下载官方签名的 Wintun，桌面更新不会下载驱动或申请管理员权限。见[平台限制](headless-and-tun.md)和[第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 Mihomo 新增了生产插件可执行文件。首次从仅支持六种插件的客户端升级时需要手动更换完整应用，旧版更新器会拒绝多出的程序。正式发布兼容主程序后才可使用 `plugin-mihomo-vX.Y.Z` 发布独立插件。编译时使用 Go 和 cgo，Windows 工作流为该插件单独安装校验过摘要的 LLVM-MinGW UCRT。依赖声明仍进入现有的 `dependencies.tsv` 和 `licenses.zip`。
 

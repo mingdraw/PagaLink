@@ -1,5 +1,17 @@
 # PagaLink 本机验收记录
 
+## 无头内核、桌面网卡与移动端桥接
+
+**工作区源码 · macOS arm64 · 2026-12-29 UTC（本机 12 月 30 日）**
+
+- [无头内核与虚拟网卡](headless-and-tun.md)的工作区格式、严格 Clippy 和桌面 `visual-check` 特性 Clippy 通过。使用项目工具链检查，避免本机默认 Cargo 和 Clippy 版本不匹配。原生 arm64 和经 Rosetta 运行的 x86_64 工作区短测分别通过 639 项，各默认忽略 28 项。网关回环 77 项、隔离 30 项、插件 3 项、协议 44 项通过。子进程与同进程分别验证两种登录顺序，每种启动方式共 400 次同址回显。另测撤权、登录材料发送前的旧插件互斥、物理出口选择与双栈局域网。
+- 普通窗口和小窗口各运行一次 `--render-check`，共生成 226 张画面。两次窗口、托盘、双会话恢复和退出检查通过。抽查概览、托盘、模拟签名异常、分域 DNS 不可用和回退界面。macOS 组件脚本、临时套接字、错误签名拒绝和状态检查通过。没有安装或启动特权网卡。
+- [移动端回环](../crates/mobile-ffi/tests/loopback.rs)使用两个模拟 HTTPS 网关，核对配置、认证交互、同址冲突、首选、诊断和报告脱敏。`MobileLowMem` 预构建调试进程在两个同进程模拟 VPN 上并发 96 条 TCP 流，每条回显 64 KiB，测得峰值 RSS 31,866,880 字节，低于 35 MB。该读数仅代表本机回环场景。
+- Android arm64、iOS arm64 真机与模拟器目标均完成 release 库构建和移动库严格 Clippy。生成 UniFFI Kotlin 与 Swift 绑定，Kotlin/JVM 和 macOS Swift 冒烟调用通过。Android Lint 初查发现低版本 API 调用，修正后 0 错误、1 项 ChromeOS x86_64 缺失提示。示例仅构建 arm64。调试 APK 构建、v2 签名校验、16 KiB ZIP 及两个原生库的 ELF 对齐检查通过，调试包保留未剥离的原生库。XCFramework 两个切片链接及 `PacketTunnelExample` 两个通用目标的无签名 Xcode 构建通过。没有启动模拟器或安装到手机。
+- Windows MSVC 和 Linux GNU 的 x64、ARM64 四个目标通过工作区所有目标的严格 Clippy 交叉检查，含 Mihomo 的 cgo 构建。另用 Windows GNU LLVM 和 Linux GNU 工具链分别链接两种架构的独立网卡服务，核对 PE、ELF 架构和 Windows 导入。PowerShell 7 在 macOS 上解析三个脚本并通过七种模拟 NRPT 检查。
+- 六个桌面目标各自的许可记录与依赖图一致。发布工具 20 项、插件更新 4 项、更新监控 4 项通过。临时目录内收集项目源码、Cargo 与 Go 依赖，使用空缓存离线执行 `cargo metadata --frozen` 和 `go list -mod=vendor -deps` 通过。
+- 本次没有触发远端六平台 CI，没有发布、连接真实企业网关、发送短信或修改系统路由和 DNS。仍需在签名 Windows 包、受支持的 Linux 发行版和实际移动设备上完成[实机检查](headless-and-tun.md#实机检查表)，包括安装更新卸载、异常退出恢复、流量接管和 iOS 扩展内存。
+
 ## TCP 与 UDP 路由诊断
 
 **工作区源码与构建 76 · macOS 26.7.3 arm64 · 2026-12-29 UTC**
