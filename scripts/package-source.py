@@ -15,7 +15,8 @@ import mihomo
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md", "CHANGELOG.md",
-       "packaging/PagaLink.png", "packaging/PagaLink-tray.svg",
+       "packaging/PagaLink.png", "packaging/PagaLink-app.svg", "packaging/PagaLink-small.svg",
+       "packaging/PagaLink-tray.svg",
        "docs/images/overview.png", "docs/images/tray-popover.png",
        "docs/images/routes.png", "docs/images/command-palette.png",
        "docs/images/mihomo.png", "docs/images/diagnosis.png",

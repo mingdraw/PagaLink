@@ -1,12 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
-  <g transform="translate(18 18) rotate(-45)" fill="currentColor">
-    <circle cx="-17" cy="0" r="2.9"/>
-    <circle cx="-11.5" cy="-7.5" r="2.9"/>
-    <circle cx="-11.5" cy="7.5" r="2.9"/>
-    <g fill="none" stroke="currentColor" stroke-linecap="round">
-      <path stroke-width="2.6" d="M-17 0H-3 M-11.5-7.5C-8-2.5-8.5 0-3 0 M-11.5 7.5C-8 2.5-8.5 0-3 0"/>
-      <path stroke-width="3.1" d="M2-4.9H1.4a4.9 4.9 0 0 0 0 9.8h4a4.9 4.9 0 0 0 4.9-4.9
-                                  M4.9 0a4.9 4.9 0 0 1 4.9-4.9h4a4.9 4.9 0 0 1 0 9.8h-.6"/>
-    </g>
+  <title>PagaLink — Menu bar and system tray</title>
+  <g transform="translate(.52 .37) scale(.934)">
+    <path fill="currentColor" d="M18 2.08C14.33 4.3 10.47 5.76 6.1 7.18Q3.85 7.92 3.58 10.46C2.84 18.4 4.39 24.14 8.32 28.17C5.41 22.12 9.14 16.31 15.47 13.11C20.09 10.78 22.71 8.3 23.62 4.69Q20.87 3.67 18 2.08Z"/>
+    <path fill="currentColor" d="M8.95 25.48C8.39 21.24 11.74 17.6 16.97 14.98C21.7 12.61 24.69 9.78 25.85 5.5L29.85 6.8Q32.01 7.54 32.47 9.76C31.41 14.22 27.33 16.85 21.93 17.76C15.4 18.86 10.33 20.41 8.95 25.48Z"/>
+    <path fill="currentColor" d="M10.07 25.21C12.12 21.49 16.37 20.86 22.33 19.98C27.74 19.17 30.9 17.35 32.68 14.74C31.6 21.96 25.33 28.67 19.46 33.57Q18.08 34.24 16.75 33.64Q13.91 32.35 11.32 30.52A3.57 3.57 0 1 0 10.07 25.21Z"/>
   </g>
 </svg>

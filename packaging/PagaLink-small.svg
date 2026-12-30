@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="-120 -120 1240 1240">
+  <title>PagaLink — App icon · small sizes</title>
+  <defs>
+    <linearGradient id="tile" x1="0.4" y1="0" x2="0.6" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f7fbff"/>
+    </linearGradient>
+    <linearGradient id="ocean" x1="0.24" y1="0.88" x2="0.79" y2="0" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#033eaf"/>
+      <stop offset="0.5" stop-color="#00b8d9"/>
+      <stop offset="1" stop-color="#2eebce"/>
+    </linearGradient>
+    <linearGradient id="tide" x1="0.12" y1="0.86" x2="0.84" y2="0.02" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#0064c4"/>
+      <stop offset="0.5" stop-color="#0ac9de"/>
+      <stop offset="1" stop-color="#30e6d5"/>
+    </linearGradient>
+    <linearGradient id="depth" x1="0.5" y1="0.25" x2="0.5" y2="0.93" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#008efa"/>
+      <stop offset="1" stop-color="#0044bd"/>
+    </linearGradient>
+  </defs>
+  <path d="M500 1H334C222 1 161 6 110 35C78 53 53 78 35 110C6 161 1 222 1 334V666C1 778 6 839 35 890C53 922 78 947 110 965C161 994 222 999 334 999H666C778 999 839 994 890 965C922 947 947 922 965 890C994 839 999 778 999 666V334C999 222 994 161 965 110C947 78 922 53 890 35C839 6 778 1 666 1Z" fill="url(#tile)"/>
+  <g transform="translate(500 505) scale(26.5) translate(-18 -18)">
+    <path d="M18 2.08C14.33 4.3 10.47 5.76 6.1 7.18Q3.85 7.92 3.58 10.46C2.84 18.4 4.39 24.14 8.32 28.17C5.41 22.12 9.14 16.31 15.47 13.11C20.09 10.78 22.71 8.3 23.62 4.69Q20.87 3.67 18 2.08Z" fill="url(#ocean)"/>
+    <path d="M8.95 25.48C8.39 21.24 11.74 17.6 16.97 14.98C21.7 12.61 24.69 9.78 25.85 5.5L29.85 6.8Q32.01 7.54 32.47 9.76C31.41 14.22 27.33 16.85 21.93 17.76C15.4 18.86 10.33 20.41 8.95 25.48Z" fill="url(#tide)"/>
+    <path d="M10.07 25.21C12.12 21.49 16.37 20.86 22.33 19.98C27.74 19.17 30.9 17.35 32.68 14.74C32.03 23.68 27.41 29.65 19.46 33.57Q18.08 34.24 16.75 33.64Q13.91 32.35 11.32 30.52A3.57 3.57 0 1 0 10.07 25.21Z" fill="url(#depth)"/>
+  </g>
+</svg>

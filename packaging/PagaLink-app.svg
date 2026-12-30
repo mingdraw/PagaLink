@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-120 -120 1240 1240">
+  <title>PagaLink — App icon</title>
+  <defs>
+    <linearGradient id="tile" x1="0.44" y1="0" x2="0.56" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.52" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F8FBFF"/>
+    </linearGradient>
+    <linearGradient id="ocean" x1="96" y1="428" x2="358" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#043aa7"/>
+      <stop offset="0.28" stop-color="#0063be"/>
+      <stop offset="0.61" stop-color="#00b2d7"/>
+      <stop offset="0.82" stop-color="#0cdbd6"/>
+      <stop offset="1" stop-color="#41f0ce"/>
+    </linearGradient>
+    <linearGradient id="inlet" x1="148" y1="465" x2="226" y2="247" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0576df"/>
+      <stop offset="0.21" stop-color="#09adfc"/>
+      <stop offset="0.3" stop-color="#42c1f8"/>
+      <stop offset="0.46" stop-color="#a3e6ff"/>
+      <stop offset="0.68" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tide" x1="146" y1="428" x2="478" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0050b8"/>
+      <stop offset="0.27" stop-color="#007bbb"/>
+      <stop offset="0.63" stop-color="#00c2df"/>
+      <stop offset="1" stop-color="#39ead4"/>
+    </linearGradient>
+    <linearGradient id="crest" x1="227" y1="381" x2="400" y2="299" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0cb6f5"/>
+      <stop offset="0.45" stop-color="#059afa"/>
+      <stop offset="1" stop-color="#008afb"/>
+    </linearGradient>
+    <linearGradient id="depth" x1="255" y1="390" x2="315" y2="557" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#002889"/>
+      <stop offset="0.32" stop-color="#003faf"/>
+      <stop offset="0.73" stop-color="#005bd5"/>
+      <stop offset="1" stop-color="#0076eb"/>
+    </linearGradient>
+  </defs>
+  <path d="M500 1H334C222 1 161 6 110 35C78 53 53 78 35 110C6 161 1 222 1 334V666C1 778 6 839 35 890C53 922 78 947 110 965C161 994 222 999 334 999H666C778 999 839 994 890 965C922 947 947 922 965 890C994 839 999 778 999 666V334C999 222 994 161 965 110C947 78 922 53 890 35C839 6 778 1 666 1Z" fill="url(#tile)"/>
+  <g transform="translate(500 500) scale(1.64) translate(-300 -302)">
+    <path d="M145 468C88 386 146 284 258 237C347 194 385 145 394 99L428 110C417 165 374 214 298 252C241 286 113 348 145 468Z" fill="url(#inlet)"/>
+    <path d="M300 58C237 94 180 117 107 140C81 148 73 162 70 187C59 298 77 396 145 468C96 386 151 291 259 239C348 196 386 147 394 99Q347 82 300 58Z" fill="url(#ocean)"/>
+    <path d="M145 468C104 347 238 280 297 250C373 212 416 163 428 110L494 132C517 140 527 154 529 175C515 243 442 289 362 302C241 322 130 354 145 468Z" fill="url(#tide)"/>
+    <path d="M159 416C185 374 254 343 343 335C445 326 500 292 532 243C531 305 517 360 489 405C446 476 371 527 322 554Q301 565 280 556Q227 536 188 506A55.8 55.8 0 1 0 159 416Z" fill="url(#depth)"/>
+    <path d="M159 416C185 374 254 343 343 335C445 326 500 292 532 243C531 305 517 360 489 405C465 427 397 452 302 411C243 386 192 375 159 416Z" fill="url(#crest)"/>
+  </g>
+</svg>

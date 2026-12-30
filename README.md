@@ -124,7 +124,9 @@ cargo fmt --all -- --check
 
 ### 图标与品牌资源
 
-应用图标由 [scripts/brand.swift](scripts/brand.swift) 绘制（在 macOS 运行 `bash scripts/brand.sh` 重新生成资源），托盘图标为 [packaging/PagaLink-tray.svg](packaging/PagaLink-tray.svg)。各 VPN 使用独立的 [SVG 图标](apps/desktop/assets/vpn)，`currentColor` 为主色，继承的 `fill` 为辅助色；调整浅色、深色主题的配色只需修改 [vpn_icons.rs](apps/desktop/src/ui/vpn_icons.rs) 中对应的两组颜色。
+应用图标使用[曲线盾牌](packaging/PagaLink-app.svg)，48 像素及以下使用[小尺寸稿](packaging/PagaLink-small.svg)。修改后在 macOS 运行 `bash scripts/brand.sh`，重新生成窗口和 Linux 使用的 PNG、Windows 的 ICO 及 macOS 的 ICNS。桌面端直接嵌入[托盘图标](packaging/PagaLink-tray.svg)，右下角为连接状态点留白。
+
+各 VPN 使用独立的 [SVG 图标](apps/desktop/assets/vpn)，`currentColor` 为主色，继承的 `fill` 为辅助色。调整浅色、深色主题的配色只需修改 [vpn_icons.rs](apps/desktop/src/ui/vpn_icons.rs) 中对应的两组颜色。
 
 更多单插件兼容细节与独立发布说明见[插件架构与接入](docs/plugins.md)和[自动更新与发布](docs/releases.md)。
 
