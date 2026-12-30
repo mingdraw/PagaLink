@@ -4561,3 +4561,249 @@ fn topbar_nav_stays_centered_across_asymmetric_platform_chrome(cx: &mut TestAppC
         .unwrap();
     }
 }
+
+#[test]
+fn preview_order_matches_move_profile_and_handles_cancel_and_optimistic_drop() {
+    use super::order::{DragState, PendingDrop, preview_order};
+    let config = Arc::new(Settings::default());
+    let id = Uuid::new_v4();
+    let drag = |from, target, inside_grid| {
+        Some(DragState {
+            profile: id,
+            version: 1,
+            from,
+            target,
+            inside_grid,
+        })
+    };
+    assert_eq!(
+        preview_order(5, drag(0, 2, true), None),
+        vec![1, 2, 0, 3, 4]
+    );
+    assert_eq!(
+        preview_order(5, drag(4, 1, true), None),
+        vec![0, 4, 1, 2, 3]
+    );
+    assert_eq!(
+        preview_order(5, drag(2, 2, true), None),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        preview_order(5, drag(0, 2, false), None),
+        vec![0, 1, 2, 3, 4]
+    );
+    let pending = PendingDrop {
+        config,
+        from: 0,
+        target: 3,
+        at: std::time::Instant::now(),
+    };
+    assert_eq!(preview_order(5, None, Some(&pending)), vec![1, 2, 3, 0, 4]);
+    assert_eq!(
+        preview_order(5, drag(0, 2, false), Some(&pending)),
+        vec![0, 1, 2, 3, 4]
+    );
+}
+
+#[gpui_kit::test]
+fn vpn_matrix_drag_supports_live_reflow_cancel_and_button_isolation(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+    let mut cfg = Settings::default();
+    let ids: Vec<Uuid> = (0..5)
+        .map(|i| {
+            let mut p = Profile::demo(i % 2 == 0);
+            p.alias = format!("节点 {i}");
+            let id = p.id;
+            cfg.profiles.push(p);
+            id
+        })
+        .collect();
+    crate::backend::prepare_entries(&mut cfg);
+    mount(cx, 1080., 800., cfg, |w, _, rx, cx| {
+        let main = w
+            .root::<Root>()
+            .flatten()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Dashboard>()
+            .unwrap();
+        let modifiers = w.modifiers();
+        let send_move = |w: &mut Window, cx: &mut App, position, pressed| {
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: pressed,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        };
+        let send_down = |w: &mut Window, cx: &mut App, position| {
+            w.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        };
+        let send_up = |w: &mut Window, cx: &mut App, position| {
+            w.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        };
+        let card = |i: usize| SharedString::from(format!("detail{}", ids[i]));
+        let slot_center = |w: &Window, idx: usize| w.find(("overview-slot", idx)).bounds().center();
+
+        // 1. Drag card 0 across card 2 -> live reflow + MoveProfile { 0 -> 2 }.
+        let start = slot_center(w, 0);
+        let slot1 = slot_center(w, 1);
+        let slot2 = slot_center(w, 2);
+        let slot2_bounds = w.find(("overview-slot", 2usize)).bounds();
+        let slot0_bounds = w.find(("overview-slot", 0usize)).bounds();
+        send_down(w, cx, start);
+        w.draw(cx).clear(cx);
+        send_move(
+            w,
+            cx,
+            point(start.x + px(12.), start.y),
+            Some(MouseButton::Left),
+        );
+        w.render_frame(cx);
+        assert!(cx.has_active_drag());
+        send_move(w, cx, slot2, Some(MouseButton::Left));
+        w.render_frame(cx);
+        assert_eq!(
+            main.read(cx)
+                .drag
+                .map(|d| (d.from, d.target, d.inside_grid)),
+            Some((0, 2, true))
+        );
+        let drop_bounds = w.find("overview-drop-slot").bounds();
+        assert!((drop_bounds.left() - slot2_bounds.left()).abs() < px(1.));
+        let card1_pos = w.find(card(1)).bounds();
+        assert!(
+            card1_pos.left() >= slot0_bounds.left() && card1_pos.right() <= slot0_bounds.right()
+        );
+        let card2_pos = w.find(card(2)).bounds();
+        assert!(card2_pos.left() > slot0_bounds.right() && card2_pos.left() < slot2_bounds.left());
+        send_up(w, cx, slot2);
+        w.render_frame(cx);
+        assert!(!cx.has_active_drag());
+        assert!(main.read(cx).drag.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::MoveProfile { profile, target, .. }) if profile == ids[0] && target == ids[2]
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Clear optimistic drop before next case.
+        main.update(cx, |s, _| s.pending_drop = None);
+        w.render_frame(cx);
+
+        // 2. Drag card 0 into trailing empty cell in row 2 -> target last slot (4).
+        let start = slot_center(w, 0);
+        let tail = w.find(("overview-tail", 2usize)).bounds().center();
+        send_down(w, cx, start);
+        w.draw(cx).clear(cx);
+        send_move(
+            w,
+            cx,
+            point(start.x + px(12.), start.y),
+            Some(MouseButton::Left),
+        );
+        w.render_frame(cx);
+        send_move(w, cx, tail, Some(MouseButton::Left));
+        w.render_frame(cx);
+        assert_eq!(
+            main.read(cx)
+                .drag
+                .map(|d| (d.from, d.target, d.inside_grid)),
+            Some((0, 4, true))
+        );
+        send_up(w, cx, tail);
+        w.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::MoveProfile { profile, target, .. }) if profile == ids[0] && target == ids[4]
+        ));
+        assert!(rx.try_recv().is_err());
+
+        main.update(cx, |s, _| s.pending_drop = None);
+        w.render_frame(cx);
+
+        // 3. Drag card 0 outside the matrix onto metric-traffic and release -> cancel.
+        let start = slot_center(w, 0);
+        let outside = w.find("metric-traffic").bounds().center();
+        send_down(w, cx, start);
+        w.draw(cx).clear(cx);
+        send_move(
+            w,
+            cx,
+            point(start.x + px(12.), start.y),
+            Some(MouseButton::Left),
+        );
+        w.render_frame(cx);
+        send_move(w, cx, outside, Some(MouseButton::Left));
+        w.render_frame(cx);
+        assert_eq!(main.read(cx).drag.map(|d| d.inside_grid), Some(false));
+        send_up(w, cx, outside);
+        w.render_frame(cx);
+        assert!(!cx.has_active_drag());
+        assert!(main.read(cx).drag.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // 4. Drag card 0 over slot 1 and press Escape -> cancel.
+        let start = slot_center(w, 0);
+        send_down(w, cx, start);
+        w.draw(cx).clear(cx);
+        send_move(
+            w,
+            cx,
+            point(start.x + px(12.), start.y),
+            Some(MouseButton::Left),
+        );
+        w.render_frame(cx);
+        send_move(w, cx, slot1, Some(MouseButton::Left));
+        w.render_frame(cx);
+        assert!(cx.has_active_drag());
+        w.press("escape", cx);
+        assert!(!cx.has_active_drag());
+        assert!(main.read(cx).drag.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // 5. Pressing an interactive button on the card and moving 20px does not start a drag.
+        let btn_center = w
+            .find(SharedString::from(format!("start{}", ids[0])))
+            .bounds()
+            .center();
+        send_down(w, cx, btn_center);
+        w.draw(cx).clear(cx);
+        send_move(
+            w,
+            cx,
+            point(btn_center.x + px(20.), btn_center.y),
+            Some(MouseButton::Left),
+        );
+        w.render_frame(cx);
+        assert!(!cx.has_active_drag());
+        assert!(main.read(cx).drag.is_none());
+        send_up(w, cx, point(btn_center.x + px(20.), btn_center.y));
+        w.render_frame(cx);
+        assert!(rx.try_recv().is_err());
+    });
+}

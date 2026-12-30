@@ -35,6 +35,11 @@ pub(super) fn vpn_grid_columns(content_width: f32, count: usize) -> usize {
     fit.min(count.max(1))
 }
 
+pub(super) fn vpn_card_width(content_width: f32, cols: usize) -> f32 {
+    ((content_width - CARD_GAP * cols.saturating_sub(1) as f32) / cols.max(1) as f32)
+        .max(MIN_CARD_W)
+}
+
 fn compact_host(gateway: &str) -> &str {
     let trimmed = gateway.trim();
     trimmed
@@ -51,6 +56,7 @@ pub(super) struct Overview {
     colors: Colors,
     unresolved: usize,
     viewport_w: f32,
+    pub(super) card_w: f32,
     topbar_h: f32,
     chrome: TopbarChrome,
     topbar: Entity<Part>,
@@ -79,7 +85,7 @@ impl Render for Part {
                 let v = &parts.frame;
                 match self.row {
                     Some(i) => dashboard
-                        .vpn_row(v, i, parts.can_connect, parts.colors, cx)
+                        .vpn_row(v, i, parts.can_connect, parts.card_w, parts.colors, cx)
                         .into_any_element(),
                     None => dashboard.topbar(
                         parts.unresolved,
@@ -122,6 +128,7 @@ impl Dashboard {
         v: &Arc<View>,
         c: Colors,
         viewport_w: f32,
+        content_w: f32,
         topbar_h: f32,
         chrome: TopbarChrome,
         cx: &mut Ui,
@@ -145,6 +152,8 @@ impl Dashboard {
             return unresolved;
         }
         let can_connect = v.config.profiles.iter().any(|p| !v.phase(p.id).active());
+        let cols = vpn_grid_columns(content_w, v.config.profiles.len());
+        let card_w = vpn_card_width(content_w, cols);
         if let Some(parts) = &mut self.overview
             && parts.colors.dark == c.dark
             && Arc::ptr_eq(&parts.frame.config, &v.config)
@@ -156,6 +165,7 @@ impl Dashboard {
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
             parts.viewport_w = viewport_w;
+            parts.card_w = card_w;
             parts.topbar_h = topbar_h;
             parts.chrome = chrome;
             if size_changed {
@@ -176,6 +186,7 @@ impl Dashboard {
                 colors: c,
                 unresolved,
                 viewport_w,
+                card_w,
                 topbar_h,
                 chrome,
                 can_connect,
@@ -1121,6 +1132,21 @@ impl Dashboard {
             );
 
         let can_connect = parts.can_connect;
+        let active_drag = self.drag.filter(|d| {
+            cx.has_active_drag()
+                && d.version == v.version
+                && d.target < count
+                && v.config
+                    .profiles
+                    .get(d.from)
+                    .is_some_and(|p| p.id == d.profile)
+        });
+        let optimistic = self.pending_drop.as_ref().filter(|p| {
+            active_drag.is_none()
+                && Arc::ptr_eq(&p.config, &v.config)
+                && p.at.elapsed() < Duration::from_millis(600)
+        });
+        let display_order = order::preview_order(count, active_drag, optimistic);
         let start = if self.selected.is_empty() {
             "连接全部".into()
         } else {
@@ -1149,6 +1175,19 @@ impl Dashboard {
                 Style::Link,
                 |s, w, cx| s.go(Page::Rules, w, cx),
             ))
+            .when_some(active_drag, |r, d| {
+                let (label, fg, bg) = if d.inside_grid {
+                    ("拖动排序中 · 松开落位 · Esc 取消", c.cyan, c.tint)
+                } else {
+                    ("拖回矩阵内放置 · Esc 取消", c.warn, c.soft(c.warn))
+                };
+                r.child(
+                    badge(label, fg, bg)
+                        .font_family(mono_font())
+                        .border_1()
+                        .border_color(rgb(c.edge(fg))),
+                )
+            })
             .child(div().flex_1())
             .child(
                 row()
@@ -1186,17 +1225,40 @@ impl Dashboard {
             );
 
         let cols = vpn_grid_columns(content_w, count);
+        let slot_indices: Vec<usize> = (0..count).collect();
+        let rows = parts.rows.clone();
         let mut grid = col().flex_none().w_full().gap(px(CARD_GAP));
-        for chunk in parts.rows.chunks(cols) {
+        for chunk in slot_indices.chunks(cols) {
             let mut r = row().flex_none().w_full().gap(px(CARD_GAP));
-            for part in chunk {
-                r = r.child(
-                    part.clone()
-                        .cached(StyleRefinement::default().flex_1().min_w_0().h(px(CARD_H))),
-                );
+            for &slot_idx in chunk {
+                let display_idx = display_order[slot_idx];
+                let slot_content = if let Some(d) = active_drag
+                    && ((d.inside_grid && slot_idx == d.target)
+                        || (!d.inside_grid && slot_idx == d.from))
+                {
+                    order::drop_slot(v, d, slot_idx, c).into_any_element()
+                } else {
+                    rows[display_idx]
+                        .clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element()
+                };
+                let slot_node = div().id(("overview-slot", slot_idx));
+                #[cfg(test)]
+                let slot_node = gpui_kit::test::TestSupportExt::test_support(slot_node);
+                let slot_node = slot_node
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(CARD_H))
+                    .child(slot_content);
+                r = r.child(order::slot_target(slot_node, slot_idx, cx));
             }
-            for _ in chunk.len()..cols {
-                r = r.child(div().flex_1().min_w_0());
+            for tail_col in chunk.len()..cols {
+                let tail_node = div().id(("overview-tail", tail_col));
+                #[cfg(test)]
+                let tail_node = gpui_kit::test::TestSupportExt::test_support(tail_node);
+                let tail_node = tail_node.flex_1().min_w_0().h(px(CARD_H));
+                r = r.child(order::tail_target(tail_node, count.saturating_sub(1), cx));
             }
             grid = grid.child(r);
         }
@@ -1211,6 +1273,7 @@ impl Dashboard {
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .child(grid.pb(px(pad_y)));
+            let matrix_scroll = order::matrix_surface(matrix_scroll, cx);
             column
                 .w_full()
                 .flex_1()
@@ -1218,13 +1281,15 @@ impl Dashboard {
                 .child(matrix_header)
                 .child(matrix_scroll)
         } else {
+            let matrix_grid =
+                order::matrix_surface(div().id("vpn-matrix-grid").w_full().child(grid), cx);
             column.child(
                 col()
                     .w_full()
                     .gap(px(10.))
                     .mt(px(2.))
                     .child(matrix_header)
-                    .child(grid),
+                    .child(matrix_grid),
             )
         }
     }
@@ -1234,6 +1299,7 @@ impl Dashboard {
         v: &View,
         index: usize,
         _can_connect: bool,
+        card_w: f32,
         c: Colors,
         cx: &mut Ui,
     ) -> Stateful<Div> {
@@ -1243,6 +1309,11 @@ impl Dashboard {
         let phase = v.phase(id);
         let problem = v.connection_error(id);
         let approval = v.approval_notice(id);
+        let (phase_label, phase_color) = if let Some((label, _)) = approval {
+            (SharedString::from(label), c.warn)
+        } else {
+            (SharedString::from(v.phase_label(id)), c.state(phase))
+        };
         let border_color = if phase == Phase::Ready {
             c.edge(c.good)
         } else if phase == Phase::Waiting || approval.is_some() {
@@ -1257,91 +1328,93 @@ impl Dashboard {
             .lock()
             .map(|t| t.profile_rates(id))
             .unwrap_or((0.0, 0.0));
-        let meta = if let Some((label, _)) = approval {
-            text(label, 11., c.warn).font_family(mono_font()).truncate()
+        let (meta_text, meta) = if let Some((label, _)) = approval {
+            (
+                label.to_owned(),
+                text(label, 11., c.warn).font_family(mono_font()).truncate(),
+            )
         } else if let Some(message) = &problem {
-            text(message.clone(), 11., c.bad)
-                .font_family(mono_font())
-                .truncate()
+            (
+                message.clone(),
+                text(message.clone(), 11., c.bad)
+                    .font_family(mono_font())
+                    .truncate(),
+            )
         } else if let Some(s) = v.sessions.get(&id).filter(|s| s.phase == Phase::Ready)
             && let Some(snapshot) = s.snapshot.as_ref()
         {
             if rx_rate > 1.0 || tx_rate > 1.0 {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .truncate()
-                    .child(
-                        text(
-                            format!("↓ {}", telemetry::format_rate(rx_rate)),
-                            11.,
-                            c.cyan,
-                        )
-                        .font_family(mono_font()),
-                    )
-                    .child(
-                        text(
-                            format!("↑ {}", telemetry::format_rate(tx_rate)),
-                            11.,
-                            c.violet,
-                        )
-                        .font_family(mono_font()),
-                    )
+                let rx_s = format!("↓ {}", telemetry::format_rate(rx_rate));
+                let tx_s = format!("↑ {}", telemetry::format_rate(tx_rate));
+                (
+                    format!("{rx_s}  {tx_s}"),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .truncate()
+                        .child(text(rx_s, 11., c.cyan).font_family(mono_font()))
+                        .child(text(tx_s, 11., c.violet).font_family(mono_font())),
+                )
             } else if s.sent > 0 || s.received > 0 {
-                text(
-                    format!(
-                        "{} 路由 · ↓ {} ↑ {}",
-                        snapshot.resources.len(),
-                        bytes(s.received),
-                        bytes(s.sent)
-                    ),
-                    11.,
-                    c.sub,
+                let label = format!(
+                    "{} 路由 · ↓ {} ↑ {}",
+                    snapshot.resources.len(),
+                    bytes(s.received),
+                    bytes(s.sent)
+                );
+                (
+                    label.clone(),
+                    text(label, 11., c.sub).font_family(mono_font()).truncate(),
                 )
-                .font_family(mono_font())
-                .truncate()
             } else {
-                text(
-                    format!("{} 项在线路由", snapshot.resources.len()),
-                    11.,
-                    c.sub,
+                let label = format!("{} 项在线路由", snapshot.resources.len());
+                (
+                    label.clone(),
+                    text(label, 11., c.sub).font_family(mono_font()).truncate(),
                 )
-                .font_family(mono_font())
-                .truncate()
             }
         } else if phase.active() {
-            text(v.phase_label(id), 11., c.state(phase))
-                .font_family(mono_font())
-                .truncate()
+            let label = v.phase_label(id);
+            (
+                label.to_owned(),
+                text(label, 11., c.state(phase))
+                    .font_family(mono_font())
+                    .truncate(),
+            )
         } else {
             let host = compact_host(&p.gateway);
-            text(
-                if host.is_empty() {
-                    "点击连接".to_owned()
-                } else {
-                    host.to_owned()
-                },
-                11.,
-                c.sub,
+            let label = if host.is_empty() {
+                "点击连接".to_owned()
+            } else {
+                host.to_owned()
+            };
+            (
+                label.clone(),
+                text(label, 11., c.sub).font_family(mono_font()).truncate(),
             )
-            .font_family(mono_font())
-            .truncate()
         };
         let check = if self.selected.contains(&id) {
             "square-check"
         } else {
             "square"
         };
-        let identity = row()
-            .id(SharedString::from(format!("detail{id}")))
+        let card_group = SharedString::from(format!("vpn-card-{id}"));
+        let identity = row().id(SharedString::from(format!("detail{id}")));
+        #[cfg(test)]
+        let identity = gpui_kit::test::TestSupportExt::test_support(identity);
+        let identity = identity
+            .role(Role::Button)
+            .aria_label(p.alias.clone())
             .cursor_pointer()
             .flex_1()
             .min_w_0()
             .gap(px(8.))
-            .when(count > 1, |r| r.child(order::grip(c)))
+            .when(count > 1, |r| {
+                r.child(order::grip(card_group.clone(), id, c))
+            })
             .child(profile_icon(p, c))
             .child(
                 col()
@@ -1354,7 +1427,11 @@ impl Dashboard {
                             .font_family(mono_font())
                             .truncate(),
                     ),
-            );
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.go(Page::Details(id), w, cx);
+                cx.notify();
+            }));
         let action = if phase == Phase::Waiting {
             "去验证"
         } else if phase.active() {
@@ -1370,13 +1447,13 @@ impl Dashboard {
             .pt(px(11.))
             .pb(px(8.))
             .gap(px(8.))
-            .child(order::source(identity, v, index, c, cx))
+            .child(identity)
             .child(
                 row()
                     .flex_none()
                     .gap(px(4.))
                     .child(status_badge(v, id, c))
-                    .child(btn(
+                    .child(order::stop_drag_press(btn(
                         cx,
                         c,
                         format!("go{id}"),
@@ -1384,7 +1461,7 @@ impl Dashboard {
                         "",
                         Style::Link,
                         move |s, w, cx| s.go(Page::Details(id), w, cx),
-                    )),
+                    ))),
             );
         let bottom_tier = row()
             .w_full()
@@ -1399,7 +1476,7 @@ impl Dashboard {
                     .min_w_0()
                     .gap(px(6.))
                     .when(!phase.active(), |r| {
-                        r.child(btn(
+                        r.child(order::stop_drag_press(btn(
                             cx,
                             c,
                             format!("check{id}"),
@@ -1416,11 +1493,11 @@ impl Dashboard {
                                     App::notify(cx, part.entity_id());
                                 }
                             },
-                        ))
+                        )))
                     })
                     .child(div().flex_1().min_w_0().child(meta)),
             )
-            .child(components::toggle_pill(
+            .child(order::stop_drag_press(components::toggle_pill(
                 cx,
                 c,
                 format!("start{id}"),
@@ -1436,9 +1513,19 @@ impl Dashboard {
                         s.connect(id, w, cx);
                     }
                 },
-            ));
+            )));
+        let preview_info = order::CardPreviewInfo {
+            alias: SharedString::from(p.alias.clone()),
+            protocol: p.protocol,
+            phase_label,
+            phase_color,
+            meta: SharedString::from(meta_text),
+            card_w,
+            card_h: CARD_H,
+        };
         let card_node = col()
-            .id(("overview-row", index))
+            .id(card_group.clone())
+            .group(card_group)
             .w_full()
             .h_full()
             .gap_0()
@@ -1457,7 +1544,7 @@ impl Dashboard {
                     .bg(theme::rgba_hex(c.line, if c.dark { 0x70 } else { 0x99 })),
             )
             .child(bottom_tier);
-        order::target(card_node, id, index, c, cx)
+        order::card_source(card_node, v, index, preview_info, c, cx)
     }
 
     pub(super) fn preferences(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {

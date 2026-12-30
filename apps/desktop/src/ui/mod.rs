@@ -539,6 +539,8 @@ pub struct Dashboard {
     connections: connections::Listing,
     field_error: Option<validation::FieldError>,
     scroll: ScrollHandle,
+    drag: Option<order::DragState>,
+    pending_drop: Option<order::PendingDrop>,
     topbar_dragging: bool,
     creds_expanded: Option<bool>,
     logs_expanded: Option<bool>,
@@ -578,6 +580,7 @@ pub struct Dashboard {
     node_details: Option<(Uuid, u64)>,
     certificate_dialog: Option<certificate::ConnectionDialog>,
     _appearance: Subscription,
+    _drag_escape: Subscription,
     #[cfg(target_os = "linux")]
     _button_layout: Subscription,
 }
@@ -830,6 +833,24 @@ impl Dashboard {
                 cx.notify();
             }
         });
+        let main_window = window.window_handle();
+        let dashboard = cx.weak_entity();
+        let _drag_escape = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != main_window
+                || event.keystroke.key != "escape"
+                || event.keystroke.modifiers.modified()
+            {
+                return;
+            }
+            let _ = dashboard.update(cx, |s, cx| {
+                if s.drag.is_some() || cx.has_active_drag() {
+                    s.drag = None;
+                    cx.stop_active_drag(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            });
+        });
         #[cfg(target_os = "linux")]
         let _button_layout = cx.observe_button_layout_changed(window, |_, _, cx| cx.notify());
         Self {
@@ -847,6 +868,8 @@ impl Dashboard {
             connections: Default::default(),
             field_error: None,
             scroll: ScrollHandle::new(),
+            drag: None,
+            pending_drop: None,
             topbar_dragging: false,
             creds_expanded: None,
             logs_expanded: None,
@@ -884,6 +907,7 @@ impl Dashboard {
             node_details: None,
             certificate_dialog: None,
             _appearance,
+            _drag_escape,
             #[cfg(target_os = "linux")]
             _button_layout,
         }
@@ -1784,12 +1808,19 @@ impl Render for Dashboard {
         };
         let pinned_home =
             self.page == Page::Home && !view.config.profiles.is_empty() && viewport_h >= 540.;
-        let unresolved = self.prepare_overview(&view, c, viewport_w, topbar_h, chrome, cx);
+        if self.drag.is_some() && !cx.has_active_drag() {
+            self.drag = None;
+        }
+        if self.pending_drop.as_ref().is_some_and(|p| {
+            !Arc::ptr_eq(&p.config, &view.config) || p.at.elapsed() >= Duration::from_millis(600)
+        }) {
+            self.pending_drop = None;
+        }
+        let content_w = (viewport_w - pad_x * 2.).max(320.);
+        let unresolved =
+            self.prepare_overview(&view, c, viewport_w, content_w, topbar_h, chrome, cx);
         let body = match self.page {
-            Page::Home => {
-                let content_w = (viewport_w - pad_x * 2.).max(320.);
-                self.home(&view, content_w, pad_y, pinned_home, c, cx)
-            }
+            Page::Home => self.home(&view, content_w, pad_y, pinned_home, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),
             Page::Edit(id) => {
                 self.poll_clash_preview(&view, cx);
