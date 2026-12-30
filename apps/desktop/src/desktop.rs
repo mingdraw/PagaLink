@@ -1577,6 +1577,11 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         if let Some(handle) = main_window.get() {
                             let _ = handle.update(cx, |_, w, cx| refresh_view(&last_view, &view, w, cx));
                         }
+                        #[cfg(any(
+                            not(target_os = "linux"),
+                            test,
+                            all(feature = "visual-check", debug_assertions)
+                        ))]
                         if let Some(handle) = popover_window.get() {
                             let _ = handle.update(cx, |_, w, cx| {
                                 refresh_popover(&last_view, &view, w, cx)
@@ -1588,6 +1593,11 @@ pub fn run() -> pagalink_contracts::Result<()> {
                             if let Ok(mut t) = telemetry.lock() {
                                 t.record(&view);
                             }
+                            #[cfg(any(
+                                not(target_os = "linux"),
+                                test,
+                                all(feature = "visual-check", debug_assertions)
+                            ))]
                             if let Some(handle) = popover_window.get() {
                                 let _ = handle.update(cx, |_, w, cx| {
                                     refresh_popover_telemetry(w, cx)
