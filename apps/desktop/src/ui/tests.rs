@@ -4902,3 +4902,25 @@ fn vpn_matrix_drag_supports_live_reflow_cancel_and_button_isolation(cx: &mut Tes
         assert!(rx.try_recv().is_err());
     });
 }
+
+#[gpui_kit::test]
+fn empty_overview_keeps_three_hero_cards_and_quick_adds_protocol(cx: &mut TestAppContext) {
+    mount(cx, 1080., 725., Settings::default(), |w, _, _, cx| {
+        w.render_frame(cx);
+        let telemetry = w.find("hero-telemetry");
+        let distribution = w.find("hero-distribution");
+        let entry = w.find("hero-entry");
+        assert!(telemetry.visible());
+        assert!(distribution.visible());
+        assert!(entry.visible());
+        assert!((telemetry.bounds().top() - distribution.bounds().top()).abs() <= px(1.));
+        assert!((distribution.bounds().top() - entry.bounds().top()).abs() <= px(1.));
+        assert!(telemetry.bounds().right() < distribution.bounds().left());
+        assert!(distribution.bounds().right() < entry.bounds().left());
+        assert!(w.find("first").visible());
+
+        w.click("welcome-proto-tailscale", cx);
+        w.render_frame(cx);
+        assert!(w.find("设备名称").visible());
+    });
+}

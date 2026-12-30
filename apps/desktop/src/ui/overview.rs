@@ -598,82 +598,6 @@ impl Dashboard {
                     |s, w, cx| s.go(Page::Edit(None), w, cx),
                 )),
         );
-        if count == 0 {
-            column = column.child(self.global_entry(v, c, cx));
-            return column
-                .child(
-                    card(c).border_color(rgb(c.border_glow)).p_0().child(
-                        col()
-                            .items_center()
-                            .py(px(30.))
-                            .px(px(24.))
-                            .gap(px(12.))
-                            .child(
-                                row()
-                                    .gap(px(14.))
-                                    .child(mark("database", c.cyan, c.soft(c.cyan)).size(px(44.)))
-                                    .child(icon("ellipsis", 18., c.muted))
-                                    .child(brand(58.))
-                                    .child(icon("ellipsis", 18., c.muted))
-                                    .child(mark("globe", c.good, c.soft(c.good)).size(px(44.))),
-                            )
-                            .child(
-                                col()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .mt(px(8.))
-                                    .child(title("多内网并发控制中心", 20., c.ink))
-                                    .child(text(
-                                        "每个 VPN 独立运行隔离会话，同域名同 IP 也能精确选路。",
-                                        13.5,
-                                        c.sub,
-                                    )),
-                            )
-                            .child(row().mt(px(6.)).child(btn(
-                                cx,
-                                c,
-                                "first",
-                                "plus",
-                                "添加第一个连接",
-                                Style::Primary,
-                                |s, w, cx| s.go(Page::Edit(None), w, cx),
-                            ))),
-                    ),
-                )
-                .child(
-                    card(c)
-                        .gap(px(10.))
-                        .child(title("支持的连接协议", 14., c.ink))
-                        .children(Protocol::SUPPORTED.chunks(4).map(|group| {
-                            row().gap(px(10.)).children(group.iter().map(|&protocol| {
-                                row()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .px(px(12.))
-                                    .py(px(9.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(c.surface_alt))
-                                    .border_1()
-                                    .border_color(rgb(c.line))
-                                    .child(protocol_icon(protocol, 18., c))
-                                    .child(text(
-                                        if protocol == Protocol::Tailscale {
-                                            "Tailscale / Headscale"
-                                        } else {
-                                            protocol.label()
-                                        },
-                                        13.,
-                                        c.ink,
-                                    ))
-                            }))
-                        })),
-                )
-                .child(
-                    row()
-                        .child(icon("info", 14., c.muted))
-                        .child(subtitle("协议接入处于实验阶段，具体网关兼容性需验证。", c)),
-                );
-        }
         let received = v.sessions.values().map(|s| s.received).sum::<u64>();
         let sent = v.sessions.values().map(|s| s.sent).sum::<u64>();
         let flows = v.sessions.values().map(|s| s.flows).sum::<usize>();
@@ -689,7 +613,10 @@ impl Dashboard {
             })
             .unwrap_or((0.0, 0.0, 0.0, vec![]));
         let narrow_hero = content_w < 960.;
-        let telemetry_card = col()
+        let telemetry_node = col().id("hero-telemetry");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let telemetry_node = gpui_kit::test::TestSupportExt::test_support(telemetry_node);
+        let telemetry_card = telemetry_node
             .flex_1()
             .min_w_0()
             .gap_0()
@@ -810,7 +737,17 @@ impl Dashboard {
         };
         let palette = [c.cyan, c.good, c.violet, c.blue];
         let (dist_badge, center_val, center_lbl, slices, legend_items, footer_left, footer_right) =
-            if online > 0 {
+            if count == 0 {
+                (
+                    "待配置".to_owned(),
+                    "0".to_owned(),
+                    "配置",
+                    vec![],
+                    vec![],
+                    format!("分流规则 {}", v.config.rules.len()),
+                    "固定映射 0".to_owned(),
+                )
+            } else if online > 0 {
                 let mut entries: Vec<(String, f64, u64, usize)> = v
                     .config
                     .profiles
@@ -944,47 +881,54 @@ impl Dashboard {
             };
 
         let mut legend_col = col().flex_1().min_w_0().gap(px(5.)).justify_center();
-        for (name, val, frac, color) in legend_items {
-            let w_frac = frac.clamp(0.06, 1.0);
-            legend_col = legend_col.child(
-                col()
-                    .gap(px(2.))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(5.))
-                            .justify_between()
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .bg(rgb(color)),
-                                    )
-                                    .child(text(name, 10.5, c.ink).truncate()),
-                            )
-                            .child(text(val, 10.5, c.sub).flex_none().font_family(mono_font())),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(2.5))
-                            .rounded_full()
-                            .bg(rgb(c.surface_alt))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(w_frac))
-                                    .rounded_full()
-                                    .bg(rgb(color)),
-                            ),
-                    ),
-            );
+        if count == 0 {
+            legend_col = legend_col
+                .gap(px(2.))
+                .child(text("暂无已配置通道", 11.5, c.sub).font_weight(FontWeight::MEDIUM))
+                .child(text("添加 VPN 后展示协议与流量占比", 10.5, c.muted));
+        } else {
+            for (name, val, frac, color) in legend_items {
+                let w_frac = frac.clamp(0.06, 1.0);
+                legend_col = legend_col.child(
+                    col()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(px(5.))
+                                .justify_between()
+                                .child(
+                                    row()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(color)),
+                                        )
+                                        .child(text(name, 10.5, c.ink).truncate()),
+                                )
+                                .child(text(val, 10.5, c.sub).flex_none().font_family(mono_font())),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.5))
+                                .rounded_full()
+                                .bg(rgb(c.surface_alt))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(w_frac))
+                                        .rounded_full()
+                                        .bg(rgb(color)),
+                                ),
+                        ),
+                );
+            }
         }
 
         let dist_node = col().id("hero-distribution");
@@ -1066,6 +1010,180 @@ impl Dashboard {
                     ),
             );
 
+        let entry_node = div().id("hero-entry");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let entry_node = gpui_kit::test::TestSupportExt::test_support(entry_node);
+        let hero_row = row()
+            .flex_none()
+            .w_full()
+            .items_stretch()
+            .gap(px(12.))
+            .child(telemetry_card)
+            .child(distribution_card)
+            .child(
+                entry_node
+                    .w(px(entry_w))
+                    .flex_none()
+                    .child(self.global_entry(v, c, cx)),
+            );
+
+        column = column.child(hero_row);
+        if count == 0 {
+            let mut proto_grid = col().w_full().gap(px(8.));
+            let chunks: Vec<&[Protocol]> = Protocol::SUPPORTED.chunks(4).collect();
+            for (row_idx, group) in chunks.iter().enumerate() {
+                let mut r = row().w_full().gap(px(8.));
+                for &protocol in *group {
+                    let chip_id =
+                        SharedString::from(format!("welcome-proto-{}", protocol.plugin().id));
+                    let chip = row().id(chip_id);
+                    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+                    let chip = gpui_kit::test::TestSupportExt::test_support(chip);
+                    let chip = chip
+                        .min_w_0()
+                        .flex_1()
+                        .h(px(38.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.surface_alt))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
+                        .child(protocol_icon(protocol, 17., c))
+                        .child(
+                            text(
+                                if protocol == Protocol::Tailscale {
+                                    "Tailscale / Headscale"
+                                } else {
+                                    protocol.label()
+                                },
+                                12.5,
+                                c.ink,
+                            )
+                            .truncate(),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.go(Page::Edit(None), w, cx);
+                            s.select_protocol(protocol, w, cx);
+                        }));
+                    r = r.child(chip);
+                }
+                if row_idx + 1 == chunks.len() && group.len() < 4 {
+                    let plugins_chip = row().id("welcome-plugins");
+                    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+                    let plugins_chip = gpui_kit::test::TestSupportExt::test_support(plugins_chip);
+                    let plugins_chip = plugins_chip
+                        .min_w_0()
+                        .flex_1()
+                        .h(px(38.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.base))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
+                        .child(icon("blocks", 16., c.sub))
+                        .child(text("插件管理", 12.5, c.sub).flex_1().truncate())
+                        .child(icon("chevron-right", 13., c.muted))
+                        .on_click(cx.listener(|s, _, w, cx| s.go(Page::Plugins, w, cx)));
+                    r = r.child(plugins_chip);
+                }
+                proto_grid = proto_grid.child(r);
+            }
+            return column.child(
+                card(c)
+                    .border_color(rgb(c.border_glow))
+                    .p_0()
+                    .gap_0()
+                    .child(
+                        col()
+                            .items_center()
+                            .py(px(22.))
+                            .px(px(24.))
+                            .gap(px(10.))
+                            .child(
+                                row()
+                                    .gap(px(14.))
+                                    .child(mark("database", c.cyan, c.soft(c.cyan)).size(px(40.)))
+                                    .child(icon("ellipsis", 18., c.muted))
+                                    .child(brand(50.))
+                                    .child(icon("ellipsis", 18., c.muted))
+                                    .child(mark("globe", c.good, c.soft(c.good)).size(px(40.))),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .mt(px(4.))
+                                    .child(title("多内网并发控制中心", 19., c.ink))
+                                    .child(text(
+                                        "每个 VPN 独立运行隔离会话，同域名同 IP 也能精确选路。",
+                                        13.,
+                                        c.sub,
+                                    )),
+                            )
+                            .child(row().mt(px(4.)).child(btn(
+                                cx,
+                                c,
+                                "first",
+                                "plus",
+                                "添加第一个连接",
+                                Style::Primary,
+                                |s, w, cx| s.go(Page::Edit(None), w, cx),
+                            ))),
+                    )
+                    .child(line(c))
+                    .child(
+                        col()
+                            .w_full()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .gap(px(10.))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .gap(px(8.))
+                                            .child(title("选择协议快速添加", 13., c.ink))
+                                            .child(
+                                                badge(
+                                                    format!("{} 种协议", Protocol::SUPPORTED.len()),
+                                                    c.muted,
+                                                    c.soft(c.muted),
+                                                )
+                                                .font_family(mono_font()),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(5.))
+                                            .child(icon("info", 12.5, c.muted))
+                                            .child(
+                                                text(
+                                                    "协议接入处于实验阶段，具体网关兼容性需验证",
+                                                    11.5,
+                                                    c.muted,
+                                                )
+                                                .truncate(),
+                                            ),
+                                    ),
+                            )
+                            .child(proto_grid),
+                    ),
+            );
+        }
+
         let parts = self.overview.as_ref().expect("nonempty overview");
         let total_bytes = received.saturating_add(sent);
         let (rx_share, tx_share) = if total_bytes > 0 {
@@ -1117,32 +1235,16 @@ impl Dashboard {
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let traffic_tile = gpui_kit::test::TestSupportExt::test_support(traffic_tile);
 
-        column = column
-            .child(
-                row()
-                    .flex_none()
-                    .w_full()
-                    .items_stretch()
-                    .gap(px(12.))
-                    .child(telemetry_card)
-                    .child(distribution_card)
-                    .child(
-                        div()
-                            .w(px(entry_w))
-                            .flex_none()
-                            .child(self.global_entry(v, c, cx)),
-                    ),
-            )
-            .child(
-                row()
-                    .flex_none()
-                    .w_full()
-                    .gap(px(10.))
-                    .child(online_tile)
-                    .child(routes_tile)
-                    .child(flows_tile)
-                    .child(traffic_tile),
-            );
+        column = column.child(
+            row()
+                .flex_none()
+                .w_full()
+                .gap(px(10.))
+                .child(online_tile)
+                .child(routes_tile)
+                .child(flows_tile)
+                .child(traffic_tile),
+        );
 
         let can_connect = parts.can_connect;
         let active_drag = self.drag.filter(|d| {
