@@ -70,6 +70,11 @@ def verify_notices(resources, component_build=False):
                         member = f"netstack-smoltcp-{row['version']}/{name}"
                         require(z.read(member) == (ROOT / "third_party/netstack-smoltcp" / name).read_bytes(),
                                 f"outdated notice {member}")
+                if row["name"] == "hyper-util":
+                    for name in ("LICENSE", "PAGALINK.md"):
+                        member = f"hyper-util-{row['version']}/{name}"
+                        require(z.read(member) == (ROOT / "third_party/hyper-util" / name).read_bytes(),
+                                f"outdated notice {member}")
     actual = {}
     components = set()
     for row in rows:
@@ -114,6 +119,11 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
         require("v" + info["CFBundleShortVersionString"] == desktop_tag(), "unexpected app version")
         require((base / "Resources" / "PagaLink.icns").stat().st_size > 0, "missing icon")
     verify_notices(base / "Resources", component_build=dist != DIST)
+    if target.os == "linux" and dist == DIST:
+        from archives import LINUX_SERVICE
+        for name in LINUX_SERVICE:
+            require((base / "Resources" / name).read_bytes() == (ROOT / "packaging/linux" / name).read_bytes(),
+                    f"outdated network service resource {name}")
     require({p.name for p in exes.iterdir() if p.is_file()} == binaries, "unexpected executable")
     files = {}
     for path in root.rglob("*"):

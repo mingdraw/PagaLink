@@ -47,6 +47,7 @@ def resource_list(root):
 
 
 RESOURCES = resource_list(ROOT)
+LINUX_SERVICE = ("pagalink-network.service", "app.pagalink.network.policy")
 
 
 def read_dependencies(resources):
@@ -101,6 +102,7 @@ def expected_files(target):
             "Resources/PagaLink.icns", "_CodeSignature/CodeResources", "Info.plist"}}
     elif target.os == "linux":
         resources.add("Resources/PagaLink.png")
+        resources.update("Resources/" + name for name in LINUX_SERVICE)
     return resources | target.executables
 
 

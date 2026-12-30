@@ -104,6 +104,10 @@ jobs:
       - run: python scripts/test-plugin-update.py
       - run: python scripts/test-release.py
       - run: python scripts/test-update-watcher.py
+      - name: Check the Windows component scripts and simulated effective DNS policy
+        if: steps.tag.outputs.plugin == '' && runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/check-windows-service.ps1
       - if: steps.tag.outputs.plugin == '' && runner.os == 'macOS'
         run: bash scripts/package-macos.sh release
       - if: steps.tag.outputs.plugin == '' && runner.os == 'Windows'

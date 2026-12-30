@@ -58,6 +58,8 @@ class Target:
         names = ["PagaLink", *PLUGINS.values()]
         if self.mac:
             names.append("PagaLinkTunnel")
+        else:
+            names.append("pagalink-network-service")
         return {("Contents/MacOS/" if self.mac else "") + n + self.suffix for n in names}
 
     def asset(self, version):

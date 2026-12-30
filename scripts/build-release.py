@@ -30,3 +30,8 @@ else:
     targets.extend(["-p", "pagalink-desktop"])
 subprocess.run(["cargo", "build", "--release", "--locked", "--quiet", *targets],
                cwd=root, env=env, check=True)
+if not plugin and not native().mac:
+    # Do not unify the service's features with those of the desktop client.
+    target = ["--target", native().msvc] if os.name == "nt" else []
+    subprocess.run(["cargo", "build", "--release", "--locked", "--quiet",
+                    "-p", "pagalink-network-service", *target], cwd=root, env=env, check=True)

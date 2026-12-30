@@ -16,6 +16,8 @@ try {
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
         $binaries = Join-Path $target 'debug'
         & cargo build --locked -p pagalink-desktop -p pagalink-session
+        if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
+        & cargo build --locked -p pagalink-network-service
     } else {
         $binaries = & python scripts/targets.py --release-dir
         if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the Windows release directory.' }
@@ -26,6 +28,21 @@ try {
     $stage = Join-Path $root $folder
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-desktop.exe') -Destination (Join-Path $stage 'PagaLink.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-network-service.exe') -Destination $stage -Force
+    if ($env:PAGALINK_WINDOWS_SIGNER) {
+        $thumbprint = $env:PAGALINK_WINDOWS_SIGNER
+        if ($thumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'Bad signing certificate thumbprint.' }
+        $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint"
+        foreach ($name in @('PagaLink.exe','pagalink-network-service.exe')) {
+            $path = Join-Path $stage $name
+            $result = Set-AuthenticodeSignature -LiteralPath $path -Certificate $certificate -HashAlgorithm SHA256
+            if ($result.Status -ne 'Valid' -or $result.SignerCertificate.Thumbprint -ne $thumbprint) {
+                throw 'Invalid Authenticode signature.'
+            }
+        }
+    } else {
+        Write-Warning 'Unsigned build. Network service installation is disabled. SOCKS5 and local mappings remain available.'
+    }
     & python scripts/plugins.py $binaries $stage
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage session plugins.' }
     & python scripts/notices.py (Join-Path $stage 'Resources')

@@ -10,6 +10,8 @@ python3 scripts/verify-package.py --preflight
 python3 scripts/build-release.py
 mkdir -p "$stage/Resources"
 install -m 755 "$target/release/pagalink-desktop" "$stage/PagaLink"
+install -m 755 "$target/release/pagalink-network-service" "$stage/pagalink-network-service"
+install -m 644 packaging/linux/{pagalink-network.service,app.pagalink.network.policy} "$stage/Resources/"
 install -m 644 packaging/PagaLink.png "$stage/Resources/PagaLink.png"
 python3 scripts/plugins.py "$target/release" "$stage"
 python3 scripts/notices.py "$stage/Resources"

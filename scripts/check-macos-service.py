@@ -18,7 +18,7 @@ def main():
         raise SystemExit("Run as the logged-in macOS user, without sudo.")
     with tempfile.TemporaryDirectory(prefix="pagalink-check-", dir="/private/tmp") as work:
         directory = Path(work)
-        source = (ROOT / "crates/tun/src/service.rs").read_text(encoding="utf-8")
+        source = (ROOT / "crates/tun-macos/src/service.rs").read_text(encoding="utf-8")
         scripts = dict(re.findall(r'const (AUTHORIZE|STAGE): &str = r#"(.*?)"#;', source, re.S))
         # Syntax-check only. Never pass these scripts to an interpreter for execution.
         run("/bin/sh", "-n", input=scripts["STAGE"].encode())

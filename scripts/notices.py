@@ -75,6 +75,9 @@ def ownership(host, plugin):
     if not plugin:
         for package in dependencies(host, "-p", "pagalink-desktop"):
             groups.setdefault(package, set()).add("desktop")
+        if "-windows-" in host or "-linux-" in host:
+            for package in dependencies(host, "-p", "pagalink-network-service"):
+                groups.setdefault(package, set()).add("desktop")
         # Features may unify only in a full build. Retain those notices with the host.
         for package in dependencies(host, "-p", "pagalink-session", "-p", "pagalink-desktop"):
             groups.setdefault(package, {"desktop"})
@@ -92,7 +95,7 @@ def shipping_packages(host=None, plugin=None, offline=False):
     if missing:
         raise ValueError(f"missing metadata for {sorted(missing)}")
     shipping = {key: value for key, value in owners.items()
-                if packages[key]["source"] or key[0] in {"libreatrust-core", "netstack-smoltcp", *TAILSCALE_PATCHES}}
+                if packages[key]["source"] or key[0] in {"libreatrust-core", "netstack-smoltcp", "hyper-util", *TAILSCALE_PATCHES}}
     if plugin in (None, "mihomo"):
         for key, pkg in mihomo.packages(host).items():
             if key in packages:
@@ -132,7 +135,7 @@ def collect(dst, host=None, plugin=None):
                 paths.add(base / pkg["license_file"])
             # Older updaters require an exact application file list. Keep the
             # local TCP stack's change log alongside its licenses in licenses.zip.
-            if name == "netstack-smoltcp":
+            if name in {"netstack-smoltcp", "hyper-util"}:
                 paths.add(base / "PAGALINK.md")
             supplemented = not any(p.is_file() and not p.is_symlink() for p in paths)
             if supplemented:
@@ -149,6 +152,10 @@ def collect(dst, host=None, plugin=None):
             url = pkg["repository"] or f"https://crates.io/crates/{name}/{version}"
             if name == "libreatrust-core":
                 url = "https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1"
+            if name == "hyper-util":
+                if base != ROOT / "third_party/hyper-util":
+                    raise ValueError("expected PagaLink's per-connection socket setup patch")
+                url = f"https://crates.io/crates/hyper-util/{version}"
             if name == "netstack-smoltcp":
                 if base != ROOT / "third_party/netstack-smoltcp":
                     raise ValueError("expected the PagaLink patch for the local TCP stack")

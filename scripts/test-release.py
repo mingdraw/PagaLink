@@ -1,4 +1,5 @@
 """Offline tests. All commits are confined to a disposable repository."""
+from configparser import ConfigParser
 import hashlib
 import io
 import os
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 import zipfile
 
 import archives
@@ -208,6 +210,24 @@ class Releases(unittest.TestCase):
                 for system in ("linux", "macos"):
                     self.assertEqual(Target(system, arch).release_dir(), self.work / "release")
 
+    def test_linux_network_service_and_policy_are_limited_to_the_packaged_component(self):
+        resources = Path(__file__).resolve().parents[1] / "packaging/linux"
+        unit = ConfigParser(interpolation=None)
+        unit.optionxform = str
+        unit.read(resources / "pagalink-network.service", encoding="utf-8")
+        service = unit["Service"]
+        self.assertEqual(service["ExecStart"], "/usr/libexec/pagalink/pagalink-network-service serve")
+        self.assertEqual(service["RuntimeDirectory"], "pagalink")
+        self.assertEqual(service["DevicePolicy"], "closed")
+        self.assertEqual(service["DeviceAllow"], "/dev/net/tun rw")
+        self.assertEqual(service["NoNewPrivileges"], "yes")
+        self.assertEqual(service["Restart"], "on-failure")
+        policy = ElementTree.parse(resources / "app.pagalink.network.policy")
+        actions = policy.findall("action")
+        self.assertEqual([a.get("id") for a in actions], ["app.pagalink.network.control"])
+        self.assertEqual({e.tag: e.text for e in actions[0].findall("defaults/*")},
+                         {"allow_any": "no", "allow_inactive": "no", "allow_active": "yes"})
+
     def test_legacy_update_inventory_and_resource_extensions(self):
         # The deployed v0.1.1 and v0.1.2 updaters embed this exact notice list.
         # New, optional resources have their own list and never replace a core file.
@@ -225,7 +245,12 @@ class Releases(unittest.TestCase):
         for target in TARGETS:
             with patch.object(archives, "RESOURCES", ()):
                 base = expected_files(target)
-            self.assertEqual(len(base), {"macos": 30, "linux": 27, "windows": 26}[target.os])
+            self.assertEqual(len(base), {"macos": 30, "linux": 30, "windows": 27}[target.os])
+            if not target.mac:
+                self.assertIn("pagalink-network-service" + target.suffix, target.executables)
+            if target.os == "linux":
+                for resource in archives.LINUX_SERVICE:
+                    self.assertIn("Resources/" + resource, base)
             self.assertIn(("Contents/MacOS/" if target.mac else "") + "pagalink-session-mihomo" + target.suffix, base)
             with patch.object(archives, "RESOURCES", (name,)):
                 prefix = "Contents/Resources/" if target.mac else "Resources/"

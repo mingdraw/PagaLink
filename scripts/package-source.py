@@ -19,10 +19,10 @@ TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitign
        "docs/images/overview.png", "docs/images/tray-popover.png",
        "docs/images/routes.png", "docs/images/command-palette.png")
 TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core",
-         "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/notices",
+         "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/hyper-util", "third_party/notices",
          "tests", "docs", "packaging", "scripts", ".github/workflows")
 TYPES = {".toml", ".rs", ".md", ".txt", ".xml", ".plist", ".icns", ".ico", ".swift",
-         ".py", ".sh", ".ps1", ".yml", ".c", ".h"}
+         ".py", ".sh", ".ps1", ".yml", ".c", ".h", ".service", ".policy", ".kt", ".kts", ".properties"}
 
 
 def project_files():
@@ -31,7 +31,10 @@ def project_files():
         yield ROOT / name
     for directory in TREES:
         for path in sorted((ROOT / directory).rglob("*")):
-            if path.is_relative_to(ROOT / mihomo.VENDOR):
+            if path.is_relative_to(ROOT / mihomo.VENDOR) or any(
+                part in {"target", ".gradle", ".build", "DerivedData"}
+                for part in path.relative_to(ROOT / directory).parts
+            ):
                 continue
             if path.is_symlink():
                 raise ValueError(f"review link before packaging: {path.relative_to(ROOT)}")
