@@ -1061,7 +1061,7 @@ impl Dashboard {
         cx.notify();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "linux")))]
     pub(crate) fn current_page(&self) -> Page {
         self.page
     }
