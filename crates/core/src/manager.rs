@@ -19,6 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 mod idle;
+mod index;
 mod nodes;
 mod plugin;
 mod reconnect;
@@ -427,6 +428,7 @@ impl Slot {
 #[derive(Default)]
 struct State {
     sessions: HashMap<Uuid, Slot>,
+    index: index::Cache,
     router: Arc<Router>,
     local: LocalNetworks,
     profiles: HashMap<Uuid, Profile>,
@@ -467,7 +469,9 @@ impl State {
         let mut matching = vec![];
         let mut reserved = false;
         let mut skipped = false;
-        for (&id, slot) in &self.sessions {
+        let lookup = GrantLookup::new(target);
+        let usable = |r: &Resource| r.channel.supports(transport);
+        for (&id, slot) in self.relevant(lookup) {
             let Some(snap) = &slot.status.snapshot else {
                 continue;
             };
@@ -475,22 +479,22 @@ impl State {
                 // An older plugin may publish a protocol-neutral subnet. It
                 // still owns it, but cannot compete with a usable UDP path.
                 reserved |=
-                    slot.status.clash.is_none() && snap.resources.allows_if(target, |_| true);
+                    slot.status.clash.is_none() && lookup.allows_if(&snap.resources, |_| true);
                 continue;
             }
             if slot.status.clash.is_some() {
                 if slot.status.phase == Phase::Ready && target.clash_destination() {
                     clash.push(id);
-                    if snap.resources.allows_for(target, transport) {
+                    if lookup.allows_if(&snap.resources, usable) {
                         matching.push(id);
                     }
                 }
                 continue;
             }
-            if !snap.resources.allows_for(target, transport) {
+            if !lookup.allows_if(&snap.resources, usable) {
                 // A TCP-only ACL must not route the UDP peer into an unrelated
                 // subscription's catch-all or the physical interface.
-                reserved |= snap.resources.allows_if(target, |_| true);
+                reserved |= lookup.allows_if(&snap.resources, |_| true);
                 continue;
             }
             if bound.is_none() && self.local_subnet(id, snap, target) {
@@ -563,30 +567,33 @@ impl State {
 
     // Diagnostics and live opens must agree on blocked vs unclaimed traffic.
     fn unowned_fault(&self, target: &Target, transport: Transport) -> Option<Fault> {
+        let lookup = GrantLookup::new(target);
+        let mut relevant = self.relevant(lookup);
         if transport == Transport::Udp
-            && self.sessions.values().any(|s| {
+            && relevant.clone().any(|(_, s)| {
                 !s.datagrams
                     && s.status.phase == Phase::Ready
                     && (s.status.clash.is_some() && target.clash_destination()
                         || s.status
                             .snapshot
                             .as_ref()
-                            .is_some_and(|snap| snap.resources.allows_if(target, |_| true)))
+                            .is_some_and(|snap| lookup.allows_if(&snap.resources, |_| true)))
             })
         {
             return Some(Fault::UdpUnsupported);
         }
-        if self.sessions.values().any(|s| {
+        if relevant.clone().any(|(_, s)| {
             s.status.phase == Phase::Ready
                 && s.status.snapshot.as_ref().is_some_and(|snap| {
-                    snap.resources
-                        .allows_if(target, |r| !r.channel.supports(transport))
+                    lookup.allows_if(&snap.resources, |r| !r.channel.supports(transport))
                 })
         }) {
             return Some(Fault::AccessDenied);
         }
-        if self.claimed(target)
-            || self.sessions.values().any(|s| {
+        if relevant
+            .clone()
+            .any(|(&id, s)| self.claimed_by(id, s, lookup))
+            || relevant.any(|(_, s)| {
                 s.status.clash.is_some()
                     && s.status.phase != Phase::Ready
                     && target.clash_destination()
@@ -599,11 +606,9 @@ impl State {
 
     // A session being revalidated can still own the target. Its traffic
     // must not leak through a LAN exception belonging to another session.
-    fn claimed(&self, target: &Target) -> bool {
-        self.sessions.iter().any(|(&id, slot)| {
-            slot.status.snapshot.as_ref().is_some_and(|s| {
-                s.resources.allows_if(target, |_| true) && !self.local_subnet(id, s, target)
-            })
+    fn claimed_by(&self, id: Uuid, slot: &Slot, lookup: GrantLookup<'_>) -> bool {
+        slot.status.snapshot.as_ref().is_some_and(|s| {
+            lookup.allows_if(&s.resources, |_| true) && !self.local_subnet(id, s, lookup.target())
         })
     }
 
@@ -1023,12 +1028,25 @@ impl Engine {
             .get_mut(&id.profile)
             .filter(|s| s.status.id == id && !s.cancel.is_cancelled())
             .ok_or(Fault::Stale)?;
-        action(
+        let previous = slot.status.snapshot.clone();
+        let dynamic = slot.status.clash.is_some();
+        let result = action(
             slot,
             router.manual_routes(id.profile),
             idle_targets.get(&id.profile),
             *suspended,
-        )
+        );
+        let changed = match (&previous, &slot.status.snapshot) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !old.resources.same_instance(&new.resources),
+            _ => true,
+        };
+        if dynamic != slot.status.clash.is_some() || (changed && !dynamic) {
+            self.reindex(state);
+        } else {
+            drop(state);
+        }
+        result
     }
     pub fn answer(&self, id: SessionId, challenge: Uuid, value: Secret) -> Result<()> {
         self.answer_challenge(id, challenge, value, false)
@@ -1561,16 +1579,18 @@ impl Engine {
     /// Never send a VPN destination outside the tunnel on the same port
     /// (including during a policy reload or with a protocol-specific ACL).
     pub fn unclaimed(&self, target: &Target) -> bool {
+        let lookup = GrantLookup::new(target);
         let state = self.state.lock().unwrap();
         !state.shutting_down
             && !state.controller_late(SystemTime::now())
             && state.router.decide(None, target).owners.is_empty()
-            && !state.claimed(target)
             // A MATCH, a rule set or a compound rule cannot be represented
             // by a split-route hint. Do not let plain UDP or an existing
             // direct TCP relay bypass such a policy while it is active.
-            && !(target.clash_destination()
-                && state.sessions.values().any(|s| s.status.clash.is_some()))
+            && !state.relevant(lookup).any(|(&id, slot)| {
+                state.claimed_by(id, slot, lookup)
+                    || (slot.status.clash.is_some() && target.clash_destination())
+            })
     }
     async fn open_at(
         &self,
@@ -1817,9 +1837,11 @@ impl Engine {
         tokio::spawn(async move {
             let result = engine.run(id, cfg, password, cancel.clone()).await;
             let mut st = engine.state.lock().unwrap();
+            let mut published = false;
             if let Some(s) = st.sessions.get_mut(&profile)
                 && s.lifecycle == id.boot
             {
+                published = s.status.snapshot.is_some();
                 s.revoke();
                 s.status.pid = None;
                 if cancel.is_cancelled() {
@@ -1835,7 +1857,11 @@ impl Engine {
             // Otherwise a concurrent disconnect can put an exited session
             // back into Stopping, leaving its next connect permanently busy.
             let _ = tx.send(true);
-            drop(st);
+            if published {
+                engine.reindex(st);
+            } else {
+                drop(st);
+            }
             engine.notify_change();
         });
         Ok(id)
@@ -2107,7 +2133,7 @@ impl Engine {
             }
             other => other,
         };
-        let (msg, clash) = match msg {
+        let (mut msg, clash) = match msg {
             Message::ClashPublish { snapshot, state } => {
                 if !state.valid()
                     || self
@@ -2127,6 +2153,20 @@ impl Engine {
             }
             msg => (msg, None),
         };
+        if let Message::Publish(snapshot, _, _) = &mut msg {
+            // Validation, comparison and building the per-session lookup can
+            // walk thousands of rules. Only borrow immutable data here. The
+            // publication below still checks identity, epoch and permission
+            // against current state under the registration lock.
+            let previous = self.scoped(id, |s| Ok(s.status.snapshot.clone()))?;
+            snapshot.validate()?;
+            if let Some(old) = previous
+                && old.resources == snapshot.resources
+            {
+                snapshot.resources = old.resources.clone();
+            }
+            snapshot.resources.prepare_lookup();
+        }
         if let Message::Challenge(q) = &msg
             && (q.kind.confirmation().is_some()
                 || matches!(q.kind, ChallengeKind::ATrustReplace(_)))
@@ -2221,7 +2261,6 @@ impl Engine {
                     }
                 }
                 Message::Publish(snapshot, material, path) => {
-                    snapshot.validate()?;
                     if snapshot.refresh_epoch < s.refresh_epoch {
                         // An older heartbeat can already have a higher resource
                         // revision when a sleep or network change is detected.
@@ -2296,8 +2335,13 @@ impl Engine {
         let done = {
             let mut st = self.state.lock().unwrap();
             let s = st.sessions.get_mut(&profile)?;
+            let published = s.status.snapshot.is_some();
             s.stop();
-            s.finished.clone()
+            let done = s.finished.clone();
+            if published {
+                self.reindex(st);
+            }
+            done
         };
         self.notify_change();
         Some(done)

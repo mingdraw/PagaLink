@@ -54,6 +54,24 @@ fn queries(count: usize) -> Vec<Target> {
 }
 
 #[test]
+fn managed_name_distinguishes_private_dns_from_port_authorization() {
+    for count in [2, 512] {
+        let grants: Grants = policy(count).into();
+        for (name, managed) in [
+            ("service-0.lab.test", true),
+            ("node.svc-1.lab.test", true),
+            ("svc-1.lab.test", false),
+            ("other.lab.test", false),
+            ("10.0.2.1", false),
+        ] {
+            let target = Target::new(name, 22).unwrap();
+            assert_eq!(GrantLookup::new(&target).managed_name(&grants), managed);
+            assert!(!grants.allows(&target));
+        }
+    }
+}
+
+#[test]
 fn indexed_and_linear_policies_agree_on_hits_misses_overlaps_and_channels() {
     let mut rules = policy(512);
     let outer = Pattern::parse("10.0.0.0/8").unwrap();

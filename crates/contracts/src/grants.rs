@@ -110,6 +110,19 @@ impl Index {
 }
 
 impl Grants {
+    const INDEX_THRESHOLD: usize = 32;
+
+    fn index(&self) -> &Index {
+        self.0.index.get_or_init(|| Index::new(self))
+    }
+
+    /// Optional eager construction before sharing this snapshot under a lock.
+    pub fn prepare_lookup(&self) {
+        if self.len() >= Self::INDEX_THRESHOLD {
+            self.index();
+        }
+    }
+
     /// Build the next policy without changing published copies or retaining stale offsets.
     pub fn edit(&mut self) -> &mut Vec<Resource> {
         let policy = Arc::make_mut(&mut self.0);
@@ -141,29 +154,74 @@ impl Grants {
     /// Only narrow the candidate list. Always check the original pattern, port
     /// and caller's channel restrictions, including DNS-only selectors.
     pub fn allows_if(&self, target: &Target, filter: impl Fn(&Resource) -> bool) -> bool {
-        let Ok(ip) = target.checked_ip() else {
+        GrantLookup::new(target).allows_if(self, filter)
+    }
+}
+
+/// Validate once when checking the same target against multiple publications.
+/// The address is always derived from the borrowed target, never supplied by
+/// the caller or cached across requests.
+#[derive(Clone, Copy)]
+pub struct GrantLookup<'a> {
+    target: &'a Target,
+    ip: crate::Result<Option<IpAddr>>,
+}
+
+impl<'a> GrantLookup<'a> {
+    pub fn new(target: &'a Target) -> Self {
+        Self {
+            target,
+            ip: target.checked_ip(),
+        }
+    }
+
+    pub fn target(self) -> &'a Target {
+        self.target
+    }
+
+    pub fn ip(self) -> crate::Result<Option<IpAddr>> {
+        self.ip
+    }
+
+    pub fn allows_if(self, rules: &Grants, filter: impl Fn(&Resource) -> bool) -> bool {
+        self.matches_resource::<true>(rules, filter)
+    }
+
+    /// A managed name must stay private even when this port has no grant.
+    /// This check can deny a DNS fallback, never authorize a flow.
+    pub fn managed_name(self, rules: &Grants) -> bool {
+        self.ip == Ok(None) && self.matches_resource::<false>(rules, |_| true)
+    }
+
+    fn matches_resource<const CHECK_PORT: bool>(
+        self,
+        rules: &Grants,
+        filter: impl Fn(&Resource) -> bool,
+    ) -> bool {
+        let Ok(ip) = self.ip else {
             return false;
         };
+        let target = self.target;
         let host = target.host.as_str();
         let matches = |r: &Resource| {
-            (r.first..=r.last).contains(&target.port)
+            (!CHECK_PORT || (r.first..=r.last).contains(&target.port))
                 && r.pattern.matches_with_ip(host, ip)
                 && filter(r)
         };
-        if self.len() < 32 {
-            return self.iter().any(matches);
+        if rules.len() < Grants::INDEX_THRESHOLD {
+            return rules.iter().any(matches);
         }
-        let index = self.0.index.get_or_init(|| Index::new(self));
+        let index = rules.index();
         // Exact IPs are singleton intervals. A valid wildcard suffix always
         // has at least one non-numeric label, so cannot match an IP address.
         if let Some(ip) = ip {
-            return contains(&index.ranges, ip, &|i| matches(&self[i]));
+            return contains(&index.ranges, ip, &|i| matches(&rules[i]));
         }
         let named = |key: &str| {
             index
                 .names
                 .get(key)
-                .is_some_and(|ids| ids.iter().any(|&i| matches(&self[i])))
+                .is_some_and(|ids| ids.iter().any(|&i| matches(&rules[i])))
         };
         named(host)
             || (index.suffixes && host.match_indices('.').any(|(i, _)| named(&host[i + 1..])))

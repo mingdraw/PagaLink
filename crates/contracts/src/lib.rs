@@ -5,7 +5,7 @@ mod grants;
 mod model;
 mod plugin;
 pub mod wire;
-pub use grants::Grants;
+pub use grants::{GrantLookup, Grants};
 pub use model::*;
 pub use plugin::*;
 pub use uuid::Uuid;
