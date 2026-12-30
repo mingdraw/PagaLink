@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitignore", "README.md", "CHANGELOG.md",
        "packaging/PagaLink.png", "packaging/PagaLink-tray.svg",
        "docs/images/overview.png", "docs/images/tray-popover.png",
-       "docs/images/routes.png", "docs/images/command-palette.png")
+       "docs/images/routes.png", "docs/images/command-palette.png",
+       "docs/images/mihomo.png", "docs/images/diagnosis.png",
+       "docs/images/add-vpn.png")
 TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core",
          "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/hyper-util", "third_party/notices",
          "tests", "docs", "packaging", "scripts", ".github/workflows")
