@@ -23,3 +23,6 @@ time = { version = "0.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+pagalink-pagashell.workspace = true

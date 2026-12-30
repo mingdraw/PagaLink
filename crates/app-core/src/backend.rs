@@ -1341,6 +1341,19 @@ impl<U: update::Driver> Worker<U> {
         let mut startup_check = !rx.is_closed()
             && self.view.capabilities.supports_service_install
             && !self.view.temporary;
+        // The per-user file entrance belongs to the real desktop. No listener
+        // is created by a mobile host, temporary store or visual preview.
+        let mut file_entrance = tokio::task::JoinSet::<()>::new();
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if startup_check {
+            match pagalink_pagashell::bind(self.engine.clone()) {
+                Ok(server) => {
+                    file_entrance.spawn(server);
+                }
+                Err(_) => self
+                    .notice("PagaShell 快速链路启动失败，请检查本机用户权限或是否已启动另一实例。"),
+            }
+        }
         if startup_check {
             self.service_jobs.spawn(pagalink_tun::manage_service(
                 pagalink_tun::ServiceAction::Check,
@@ -1514,6 +1527,7 @@ impl<U: update::Driver> Worker<U> {
         tokio::join!(
             biased;
             self.engine.shutdown(),
+            file_entrance.shutdown(),
             self.entries.shutdown(),
             self.tunnel.stop(),
             self.checks.shutdown(),

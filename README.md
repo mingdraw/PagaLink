@@ -80,6 +80,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
    - **安装条件**见[组件安装与验证](docs/headless-and-tun.md)。请完整解压带发布证明的官方 Windows / Linux 包，保留程序同目录下的网卡组件和 `Resources`。Windows 通过 UAC 授权，首次安装或本地驱动校验失败时需联网下载并校验 Wintun。Linux 通过 polkit 授权，需要 systemd、TUN 和支持分域 DNS 的 systemd-resolved。旧包没有这份证明时请更新完整应用。
    - **本机代理**在 Windows 和 Linux 的「设置」中独立启停。回环 SOCKS5 默认关闭，从 `28080` 起避让占用，用户名为 `pagalink`，每次重建监听时更换随机密码。按域名分流请使用 SOCKS5h。macOS 不监听 SOCKS5 端口，请取消指向旧端口的系统或浏览器代理。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
+   - **[跨 VPN 复制文件](docs/cross-vpn-transfer.md)**　连接两条 VPN 后，在配套 PagaShell 的「新建文件传输」中直接选择两台原有 SSH 服务。两端均命中时自动显示「PagaLink 快速」。两边无需配对、配置映射或启用虚拟网卡，分别核对 SSH 指纹后即可双向拖放。
 
 ### 日常操作与快捷键
 
@@ -148,6 +149,7 @@ cargo fmt --all -- --check
 | 文档 | 内容 |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | 架构边界、进程生命周期、IPC、路由/DNS、macOS `utun` 与适配器决策 |
+| [docs/cross-vpn-transfer.md](docs/cross-vpn-transfer.md) | PagaShell 快速链路自动识别、同址隔离、断线处理、吞吐和 CPU 对照 |
 | [docs/headless-and-tun.md](docs/headless-and-tun.md) | 无头控制面、五端网卡与出口、组件安装回退、移动端 SDK 和实机验收 |
 | [docs/protocols.md](docs/protocols.md) | 七种 VPN 协议配置、认证域、终端授信、证书例外、空闲保活与排查 |
 | [docs/mihomo.md](docs/mihomo.md) | 订阅链接、规则顺序、策略组、平台接管范围和多 VPN 分流 |

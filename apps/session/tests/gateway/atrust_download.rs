@@ -11,6 +11,8 @@ use ts_netstack_smoltcp::{
 
 #[path = "atrust_git.rs"]
 mod git;
+#[path = "atrust_sftp.rs"]
+mod sftp;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 19, 0, 1));
 

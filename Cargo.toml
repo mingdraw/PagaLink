@@ -31,6 +31,7 @@ pagalink-pagagateway = { path = "adapters/pagagateway" }
 pagalink-mihomo = { path = "adapters/mihomo" }
 pagalink-fixtures = { path = "tests/fixtures" }
 pagalink-core = { path = "crates/core" }
+pagalink-pagashell = { path = "crates/pagashell" }
 pagalink-app-core = { path = "crates/app-core" }
 pagalink-underlay = { path = "crates/underlay" }
 pagalink-platform = { path = "crates/platform" }

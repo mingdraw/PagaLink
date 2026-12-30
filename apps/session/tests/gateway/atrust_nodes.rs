@@ -48,6 +48,17 @@ async fn start_group(cfg: &Settings, gateway: &Gateway, nodes: &[&Gateway]) -> (
 }
 
 async fn serve_group(engine: &Engine, id: SessionId, gateway: &Gateway, nodes: &[&Gateway]) {
+    serve_target(engine, id, gateway, nodes, BUSINESS, PORT).await;
+}
+
+async fn serve_target(
+    engine: &Engine,
+    id: SessionId,
+    gateway: &Gateway,
+    nodes: &[&Gateway],
+    host: &str,
+    port: u16,
+) {
     serve_control(gateway).await;
     let addresses: Vec<_> = nodes
         .iter()
@@ -59,7 +70,7 @@ async fn serve_group(engine: &Engine, id: SessionId, gateway: &Gateway, nodes: &
         .collect();
     let resources = json!({"data":{"appList":{"data":{
         "appInfo":[{"apps":[{"id":"web","nodeGroupId":"n","addressList":[
-            {"protocol":"tcp","port":PORT.to_string(),"host":BUSINESS}
+            {"protocol":"tcp","port":port.to_string(),"host":host}
         ]}]}],
         "config":{"nodeGroupConf":{
             "majorNodeGroup":{"id":"n"},

@@ -112,11 +112,14 @@ enum DialMode {
     Normal,
     Transparent,
     Verify(SessionId, u64),
+    // A user choice or reconnect may narrow a tie, never override a rule.
+    FileTransfer(Option<Uuid>),
 }
 
 struct RegisteredFlow {
     flow: Flow,
     protocol: Protocol,
+    profile: Uuid,
 }
 
 #[derive(Default)]
@@ -575,6 +578,14 @@ impl State {
             };
         }
         Ok(Some(id))
+    }
+
+    fn file_owners(&self, target: &Target) -> Vec<Uuid> {
+        let (online, _) = self.candidates(None, target, Transport::Tcp);
+        if online.is_empty() {
+            return Vec::new();
+        }
+        self.router.decide_live(None, target, online).owners
     }
 
     // Diagnostics and live opens must agree on blocked vs unclaimed traffic.
@@ -1566,6 +1577,24 @@ impl Engine {
             .await?
             .map(|f| (f.flow, f.protocol)))
     }
+    /// Open a local file client's SSH leg through the unified router. Return
+    /// the actual owner from the same registration, not a second lookup.
+    /// Only an initial, genuinely unclaimed target permits ordinary SSH.
+    pub async fn open_file_transfer(
+        &self,
+        target: Target,
+        required_profile: Option<Uuid>,
+    ) -> Result<Option<(Flow, Uuid)>> {
+        Ok(self
+            .open_business(
+                required_profile,
+                target,
+                DialMode::FileTransfer(required_profile),
+                Transport::Tcp,
+            )
+            .await?
+            .map(|f| (f.flow, f.profile)))
+    }
     /// Only an unclaimed destination returns None. Never change the VPN or
     /// fall back to direct on an unsupported node or failed association.
     pub async fn transparent_udp(&self, target: Target) -> Result<Option<mux::Association>> {
@@ -1590,7 +1619,9 @@ impl Engine {
         let outcome = match &result {
             // The transparent entrance records its own original-interface
             // attempt, including a refusal to fall through during a reload.
-            Ok(None) if matches!(mode, DialMode::Transparent) => return result,
+            Ok(None) if matches!(mode, DialMode::Transparent | DialMode::FileTransfer(None)) => {
+                return result;
+            }
             Ok(None) => {
                 path.route = ConnectionRoute::Unmatched;
                 Err(Fault::NoRoute)
@@ -1663,9 +1694,26 @@ impl Engine {
             if state.shutting_down || state.controller_late(SystemTime::now()) {
                 return Err(Fault::ProfileOffline);
             }
+            if let DialMode::FileTransfer(Some(required)) = mode
+                && !state.file_owners(target).contains(&required)
+            {
+                path.route = ConnectionRoute::Blocked;
+                return Err(Fault::Stale);
+            }
             let Some(id) = state.open_owner(bound, target, &mut path.route, transport)? else {
-                if resume.is_some() {
+                if resume.is_some() || matches!(mode, DialMode::FileTransfer(Some(_))) {
                     return Err(Fault::Stale);
+                }
+                if let DialMode::FileTransfer(None) = mode {
+                    let lookup = GrantLookup::new(target);
+                    if state.relevant(lookup).any(|(_, slot)| {
+                        slot.status
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| lookup.managed_name(&s.resources))
+                    }) {
+                        return Err(Fault::AccessDenied);
+                    }
                 }
                 return state.unowned_fault(target, transport).map_or(Ok(None), Err);
             };
@@ -1730,6 +1778,7 @@ impl Engine {
                         return Ok(RegisteredFlow {
                             flow: pending.flow,
                             protocol: pending.protocol,
+                            profile: session.profile,
                         });
                     }
                     Ok(Some(cert)) => {

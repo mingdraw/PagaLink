@@ -7472,6 +7472,7 @@ dependencies = [
  "libc",
  "pagalink-contracts",
  "pagalink-core",
+ "pagalink-pagashell",
  "pagalink-platform",
  "pagalink-transport",
  "pagalink-tun",
@@ -7690,6 +7691,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pagalink-pagashell"
+version = "0.1.6"
+dependencies = [
+ "libc",
+ "pagalink-contracts",
+ "pagalink-core",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "pagalink-platform"
 version = "0.1.6"
 dependencies = [
@@ -7731,6 +7745,7 @@ dependencies = [
  "pagalink-gateway-tls",
  "pagalink-mihomo",
  "pagalink-pagagateway",
+ "pagalink-pagashell",
  "pagalink-tailscale",
  "pagalink-transport",
  "pagalink-tun",
