@@ -8,7 +8,7 @@ use std::{
 };
 
 const HISTORY_LEN: usize = 60;
-const MIN_SAMPLE_GAP: Duration = Duration::from_millis(400);
+const MIN_SAMPLE_GAP: Duration = Duration::from_millis(250);
 const MIN_DT_SECS: f64 = 0.2;
 
 #[derive(Clone, Copy, Default)]

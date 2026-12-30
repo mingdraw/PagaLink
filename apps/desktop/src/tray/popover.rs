@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use pagalink_contracts::{Phase, Profile, Uuid};
 use std::{
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -351,6 +352,45 @@ fn render_footer_item(
 pub(crate) type OpenCallback = Rc<dyn Fn(Destination, &mut App)>;
 pub(crate) type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+#[derive(Clone, Copy)]
+enum PartKind {
+    Header,
+    Row(Uuid),
+}
+
+struct PopoverPart {
+    popover: WeakEntity<TrayPopover>,
+    kind: PartKind,
+    #[cfg(test)]
+    draws: usize,
+}
+
+impl Render for PopoverPart {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.draws += 1;
+        }
+        let kind = self.kind;
+        self.popover
+            .update(cx, |popover, cx| {
+                let c = theme::Colors::new(popover.dark);
+                let v = popover.frame.clone();
+                match kind {
+                    PartKind::Header => popover.render_header_part(&v, c).into_any_element(),
+                    PartKind::Row(id) => v
+                        .config
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| popover.render_vpn_row(&v, p, c, cx).into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
+                }
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 pub(crate) struct TrayPopover {
     client: Client,
     telemetry: Arc<Mutex<Telemetry>>,
@@ -363,6 +403,10 @@ pub(crate) struct TrayPopover {
     search: Option<Entity<InputState>>,
     last_height: f32,
     last_shown: usize,
+    frame: Arc<View>,
+    dark: bool,
+    header_part: Entity<PopoverPart>,
+    row_parts: HashMap<Uuid, Entity<PopoverPart>>,
     _search_sub: Option<Subscription>,
     _activation: Subscription,
     _appearance: Subscription,
@@ -394,9 +438,36 @@ impl TrayPopover {
                 cx.notify();
             }
         });
-        let total = client.view().config.profiles.len();
+        let view = client.view();
+        let total = view.config.profiles.len();
         let search_open = total >= SEARCH_AUTO_THRESHOLD;
         let last_height = f32::from(window.viewport_size().height);
+        let dark = view
+            .config
+            .appearance
+            .is_dark(crate::desktop::is_system_dark(window.appearance()));
+        let weak = cx.weak_entity();
+        let header_part = cx.new(|_| PopoverPart {
+            popover: weak.clone(),
+            kind: PartKind::Header,
+            #[cfg(test)]
+            draws: 0,
+        });
+        let row_parts = view
+            .config
+            .profiles
+            .iter()
+            .map(|p| {
+                let id = p.id;
+                let part = cx.new(|_| PopoverPart {
+                    popover: weak.clone(),
+                    kind: PartKind::Row(id),
+                    #[cfg(test)]
+                    draws: 0,
+                });
+                (id, part)
+            })
+            .collect();
         let mut this = Self {
             client,
             telemetry,
@@ -409,6 +480,10 @@ impl TrayPopover {
             search: None,
             last_height,
             last_shown: total,
+            frame: view,
+            dark,
+            header_part,
+            row_parts,
             _search_sub: None,
             _activation,
             _appearance,
@@ -418,6 +493,129 @@ impl TrayPopover {
             this.ensure_search(window, cx);
         }
         this
+    }
+
+    fn render_header_part(&self, v: &View, c: theme::Colors) -> Div {
+        let total = v.config.profiles.len();
+        let online = v
+            .config
+            .profiles
+            .iter()
+            .filter(|p| v.phase(p.id) == Phase::Ready)
+            .count();
+        let (rx_rate, tx_rate, series) = self
+            .telemetry
+            .lock()
+            .map(|t| {
+                let (rx, tx) = t.total_rates();
+                (rx, tx, t.series())
+            })
+            .unwrap_or((0.0, 0.0, vec![]));
+        render_header(online, total, rx_rate, tx_rate, series, c)
+    }
+
+    fn sync_row_parts(&mut self, view: &View, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        self.row_parts
+            .retain(|id, _| view.config.profiles.iter().any(|p| p.id == *id));
+        for p in &view.config.profiles {
+            self.row_parts.entry(p.id).or_insert_with(|| {
+                let id = p.id;
+                cx.new(|_| PopoverPart {
+                    popover: weak.clone(),
+                    kind: PartKind::Row(id),
+                    #[cfg(test)]
+                    draws: 0,
+                })
+            });
+        }
+    }
+
+    fn notify_all_parts(&self, cx: &mut Context<Self>) {
+        App::notify(cx, self.header_part.entity_id());
+        for part in self.row_parts.values() {
+            App::notify(cx, part.entity_id());
+        }
+    }
+
+    fn notify_changed_parts(&self, old: &View, new: &View, cx: &mut Context<Self>) -> bool {
+        let mut structural = !Arc::ptr_eq(&old.config, &new.config)
+            || old.version != new.version
+            || !Arc::ptr_eq(&old.conflicts, &new.conflicts)
+            || old.start_errors != new.start_errors
+            || old.tun != new.tun
+            || old.service != new.service
+            || old.socks.len() != new.socks.len()
+            || old.socks.keys().any(|k| !new.socks.contains_key(k))
+            || old.node_question != new.node_question
+            || old.sessions.len() != new.sessions.len();
+        let mut traffic = false;
+        for profile in &new.config.profiles {
+            let id = profile.id;
+            let approval_changed =
+                old.approval_notice(id).is_some() != new.approval_notice(id).is_some();
+            let (row_structural, row_traffic) = match (old.sessions.get(&id), new.sessions.get(&id))
+            {
+                (None, None) => (approval_changed, false),
+                (Some(a), Some(b))
+                    if a.id == b.id
+                        && a.phase == b.phase
+                        && a.error == b.error
+                        && a.authenticated == b.authenticated
+                        && a.synced_at == b.synced_at
+                        && a.last_grants == b.last_grants
+                        && a.snapshot.as_ref().map(|s| s.revision)
+                            == b.snapshot.as_ref().map(|s| s.revision)
+                        && a.challenge.as_ref().map(|q| q.id)
+                            == b.challenge.as_ref().map(|q| q.id) =>
+                {
+                    (
+                        approval_changed,
+                        a.sent != b.sent || a.received != b.received,
+                    )
+                }
+                _ => (true, false),
+            };
+            structural |= row_structural;
+            traffic |= row_traffic;
+            if (row_structural || row_traffic)
+                && let Some(part) = self.row_parts.get(&id)
+            {
+                App::notify(cx, part.entity_id());
+            }
+        }
+        if structural || traffic {
+            App::notify(cx, self.header_part.entity_id());
+        }
+        structural
+    }
+
+    pub(crate) fn refresh_view(&mut self, old: &View, new: &Arc<View>, cx: &mut Context<Self>) {
+        self.frame = new.clone();
+        self.sync_row_parts(new, cx);
+        if self.notify_changed_parts(old, new, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_telemetry(&mut self, cx: &mut Context<Self>) {
+        App::notify(cx, self.header_part.entity_id());
+        for p in &self.frame.config.profiles {
+            if self.frame.phase(p.id) == Phase::Ready
+                && let Some(part) = self.row_parts.get(&p.id)
+            {
+                App::notify(cx, part.entity_id());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_counts(&self, ids: &[Uuid], cx: &App) -> Vec<usize> {
+        let mut counts = vec![self.header_part.read(cx).draws];
+        for id in ids {
+            counts.push(self.row_parts.get(id).map_or(0, |p| p.read(cx).draws));
+        }
+        counts
     }
 
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -466,7 +664,7 @@ impl TrayPopover {
         profile: &Profile,
         c: theme::Colors,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let id = profile.id;
         let phase = v.phase(id);
         let has_approval = v.approval_notice(id).is_some();
@@ -500,6 +698,7 @@ impl TrayPopover {
         );
 
         row()
+            .id(SharedString::from(format!("tray-vpn-row-{id}")))
             .flex_none()
             .w_full()
             .h(px(if expanded {
@@ -610,16 +809,17 @@ impl TrayPopover {
             .find(|p| v.phase(p.id) == Phase::Waiting)
             .map(|p| p.id)
             .or_else(|| v.node_question.as_ref().map(|q| q.session.profile));
-        let (rx_rate, tx_rate, series) = self
-            .telemetry
-            .lock()
-            .map(|t| {
-                let (rx, tx) = t.total_rates();
-                (rx, tx, t.series())
-            })
-            .unwrap_or((0.0, 0.0, vec![]));
-
-        let header = render_header(online, total, rx_rate, tx_rate, series, c);
+        let header_h = if online > 0 {
+            HEADER_LIVE_H
+        } else {
+            HEADER_COMPACT_H
+        };
+        let header = self.header_part.clone().cached(
+            StyleRefinement::default()
+                .flex_none()
+                .w_full()
+                .h(px(header_h)),
+        );
         let global_strip = render_global_strip(v, c, cx);
 
         let mut alerts = col().flex_none().gap(px(6.)).px(px(12.));
@@ -839,7 +1039,18 @@ impl TrayPopover {
                 if idx > 0 {
                     list = list.child(render_row_separator(c, prev_expanded || expanded));
                 }
-                list = list.child(self.render_vpn_row(v, p, c, cx));
+                if let Some(row_part) = self.row_parts.get(&p.id) {
+                    let row_h = if expanded {
+                        ROW_ACTIVE_H
+                    } else {
+                        ROW_COMPACT_H
+                    };
+                    list = list.child(
+                        row_part
+                            .clone()
+                            .cached(StyleRefinement::default().flex_none().w_full().h(px(row_h))),
+                    );
+                }
                 prev_expanded = expanded;
             }
         }
@@ -920,7 +1131,13 @@ impl TrayPopover {
             .bg(c.popover_bg())
             .border_1()
             .border_color(rgb(c.border_glow))
-            .shadow(c.card_shadow())
+            .shadow(vec![BoxShadow {
+                inset: true,
+                color: rgba(if c.dark { 0xffffff0d } else { 0xffffff80 }).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+            }])
             .child(header)
             .child(line(c))
             .child(global_strip)
@@ -1133,6 +1350,15 @@ impl Render for TrayPopover {
             .config
             .appearance
             .is_dark(crate::desktop::is_system_dark(window.appearance()));
+        if dark != self.dark {
+            self.dark = dark;
+            self.notify_all_parts(cx);
+        }
+        let old = std::mem::replace(&mut self.frame, view.clone());
+        self.sync_row_parts(&view, cx);
+        if !Arc::ptr_eq(&old, &view) {
+            self.notify_changed_parts(&old, &view, cx);
+        }
         let c = theme::Colors::new(dark);
         let close = self.on_close.clone();
         div()
@@ -1822,6 +2048,98 @@ mod tests {
                 w.try_find(SharedString::from(format!("tray-toggle-{first_id}")))
                     .is_some(),
                 "stale online_only filter should have cleared when last VPN disconnected"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn popover_hover_and_traffic_repaint_only_affected_parts(cx: &mut TestAppContext) {
+        use gpui_kit::{InputEvent, MouseMoveEvent};
+
+        let mut cfg = Settings::default();
+        let [a, b] = crate::desktop::demo(&mut cfg);
+        let (client, _rx) = Client::for_test(cfg);
+        client.test_status(ready_status(a, 1, vec![]));
+
+        cx.update(gpui_kit::init);
+        let height = popover_height(&client.view());
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(height)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    Telemetry::shared(),
+                    Rc::new(|_, _| {}),
+                    Rc::new(|_, _| {}),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let popover = w
+                .root::<Root>()
+                .flatten()
+                .unwrap()
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<TrayPopover>()
+                .unwrap();
+            let counts = |cx: &gpui_kit::App| popover.read(cx).paint_counts(&[a, b], cx);
+            let pos_a = w
+                .find(SharedString::from(format!("tray-vpn-{a}")))
+                .bounds()
+                .center();
+            let pos_b = w
+                .find(SharedString::from(format!("tray-vpn-{b}")))
+                .bounds()
+                .center();
+            let first = counts(cx);
+
+            // Hovering row A immediately repaints only row A (not header or row B).
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position: pos_a,
+                    pressed_button: None,
+                    modifiers: w.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+            assert_eq!(counts(cx), vec![first[0], first[1] + 1, first[2]]);
+
+            // Moving hover to row B unhovers A and hovers B without repainting header.
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position: pos_b,
+                    pressed_button: None,
+                    modifiers: w.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+            assert_eq!(counts(cx), vec![first[0], first[1] + 2, first[2] + 1]);
+
+            // Pure traffic updates repaint header and active row A only.
+            let hovered = counts(cx);
+            let old = client.view();
+            client.test_traffic(240_000, 32_000, 2);
+            crate::desktop::refresh_popover(&old, &client.view(), w, cx);
+            w.draw(cx).clear(cx);
+            assert_eq!(counts(cx), vec![hovered[0] + 1, hovered[1] + 1, hovered[2]]);
+
+            // Telemetry heartbeat repaints header and active row A only.
+            let after_traffic = counts(cx);
+            crate::desktop::refresh_popover_telemetry(w, cx);
+            w.draw(cx).clear(cx);
+            assert_eq!(
+                counts(cx),
+                vec![after_traffic[0] + 1, after_traffic[1] + 1, after_traffic[2]]
             );
         })
         .unwrap();

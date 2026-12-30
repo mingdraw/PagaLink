@@ -1472,12 +1472,20 @@ pub fn run() -> pagalink_contracts::Result<()> {
             let mut verifying = false;
             let mut live_before = Vec::new();
             let mut last_view = client.view();
+            let mut last_ui_tick = Instant::now();
             loop {
+                let has_window = cx.update(|cx| !cx.windows().is_empty());
+                let has_ready_vpn = last_view
+                    .sessions
+                    .values()
+                    .any(|s| s.phase == pagalink_contracts::Phase::Ready);
+                let telemetry_tick = smoke.is_none() && has_window && has_ready_vpn;
                 let timer = if smoke.is_some() {
                     Some(cx.background_executor().timer(Duration::from_millis(100)))
-                } else if client.tick_needed() {
-                    let has_window = cx.update(|cx| !cx.windows().is_empty());
-                    has_window.then(|| cx.background_executor().timer(Duration::from_secs(1)))
+                } else if telemetry_tick {
+                    Some(cx.background_executor().timer(Duration::from_millis(500)))
+                } else if client.tick_needed() && has_window {
+                    Some(cx.background_executor().timer(Duration::from_secs(1)))
                 } else {
                     None
                 };
@@ -1570,11 +1578,35 @@ pub fn run() -> pagalink_contracts::Result<()> {
                             let _ = handle.update(cx, |_, w, cx| refresh_view(&last_view, &view, w, cx));
                         }
                         if let Some(handle) = popover_window.get() {
-                            let _ = handle.update(cx, |_, w, _| w.refresh());
+                            let _ = handle.update(cx, |_, w, cx| {
+                                refresh_popover(&last_view, &view, w, cx)
+                            });
                         }
                         last_view = view.clone();
-                    } else if ticked && client.tick_needed() && !cx.windows().is_empty() {
-                        cx.refresh_windows();
+                    } else if ticked {
+                        if telemetry_tick {
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.record(&view);
+                            }
+                            if let Some(handle) = popover_window.get() {
+                                let _ = handle.update(cx, |_, w, cx| {
+                                    refresh_popover_telemetry(w, cx)
+                                });
+                            }
+                            if let Some(handle) = main_window.get() {
+                                let _ = handle.update(cx, |_, w, cx| {
+                                    refresh_view(&last_view, &view, w, cx)
+                                });
+                            }
+                        }
+                        if client.tick_needed()
+                            && last_ui_tick.elapsed() >= Duration::from_secs(1)
+                        {
+                            last_ui_tick = Instant::now();
+                            if let Some(handle) = main_window.get() {
+                                let _ = handle.update(cx, |_, w, _| w.refresh());
+                            }
+                        }
                     }
                     if let Some(count) = smoke && !checked && start.elapsed() > Duration::from_secs(3) {
                         let ready = view
@@ -1634,6 +1666,47 @@ pub(crate) fn refresh_view(
         dashboard.update(cx, |d, cx| d.refresh_view(old, new, w, cx));
     } else {
         w.refresh();
+    }
+}
+
+#[cfg(any(
+    not(target_os = "linux"),
+    test,
+    all(feature = "visual-check", debug_assertions)
+))]
+pub(crate) fn refresh_popover(
+    old: &crate::backend::View,
+    new: &Arc<crate::backend::View>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(root) = w.root::<gpui_kit::base::Root>().flatten()
+        && let Ok(popover) = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<crate::tray::popover::TrayPopover>()
+    {
+        popover.update(cx, |p, cx| p.refresh_view(old, new, cx));
+    } else {
+        w.refresh();
+    }
+}
+
+#[cfg(any(
+    not(target_os = "linux"),
+    test,
+    all(feature = "visual-check", debug_assertions)
+))]
+pub(crate) fn refresh_popover_telemetry(w: &mut Window, cx: &mut App) {
+    if let Some(root) = w.root::<gpui_kit::base::Root>().flatten()
+        && let Ok(popover) = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<crate::tray::popover::TrayPopover>()
+    {
+        popover.update(cx, |p, cx| p.refresh_telemetry(cx));
     }
 }
 

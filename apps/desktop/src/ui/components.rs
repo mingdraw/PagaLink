@@ -28,15 +28,17 @@ pub(crate) fn sparkline(series: Vec<(f64, f64)>, height: f32, c: Colors) -> AnyE
             let plot_h = (h - top_pad - bottom_pad).max(px(4.));
             let baseline = bounds.bottom() - bottom_pad;
 
-            // Quiet horizontal telemetry reference lines.
+            // Quiet horizontal telemetry reference lines painted as quads (no tessellation).
             for frac in [0.0_f32, 0.5, 1.0] {
                 let y = bounds.top() + top_pad + plot_h * frac;
-                let mut line = PathBuilder::stroke(px(1.));
-                line.move_to(point(bounds.left(), y));
-                line.line_to(point(bounds.right(), y));
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, grid_color);
-                }
+                window.paint_quad(quad(
+                    Bounds::new(point(bounds.left(), y), size(w, px(1.))),
+                    Corners::all(px(0.)),
+                    grid_color,
+                    Edges::all(px(0.)),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
             }
 
             let samples: Vec<(f64, f64)> = if series.len() >= 2 {
@@ -50,6 +52,18 @@ pub(crate) fn sparkline(series: Vec<(f64, f64)>, height: f32, c: Colors) -> AnyE
             let peak = samples
                 .iter()
                 .fold(0.0_f64, |acc, &(rx, tx)| acc.max(rx).max(tx));
+            // Fast path when all samples are flat zero: avoid building Bezier paths.
+            if peak <= 1.0 {
+                window.paint_quad(quad(
+                    Bounds::new(point(bounds.left(), baseline - px(0.8)), size(w, px(1.65))),
+                    Corners::all(px(0.)),
+                    rx_stroke,
+                    Edges::all(px(0.)),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+                return;
+            }
             let ceiling = (peak * 1.15).max(1024.0);
             let denom = (samples.len().saturating_sub(1)).max(1) as f32;
 
@@ -81,8 +95,16 @@ pub(crate) fn sparkline(series: Vec<(f64, f64)>, height: f32, c: Colors) -> AnyE
                 area.move_to(point(first.x, baseline));
                 area.line_to(*first);
                 for win in pts.windows(2) {
-                    let mid_x = (win[0].x + win[1].x) * 0.5;
-                    area.cubic_bezier_to(win[1], point(mid_x, win[0].y), point(mid_x, win[1].y));
+                    if (win[0].y - win[1].y).abs() < px(0.25) {
+                        area.line_to(win[1]);
+                    } else {
+                        let mid_x = (win[0].x + win[1].x) * 0.5;
+                        area.cubic_bezier_to(
+                            win[1],
+                            point(mid_x, win[0].y),
+                            point(mid_x, win[1].y),
+                        );
+                    }
                 }
                 area.line_to(point(last.x, baseline));
                 area.close();
@@ -94,8 +116,16 @@ pub(crate) fn sparkline(series: Vec<(f64, f64)>, height: f32, c: Colors) -> AnyE
                 let mut line = PathBuilder::stroke(px(1.65));
                 line.move_to(*first);
                 for win in pts.windows(2) {
-                    let mid_x = (win[0].x + win[1].x) * 0.5;
-                    line.cubic_bezier_to(win[1], point(mid_x, win[0].y), point(mid_x, win[1].y));
+                    if (win[0].y - win[1].y).abs() < px(0.25) {
+                        line.line_to(win[1]);
+                    } else {
+                        let mid_x = (win[0].x + win[1].x) * 0.5;
+                        line.cubic_bezier_to(
+                            win[1],
+                            point(mid_x, win[0].y),
+                            point(mid_x, win[1].y),
+                        );
+                    }
                 }
                 if let Ok(path) = line.build() {
                     window.paint_path(path, stroke);
