@@ -258,6 +258,54 @@ fn publication(revision: u64, epoch: u64, host: &str) -> Message {
     )
 }
 
+#[tokio::test]
+async fn virtual_tcp_uses_the_registered_protocol_when_a_second_vpn_joins() {
+    let (mut state, ids) = population(2, 4);
+    let engine = Engine::new(&Settings::default()).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    let mut attach = |profile, protocol| {
+        state.profiles.get_mut(&profile).unwrap().protocol = protocol;
+        let slot = state.sessions.get_mut(&profile).unwrap();
+        let (writer, reader) = tokio::io::duplex(4096);
+        let mux = Mux::new(Outbox::start(IpcSession::legacy(slot.status.id), writer));
+        slot.mux = Some(mux.clone());
+        (slot.status.id, mux, reader)
+    };
+    let (_, first, mut a_rx) = attach(a, Protocol::ATrust);
+    let (second_id, second, mut b_rx) = attach(b, Protocol::EasyConnect);
+    state.index.current = Index::new(&state.sources());
+    *engine.state.lock().unwrap() = state;
+    let t = Target::new("a.p0.test", 443).unwrap();
+    let next = async |reader: &mut tokio::io::DuplexStream| {
+        let frame = timeout(Duration::from_secs(2), Frame::read(reader))
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::OpenTcp { flow, .. } = frame.msg else {
+            panic!("expected OpenTcp")
+        };
+        flow
+    };
+    let (opened, ()) = tokio::join!(engine.transparent_with_protocol(t.clone()), async {
+        let flow = next(&mut a_rx).await;
+        engine.event(second_id, publication(2, 0, &t.host)).unwrap();
+        first.dispatch(flow, Signal::Opened).unwrap();
+    });
+    let (live, protocol) = opened.unwrap().unwrap();
+    assert_eq!(protocol, Protocol::ATrust);
+    assert!(matches!(
+        engine.transparent(t.clone()).await,
+        Err(Fault::RouteAmbiguous)
+    ));
+    let (bound, ()) = tokio::join!(engine.open_with_protocol(Some(b), t), async {
+        second
+            .dispatch(next(&mut b_rx).await, Signal::Opened)
+            .unwrap();
+    });
+    assert_eq!(bound.unwrap().1, Protocol::EasyConnect);
+    assert!(!live.cancellation().is_cancelled());
+}
+
 #[test]
 fn publication_fences_changes_without_reusing_an_old_identity() {
     let (state, ids) = population(3, 31);

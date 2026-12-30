@@ -107,6 +107,18 @@ struct DialEvidence {
     udp_failure: Option<Arc<OnceLock<Fault>>>,
 }
 
+#[derive(Clone, Copy)]
+enum DialMode {
+    Normal,
+    Transparent,
+    Verify(SessionId, u64),
+}
+
+struct RegisteredFlow {
+    flow: Flow,
+    protocol: Protocol,
+}
+
 #[derive(Default)]
 struct PathHistory {
     key: RandomState,
@@ -1225,7 +1237,7 @@ impl Engine {
                 .open_at(
                     Some(id.profile),
                     &target,
-                    Some((id, revision)),
+                    DialMode::Verify(id, revision),
                     &mut DialEvidence::default(),
                     Transport::Tcp,
                 )
@@ -1247,7 +1259,8 @@ impl Engine {
                 }
                 Ok(())
             };
-            tokio::try_join!(flow.ok_or(Fault::NoRoute)?.relay(proxy), exchange)?;
+            let flow = flow.ok_or(Fault::NoRoute)?.flow;
+            tokio::try_join!(flow.relay(proxy), exchange)?;
             Ok(())
         };
         timeout(Duration::from_secs(5), test)
@@ -1505,7 +1518,7 @@ impl Engine {
             .open_at(
                 bound,
                 &target,
-                Some((session, revision)),
+                DialMode::Verify(session, revision),
                 &mut evidence,
                 transport,
             )
@@ -1518,40 +1531,66 @@ impl Engine {
         }
     }
     pub async fn open(&self, bound: Option<Uuid>, target: Target) -> Result<Flow> {
-        self.open_business(bound, target, false, Transport::Tcp)
+        self.open_with_protocol(bound, target)
+            .await
+            .map(|(flow, _)| flow)
+    }
+    /// Return the protocol of the actual registered flow. A second route
+    /// lookup could select a different profile after a concurrent refresh.
+    pub async fn open_with_protocol(
+        &self,
+        bound: Option<Uuid>,
+        target: Target,
+    ) -> Result<(Flow, Protocol)> {
+        self.open_business(bound, target, DialMode::Normal, Transport::Tcp)
             .await?
+            .map(|f| (f.flow, f.protocol))
             .ok_or(Fault::NoRoute)
     }
     /// None means there was no match at selection time. A failed VPN open
     /// (even an upstream NoRoute) is an error, never a direct-connect retry.
     pub async fn transparent(&self, target: Target) -> Result<Option<Flow>> {
-        self.open_business(None, target, true, Transport::Tcp).await
+        Ok(self
+            .transparent_with_protocol(target)
+            .await?
+            .map(|(flow, _)| flow))
+    }
+    /// Same direct-connect boundary as transparent(), with the protocol
+    /// selected at registration available to the virtual TCP endpoint.
+    pub async fn transparent_with_protocol(
+        &self,
+        target: Target,
+    ) -> Result<Option<(Flow, Protocol)>> {
+        Ok(self
+            .open_business(None, target, DialMode::Transparent, Transport::Tcp)
+            .await?
+            .map(|f| (f.flow, f.protocol)))
     }
     /// Only an unclaimed destination returns None. Never change the VPN or
     /// fall back to direct on an unsupported node or failed association.
     pub async fn transparent_udp(&self, target: Target) -> Result<Option<mux::Association>> {
-        self.open_business(None, target, true, Transport::Udp)
+        self.open_business(None, target, DialMode::Transparent, Transport::Udp)
             .await?
-            .map(Flow::into_udp)
+            .map(|f| f.flow.into_udp())
             .transpose()
     }
     async fn open_business(
         &self,
         bound: Option<Uuid>,
         target: Target,
-        allow_direct: bool,
+        mode: DialMode,
         transport: Transport,
-    ) -> Result<Option<Flow>> {
+    ) -> Result<Option<RegisteredFlow>> {
         let start = self.connections.begin();
         let mut evidence = DialEvidence::default();
         let mut result = self
-            .open_at(bound, &target, None, &mut evidence, transport)
+            .open_at(bound, &target, mode, &mut evidence, transport)
             .await;
         let mut path = evidence.path;
         let outcome = match &result {
             // The transparent entrance records its own original-interface
             // attempt, including a refusal to fall through during a reload.
-            Ok(None) if allow_direct => return result,
+            Ok(None) if matches!(mode, DialMode::Transparent) => return result,
             Ok(None) => {
                 path.route = ConnectionRoute::Unmatched;
                 Err(Fault::NoRoute)
@@ -1564,7 +1603,7 @@ impl Engine {
             self.connections
                 .record_tracked(start, target.to_string(), transport, path, outcome);
         if let Some(failure) = evidence.udp_failure
-            && let Ok(Some(flow)) = &mut result
+            && let Ok(Some(RegisteredFlow { flow, .. })) = &mut result
         {
             let log = self.connections.clone();
             flow.on_udp_failure(move |reason| {
@@ -1596,10 +1635,14 @@ impl Engine {
         &self,
         bound: Option<Uuid>,
         target: &Target,
-        expected: Option<(SessionId, u64)>,
+        mode: DialMode,
         evidence: &mut DialEvidence,
         transport: Transport,
-    ) -> Result<Option<Flow>> {
+    ) -> Result<Option<RegisteredFlow>> {
+        let expected = match mode {
+            DialMode::Verify(session, revision) => Some((session, revision)),
+            _ => None,
+        };
         let path = &mut evidence.path;
         if !target.valid() {
             return Err(Fault::InvalidTarget);
@@ -1608,6 +1651,7 @@ impl Engine {
         let unified = bound.is_none();
         struct Pending {
             flow: Flow,
+            protocol: Protocol,
             session: SessionId,
             epoch: u64,
             revision: u64,
@@ -1659,6 +1703,7 @@ impl Engine {
             let tag = s.path_history.tag(target, unified, transport);
             Ok(Some(Pending {
                 flow,
+                protocol: profile.protocol,
                 session: s.status.id,
                 epoch: s.refresh_epoch,
                 revision: rev,
@@ -1681,7 +1726,12 @@ impl Engine {
                     .map_err(|_| Fault::Timeout)?;
                 path.clash = pending.flow.take_clash().map(Arc::from);
                 match outcome {
-                    Ok(None) => return Ok(pending.flow),
+                    Ok(None) => {
+                        return Ok(RegisteredFlow {
+                            flow: pending.flow,
+                            protocol: pending.protocol,
+                        });
+                    }
                     Ok(Some(cert)) => {
                         drop(pending.flow);
                         if reviewed.len() >= 2 || reviewed.contains(&cert.endpoint) {

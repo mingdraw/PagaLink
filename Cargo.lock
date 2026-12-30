@@ -7719,6 +7719,7 @@ dependencies = [
  "geiserx_ts_derp",
  "geiserx_ts_keys",
  "geiserx_ts_netcheck",
+ "geiserx_ts_netstack_smoltcp 0.43.0",
  "geiserx_ts_tls_util",
  "pagalink-anyconnect",
  "pagalink-atrust",

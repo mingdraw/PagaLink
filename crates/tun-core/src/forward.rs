@@ -2,11 +2,12 @@ use crate::dns::{self, Names, Policy, RESOLVER, virtual_ip};
 use crate::{BATCH, MTU, MemoryProfile, PacketDevice};
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream, UdpSocket as VirtualUdp};
-use pagalink_contracts::{Fault, Target};
+use pagalink_contracts::{Fault, Protocol, Target};
 use pagalink_core::{
     Engine,
     connections::{ConnectionRoute, DialPath, Recording, Transport},
 };
+use pagalink_transport::mux::Flow;
 use socket2::SockRef;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -31,6 +32,14 @@ const CONNECT: Duration = Duration::from_secs(15);
 type Reply = (UdpKey, tokio::task::Id, Vec<u8>);
 type FlowKey = (SocketAddr, SocketAddr);
 type UdpKey = (SocketAddr, SocketAddr, Option<Upstream>);
+
+async fn relay_vpn((flow, protocol): (Flow, Protocol), local: TcpStream) {
+    if protocol == Protocol::ATrust {
+        local.disable_delayed_ack();
+    }
+    let _ = flow.relay(local).await;
+}
+
 struct UdpPeer {
     queue: mpsc::Sender<Vec<u8>>,
     task: tokio::task::AbortHandle,
@@ -382,17 +391,17 @@ impl Router {
             };
             // Flow::opened already enforces the VPN dial deadline. A shorter
             // direct-connect timer would mask node errors and discard slow opens.
-            if let Ok(flow) = self.engine.open(None, t).await {
-                let _ = flow.relay(local).await;
+            if let Ok(flow) = self.engine.open_with_protocol(None, t).await {
+                relay_vpn(flow, local).await;
             }
             return Ok(());
         }
         if !link.bypass.contains(&dst)
             && let Some(t) = target(dst)
         {
-            match self.engine.transparent(t).await {
+            match self.engine.transparent_with_protocol(t).await {
                 Ok(Some(flow)) => {
-                    let _ = flow.relay(local).await;
+                    relay_vpn(flow, local).await;
                     return Ok(());
                 }
                 Ok(None) => (),

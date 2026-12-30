@@ -1,5 +1,15 @@
 # PagaLink 本机验收记录
 
+## aTrust 虚拟 TCP 确认、跨会话选路和多 VPN 并发
+
+**工作区源码 · macOS arm64 · 2026-12-30**
+
+- 工作区格式、严格 Clippy、`git diff --check` 通过。Rust 1.101.0 工作区短测 657 项通过，32 项默认忽略。T04 按两种登录顺序各做每线 100 次请求，共 400 次通过。独立运行本地 TCP 栈的格式检查、2 项单元测试和 1 项回归测试，均通过。
+- 以 Rust 1.97.1 的 Release 构建运行 [Git HTTPS、模拟网卡、全局选路和跨 VPN 对照](performance-abcd.md)。16 条会话每条 8,192 条规则时，唯一域名选路 P50 从 1,250 降到 208 ns，未命中从 1,750 降到 125 ns。全部重叠时仍检查全部候选。分段请求 P95 从 1,084.5 降到 133.5 µs。单开、多开空闲、多开带载的 Git 接收速率均未证实稳定提升。固定 TCP 四路小帧短时测试 12 轮配对下降 10.3%，预热后持续传输 6 轮为 −0.3%。撤回逐块归还额度、全局立即确认和插件合帧等试验。
+- 另跑 `gateway_login`、`isolation`、`protocols`，以 4 个测试线程分别通过 77、30、44 项。中间一次并行回归的 `unreachable_endpoint_can_use_the_next_wan_in_the_same_group` 超时。该用例单独复跑、完整工作区、上述专项套件均通过，未确认超时原因，未改动该用例或放宽超时。
+- macOS 安装脚本语法、临时套接字对端身份、错误签名拒绝及状态探测通过。使用 Rust 1.97.1 对 `pagalink-core`、`pagalink-contracts`、`pagalink-tun-core` 的库目标执行 Windows x64 GNU 和 macOS x64 严格 Clippy 交叉检查通过。Windows 构建依赖使用本机 Zig 及 aws-lc-sys 随包提供的 NASM 对象文件。
+- 未使用真实凭据或原生客户端，未接管系统网卡，未验证真实网关、客户仓库及其他平台实机性能。未打包或发布。
+
 ## Windows 和 Linux 虚拟网卡组件的发布来源与授权
 
 **工作区源码 · macOS arm64 · 2026-12-30**

@@ -3,6 +3,9 @@ use super::*;
 use pagalink_core::{Engine, NodeQuestion};
 use pagalink_transport::mux::Flow;
 
+#[cfg(all(target_os = "macos", feature = "demo"))]
+#[path = "atrust_download.rs"]
+mod download;
 #[cfg(target_os = "macos")]
 #[path = "atrust_interactive.rs"]
 mod interactive;
@@ -168,6 +171,13 @@ async fn local_tcp_pair() -> (TcpStream, TcpStream) {
 #[ignore = "one aTrust process, multiple local TCP downloads, use --release"]
 async fn parallel_downloads_in_one_atrust_session() {
     LazyLock::force(&LOGIN_CONFIG);
+    // The short burst is useful for startup effects. The longer sample
+    // reuses the same buffers and sockets, without raising peak allocation.
+    let rounds = if std::env::var_os("PAGALINK_BENCH_STEADY").is_some() {
+        4
+    } else {
+        1
+    };
     timeout(Duration::from_secs(30), async {
         let gateway = Gateway::new().await;
         let (engine, id) = start(&config(&gateway), &gateway, &gateway).await;
@@ -195,17 +205,31 @@ async fn parallel_downloads_in_one_atrust_session() {
                     let ready = barrier.clone();
                     jobs.push(tokio::spawn(async move {
                         let marker = (width ^ count ^ index) as u8;
-                        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8 ^ marker).collect();
+                        let mut data: Vec<_> =
+                            (0..size).map(|i| (i % 251) as u8 ^ marker).collect();
                         let mut got = vec![0; size];
+                        if rounds > 1 {
+                            let warm = 1024 * 1024;
+                            let (_, read) = tokio::join!(
+                                send_frames(&mut node, &data[..warm], width),
+                                app.read_exact(&mut got[..warm])
+                            );
+                            assert_eq!(read.unwrap(), warm);
+                            assert!(got[..warm] == data[..warm]);
+                        }
                         ready.wait().await;
                         let start = std::time::Instant::now();
-                        let (_, read) = tokio::join!(
-                            send_frames(&mut node, &data, width),
-                            app.read_exact(&mut got)
-                        );
-                        let end = std::time::Instant::now();
-                        assert_eq!(read.unwrap(), size);
-                        assert!(data == got);
+                        let mut end = start;
+                        for round in 0..rounds {
+                            data[0] = marker ^ round as u8;
+                            let (_, read) = tokio::join!(
+                                send_frames(&mut node, &data, width),
+                                app.read_exact(&mut got)
+                            );
+                            end = std::time::Instant::now();
+                            assert_eq!(read.unwrap(), size);
+                            assert!(data == got);
+                        }
                         ((app, node), start, end)
                     }));
                 }
@@ -217,8 +241,8 @@ async fn parallel_downloads_in_one_atrust_session() {
                 }
                 let start = spans.iter().map(|p| p.0).min().unwrap();
                 let end = spans.iter().map(|p| p.1).max().unwrap();
-                let rate = (size * count) as f64 / 1048576. / (end - start).as_secs_f64();
-                println!("aTrust {count} flows {width} bytes MiB/s={rate:.2}");
+                let rate = (size * count * rounds) as f64 / 1048576. / (end - start).as_secs_f64();
+                println!("aTrust {count} flows {width} bytes MiB/s={rate:.2} rounds={rounds}");
                 let live = engine.status(id.profile).unwrap();
                 assert_eq!(
                     (live.id, live.pid, live.phase),

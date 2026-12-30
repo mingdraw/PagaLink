@@ -51,6 +51,7 @@ pub(super) struct TcpOptions {
 }
 
 struct TcpSocketControl {
+    disable_delayed_ack: bool,
     _lease: Option<Lease>,
     detached: Option<Instant>,
     send_buffer: RingBuffer<'static, u8>,
@@ -178,6 +179,7 @@ impl TcpListenerRunner {
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
+                    disable_delayed_ack: false,
                     _lease: lease,
                     detached: None,
                     send_buffer: RingBuffer::new(vec![
@@ -252,6 +254,10 @@ impl TcpListenerRunner {
                 let socket_handle = *socket_handle;
                 let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
                 let mut control = control.lock();
+                if control.disable_delayed_ack {
+                    socket.set_ack_delay(None);
+                    control.disable_delayed_ack = false;
+                }
 
                 // A half-close still has a live TcpStream. Bound only orphans
                 // left after its owner exited, including an unanswered FIN.
@@ -524,6 +530,13 @@ impl Drop for TcpStream {
 }
 
 impl TcpStream {
+    /// Opt this local connection into immediate acknowledgements. A client
+    /// using Nagle may hold a second short write until the first is ACKed.
+    pub fn disable_delayed_ack(&self) {
+        self.control.lock().disable_delayed_ack = true;
+        self.notify.notify_one();
+    }
+
     pub fn local_addr(&self) -> &SocketAddr {
         &self.src_addr
     }
