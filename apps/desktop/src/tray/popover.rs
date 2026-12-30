@@ -129,7 +129,7 @@ fn render_header(
 ) -> Div {
     let live = online > 0;
     let right = if live {
-        row()
+        with_test_id!(row().id("tray-header-rates"))
             .gap(px(8.))
             .child(
                 text(
@@ -147,20 +147,24 @@ fn render_header(
                 )
                 .font_family(mono_font()),
             )
+            .into_any_element()
     } else {
-        row().child(text(
-            if total == 0 {
-                "未添加"
-            } else {
-                "全部离线"
-            },
-            11.,
-            c.muted,
-        ))
+        row()
+            .child(text(
+                if total == 0 {
+                    "未添加"
+                } else {
+                    "全部离线"
+                },
+                11.,
+                c.muted,
+            ))
+            .into_any_element()
     };
 
     col()
         .flex_none()
+        .w_full()
         .h(px(if live {
             HEADER_LIVE_H
         } else {
@@ -171,6 +175,7 @@ fn render_header(
         .justify_center()
         .child(
             row()
+                .w_full()
                 .justify_between()
                 .child(
                     row()
@@ -188,7 +193,14 @@ fn render_header(
                 )
                 .child(right),
         )
-        .when(live, |d| d.child(components::sparkline(series, 28., c)))
+        .when(live, |d| {
+            d.child(
+                with_test_id!(div().id("tray-sparkline"))
+                    .w_full()
+                    .h(px(28.))
+                    .child(components::sparkline(series, 28., c)),
+            )
+        })
 }
 
 fn render_alert_banner(
@@ -2141,6 +2153,60 @@ mod tests {
                 counts(cx),
                 vec![after_traffic[0] + 1, after_traffic[1] + 1, after_traffic[2]]
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn popover_live_header_fills_width_and_renders_sparkline(cx: &mut TestAppContext) {
+        let mut cfg = Settings::default();
+        let [a, _b] = crate::desktop::demo(&mut cfg);
+        let (client, _rx) = Client::for_test(cfg);
+        client.test_status(ready_status(a, 1, vec![]));
+        let telemetry = Telemetry::shared();
+        telemetry.lock().unwrap().record(&client.view());
+
+        cx.update(gpui_kit::init);
+        let height = popover_height(&client.view());
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(height)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    telemetry.clone(),
+                    Rc::new(|_, _| {}),
+                    Rc::new(|_, _| {}),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+
+        let assert_header_layout = |w: &mut gpui_kit::Window| {
+            let sparkline = w.find("tray-sparkline");
+            assert!(sparkline.visible(), "tray sparkline must be visible");
+            assert!(
+                sparkline.bounds().size.width >= px(320.),
+                "tray sparkline collapsed to {:?}",
+                sparkline.bounds().size
+            );
+            assert_eq!(sparkline.bounds().size.height, px(28.));
+
+            let rates = w.find("tray-header-rates");
+            assert!(
+                rates.bounds().right() >= px(POPOVER_WIDTH - 20.),
+                "tray header rates pulled inward: {:?}",
+                rates.bounds()
+            );
+        };
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_header_layout(w);
+
+            crate::desktop::refresh_popover_telemetry(w, cx);
+            w.draw(cx).clear(cx);
+            assert_header_layout(w);
         })
         .unwrap();
     }
