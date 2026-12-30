@@ -41,7 +41,7 @@ try {
             }
         }
     } else {
-        Write-Warning 'Unsigned build. Network service installation is disabled. SOCKS5 and local mappings remain available.'
+        Write-Output 'No Authenticode certificate. Network installation requires the official release attestation.'
     }
     & python scripts/plugins.py $binaries $stage
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage session plugins.' }

@@ -38,7 +38,11 @@ Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network
 
 Windows / Linux 的服务程序按独立 Cargo 构建生成，与主程序同目录分发。Linux 包另带 systemd unit 和 polkit 策略。完整清单由[打包脚本](../scripts/archives.py)和[客户端](../apps/desktop/src/update/package.rs)逐项核对。服务及策略归入桌面组件，不能通过单插件更新替换。请从已包含这些文件的兼容底包制作单插件升级。
 
-Windows 默认未签名的包支持原有本机入口。签名构建使用 `PAGALINK_WINDOWS_SIGNER` 指定 `CurrentUser\My` 中代码签名证书的指纹，[打包脚本](../scripts/package-windows.ps1)用同一证书签署并校验主程序和服务。没有有效签名时不能安装网卡组件。安装时才下载官方签名的 Wintun，桌面更新不会下载驱动或申请管理员权限。见[平台限制](headless-and-tun.md)和[第三方声明](../THIRD_PARTY_NOTICES.md)。
+Windows / Linux 正式桌面标签构建另带一个生成的数据文件 `Resources/packaging/assets/network-release.json`，不增加发布附件。[发布工作流](../.github/workflows/release.yml)调用[验证工作流](../.github/workflows/verify.yml)，用 [GitHub Actions 的构建证明](https://github.com/actions/attest)签署[两份程序的有序摘要清单](../scripts/network_release.py)。清单还包含仓库、桌面版本、系统和架构。无需另存签名私钥。手动验证和单插件构建不签发新证明。单插件构建保留原桌面底包的证明，不能为没有证明的旧版本补签。
+
+[离线校验器](../crates/tun-protocol/src/release.rs)仅信任内置的 Sigstore 生产信任根，核对证书链、时间戳、透明日志、GitHub Actions 身份、仓库和所有者 ID、标签、工作流和 GitHub 托管运行环境。正式包在归档前和解压后均执行 `pagalink-network-service --verify-release`（Windows 加 `.exe`），另在临时副本中检查文件改动被拒绝。核验失败时停止打包，不安装服务。更新器允许没有证明的老目录升级，缺少证明的无签名包不能安装网卡。
+
+Windows 签名构建仍可用 `PAGALINK_WINDOWS_SIGNER` 指定 `CurrentUser\My` 中代码签名证书的指纹，[打包脚本](../scripts/package-windows.ps1)用同一证书签署并校验主程序和服务。安装时才下载官方签名的 Wintun，桌面更新不会下载驱动或申请管理员权限。见[平台限制](headless-and-tun.md)和[第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 Mihomo 新增了生产插件可执行文件。首次从仅支持六种插件的客户端升级时需要手动更换完整应用，旧版更新器会拒绝多出的程序。正式发布兼容主程序后才可使用 `plugin-mihomo-vX.Y.Z` 发布独立插件。编译时使用 Go 和 cgo，Windows 工作流为该插件单独安装校验过摘要的 LLVM-MinGW UCRT。依赖声明仍进入现有的 `dependencies.tsv` 和 `licenses.zip`。
 

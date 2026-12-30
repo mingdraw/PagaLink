@@ -11,7 +11,7 @@ import tempfile
 import time
 import zipfile
 
-from archives import expected_files, place, validate_stage
+from archives import NETWORK_PROOF, expected_files, place, validate_stage
 
 LIMIT = 1024**3
 
@@ -38,10 +38,9 @@ def mount_image(archive):
 
 
 def pack(root, output, target):
-    validate_stage(root, target)
+    names = sorted(validate_stage(root, target))
     if root.name != target.root:
         raise ValueError("unexpected app folder")
-    names = sorted(expected_files(target))
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         archive = Path(tmp) / output.name
         if target.mac:
@@ -78,12 +77,18 @@ def unpack_base(archive, dest, target):
     """Materialize exactly the allowed files in a new folder. Never extract links."""
     root = dest / target.root
     allowed = {f"{target.root}/{path}": path for path in expected_files(target)}
+    # Local builds and older plugin baselines may predate release attestations.
+    optional = set()
+    if not target.mac:
+        name = f"{target.root}/{NETWORK_PROOF}"
+        allowed[name] = NETWORK_PROOF
+        optional.add(name)
     remaining = LIMIT
 
     def copy(name, size, source):
         nonlocal remaining
         rel = allowed.pop(name, None)
-        if rel is None or not 0 < size <= remaining:
+        if rel is None or not 0 < size <= remaining or (rel == NETWORK_PROOF and size > 128 * 1024):
             raise ValueError(f"unexpected baseline file or size: {name}")
         remaining -= size
         path = root / rel
@@ -116,14 +121,15 @@ def unpack_base(archive, dest, target):
                     copy(item.name, item.size, reader)
     else:
         with zipfile.ZipFile(archive) as z:
-            if len(z.infolist()) != len(allowed) or set(z.namelist()) != allowed.keys():
+            names = set(z.namelist())
+            if len(z.infolist()) != len(names) or names not in (allowed.keys(), allowed.keys() - optional):
                 raise ValueError("unexpected baseline file list")
             for item in z.infolist():
                 if not stat.S_ISREG(item.external_attr >> 16) or item.flag_bits & 1:
                     raise ValueError("unsafe baseline member")
                 with z.open(item) as reader:
                     copy(item.filename, item.file_size, reader)
-    if allowed:
+    if allowed.keys() - optional:
         raise ValueError("incomplete desktop archive")
     validate_stage(root, target)
     return root

@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -14,6 +15,7 @@ from xml.etree import ElementTree
 import zipfile
 
 import archives
+import network_release
 import release_notes
 from archives import expected_files, record, resource_list
 from bundles import pack
@@ -266,6 +268,112 @@ class Releases(unittest.TestCase):
         for extra in [(), ("docs/guide.txt",)]:
             with patch.object(archives, "RESOURCES", extra):
                 self.check_portable_baseline()
+
+    def test_network_attestation_preserves_the_pair_across_plugin_updates(self):
+        for target in (t for t in TARGETS if not t.mac):
+            work = self.work / f"{target.os}_{target.arch}"
+            root = work / target.root
+            for rel in expected_files(target):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.binary(target) if rel in target.executables else b"fixture")
+                if rel in target.executables:
+                    path.chmod(0o755)
+            client = root / target.executable
+            service = root / ("pagalink-network-service" + target.suffix)
+            service.write_bytes(self.binary(target) + b"service")
+            subject = network_release.subject(root, target, self.app.tag)
+            self.assertEqual(subject, (
+                f"PagaLink network release 1\nhttps://github.com/mingdraw/PagaLink\n{self.app.tag}\n"
+                f"{target.os}_{target.arch}\n{assets.digest(client)}\n{assets.digest(service)}\n"
+            ).encode("ascii"))
+            proof = root / archives.NETWORK_PROOF
+            proof.parent.mkdir(parents=True, exist_ok=True)
+            proof.write_bytes(b'{"test":"inventory only"}')
+            archive = work / self.app.asset(target)
+            pack(root, archive, target)
+            updated = assets.unpack_base(archive, work / "unpacked", target)
+            plugin = updated / ("pagalink-session-atrust" + target.suffix)
+            plugin.write_bytes(self.binary(target) + b"new plugin")
+            pack(updated, archive, target)
+            final = assets.unpack_base(archive, work / "plugin", target)
+            self.assertEqual((final / archives.NETWORK_PROOF).read_bytes(), proof.read_bytes())
+            self.assertEqual(network_release.subject(final, target, self.app.tag), subject)
+            self.assertNotEqual(network_release.subject(final, target, "v9.9.9"), subject)
+            for exe in (client, service):
+                original = exe.read_bytes()
+                exe.write_bytes(original + b"change")
+                self.assertNotEqual(network_release.subject(root, target, self.app.tag), subject)
+                exe.write_bytes(original)
+            for invalid in (b"", b"x" * (128 * 1024 + 1)):
+                proof.write_bytes(invalid)
+                with self.assertRaisesRegex(ValueError, "attestation"):
+                    pack(root, archive, target)
+
+    def test_network_release_requires_an_official_tag_and_unchanged_files(self):
+        target = Target("linux", "amd64")
+        root = self.work / "dist" / target.root
+        for rel in expected_files(target):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.binary(target) if rel in target.executables else b"fixture")
+            if rel in target.executables:
+                path.chmod(0o755)
+        env = {"GITHUB_REF": "refs/tags/" + self.app.tag,
+               "GITHUB_REPOSITORY": "mingdraw/PagaLink", "GITHUB_EVENT_NAME": "push"}
+        with patch.multiple(network_release, ROOT=self.work, native=lambda: target,
+                            desktop_tag=lambda: self.app.tag), \
+                patch.object(sys, "argv", ["network_release.py"]), patch.dict(os.environ, env):
+            for change in [{"GITHUB_REF": "refs/tags/v0.0.1"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                           {"GITHUB_REPOSITORY": "example/PagaLink"}]:
+                with patch.dict(os.environ, change), self.assertRaisesRegex(ValueError, "official"):
+                    network_release.main()
+            network_release.main()
+            manifest = root.parent / "network-release.txt"
+            self.assertEqual(manifest.read_bytes(), network_release.subject(root, target, self.app.tag))
+            bundle = self.work / "mock.json"
+            bundle.write_bytes(b'{"test":"inventory only"}')
+            sys.argv.extend(["--bundle", str(bundle)])
+            client = root / target.executable
+            client.write_bytes(self.binary(target) + b"mismatch")
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                network_release.main()
+            client.write_bytes(self.binary(target))
+            network_release.main()
+            self.assertEqual((root / archives.NETWORK_PROOF).read_bytes(), bundle.read_bytes())
+
+    def test_native_proof_gate_is_read_only_until_testing_a_disposable_copy(self):
+        check = runpy.run_path(str(Path(__file__).with_name("verify-package.py")))["check_network_proof"]
+        target = Target("windows", "amd64")
+        desktop = self.work / target.executable
+        desktop.write_bytes(b"desktop")
+        proof = self.work / archives.NETWORK_PROOF
+        proof.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, "missing network"):
+            check(self.work, target, required=True)
+        proof.write_bytes(b"fixture")
+        observed = []
+
+        def probe(command, **kwargs):
+            self.assertEqual(command, [self.work / "pagalink-network-service.exe", "--verify-release"])
+            pair = desktop.read_bytes(), proof.read_bytes()
+            observed.append(pair)
+            return subprocess.CompletedProcess(command, int(pair != (b"desktop", b"fixture")))
+
+        with patch.object(subprocess, "run", side_effect=probe):
+            check(self.work, target, required=True)
+            self.assertEqual((desktop.read_bytes(), proof.read_bytes()), (b"desktop", b"fixture"))
+            check(self.work, target, required=True, disposable=True)
+        self.assertEqual(observed, [(b"desktop", b"fixture")] * 2 +
+                         [(b"desktopmismatch", b"fixture"), (b"desktop", b"{}")])
+        for codes, failure in [([0, 0], "modified desktop"), ([0, -11], "modified desktop"),
+                               ([0, 1, 0], "invalid attestation"), ([0, 1, 101], "invalid attestation")]:
+            with self.subTest(codes=codes):
+                desktop.write_bytes(b"desktop")
+                proof.write_bytes(b"fixture")
+                results = [subprocess.CompletedProcess([], code) for code in codes]
+                with patch.object(subprocess, "run", side_effect=results), self.assertRaisesRegex(RuntimeError, failure):
+                    check(self.work, target, required=True, disposable=True)
 
     def check_portable_baseline(self):
         for target in (t for t in TARGETS if not t.mac):

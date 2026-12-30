@@ -12,6 +12,9 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(any(windows, target_os = "linux", test))]
+pub mod release;
+
 pub const VERSION: u32 = 1;
 /// Service-side watchdog. The client normally reports health every five seconds.
 pub const LEASE: std::time::Duration = std::time::Duration::from_secs(45);

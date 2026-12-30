@@ -12,7 +12,7 @@ import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
-from archives import NOTICES, RESOURCES, dependency_manifest, read_dependencies, validate_stage
+from archives import NETWORK_PROOF, NOTICES, RESOURCES, dependency_manifest, read_dependencies, validate_stage
 from bundles import pack as pack_bundle, unpack_base
 from targets import desktop_tag, native
 from notices import TAILSCALE_PATCHES, shipping_packages
@@ -100,6 +100,33 @@ def verify_notices(resources, component_build=False):
     print(f"Verified {len(rows)} records and component notices")
 
 
+def check_network_proof(root, target, *, required=False, disposable=False):
+    """Exercise the actual read-only helper. Never request elevation or start a service."""
+    proof = root / NETWORK_PROOF
+    if target.mac or (not required and not proof.exists()):
+        return
+    require(proof.is_file(), "missing network release attestation")
+    command = [root / ("pagalink-network-service" + target.suffix), "--verify-release"]
+    subprocess.run(command, check=True, timeout=60)
+    if disposable:
+        # Mutate only disposable data copies after the byte-for-byte archive check.
+        # The helper is never modified and the changed desktop is never launched.
+        desktop = root / target.executable
+        size = desktop.stat().st_size
+        with desktop.open("ab") as out:
+            out.write(b"mismatch")
+        # The helper returns 1 for an ordinary verification failure. A crash or
+        # termination by the OS is a broken verifier and must block publication.
+        require(subprocess.run(command, timeout=60).returncode == 1,
+                "verifier did not reject the modified desktop normally")
+        with desktop.open("r+b") as out:
+            out.truncate(size)
+        proof.write_bytes(b"{}")
+        require(subprocess.run(command, timeout=60).returncode == 1,
+                "verifier did not reject the invalid attestation normally")
+    print("Verified the offline release attestation for the desktop and network service")
+
+
 def verify_app(pack=False, bundle_only=False, dist=DIST):
     target = native()
     mac = target.mac
@@ -139,15 +166,18 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
         files[PurePosixPath(path.relative_to(dist).as_posix())] = path
     desktop = root / target.executable
     subprocess.run([desktop, "--check-update", desktop_tag()], check=True, timeout=60)
+    required = pack and os.environ.get("PAGALINK_REQUIRE_NETWORK_PROOF") == "1"
+    check_network_proof(root, target, required=required)
     if bundle_only:
         print(f"Verified {root.name}, {len(files)} files, {len(binaries)} executables")
         return root
     if pack:
         pack_bundle(root, archive, target)
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
-        unpack_base(archive, Path(tmp), target)
+        extracted = unpack_base(archive, Path(tmp), target)
         for name, path in files.items():
             require((Path(tmp) / name).read_bytes() == path.read_bytes(), f"archive mismatch {name}")
+        check_network_proof(extracted, target, required=required, disposable=True)
     print(f"Verified {archive.name}, {len(files)} files, {len(binaries)} executables")
     return archive
 

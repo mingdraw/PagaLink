@@ -26,6 +26,7 @@
 | [transport](../crates/transport/src) | 适配器契约、交互挑战、双向 TCP 流、UDP 数据报、流控和会话内 DNS 缓存。 |
 | [tun](../crates/tun/src) / [tun-core](../crates/tun-core/src) | 前者管理平台驱动与启停，后者负责裸 IP 批处理、路由差集、分域解析、临时地址、转发与内存档位。 |
 | [tun-macos](../crates/tun-macos/src) / [tun-windows](../crates/tun-windows/src) / [tun-linux](../crates/tun-linux/src) | 各自管理组件和网卡。Windows 与 Linux 的[服务程序](../apps/network-service)独立构建，使用[受限控制协议](../crates/tun-protocol/src)，无会话凭据。 |
+| [桌面组件来源校验](../crates/tun-protocol/src/release.rs) | Windows 无 Authenticode 签名包和 Linux 包在申请授权前及授权后独立校验官方发布证明，绑定桌面与服务的实际摘要、版本、平台和架构。服务运行时继续限制调用进程及登录用户。 |
 | [tun-mobile](../crates/tun-mobile/src) / [mobile-ffi](../crates/mobile-ffi/src) | 对接 Android 文件描述符及 iOS 批量包流，输出路由计划，向原生宿主提供 UniFFI 接口。 |
 | [platform](../crates/platform/src) | 单实例锁、数据库迁移、文件权限、操作系统凭据库及临时网络接口快照。宿主可传数据目录、密钥存储和网络事件。 |
 | [underlay](../crates/underlay/src) | 识别物理接口、IPv4 直连前缀和目的地所在的物理网卡，封装 Windows 网卡与限定接口的 DNS 查询。 |
@@ -52,7 +53,7 @@ macOS 上托盘创建成功且最后一个窗口关闭时，GPUI 切换到 `Acce
 
 [托盘状态](../apps/desktop/src/tray.rs)以实际运行状态为准。网卡处于仅 VPN、全流量或回退运行状态时显示绿点，其次有就绪会话时显示黄点，其余不显示。macOS 保留系统模板图标，在原按钮右下角叠加独立彩色图层。流量变化不重画圆点或替换菜单。macOS 和 Windows 左键点击托盘图标打开 GPU 绘制的[托盘弹出控制面板](../apps/desktop/src/tray/popover.rs)，支持实时速率曲线、状态筛选、按需搜索、紧凑开关启停 VPN 和跳转路由冲突；Linux 使用精简的 StatusNotifierItem 托盘菜单。
 
-[连接概览](../apps/desktop/src/ui/overview.rs)采用[顶部统一胶囊导航](../apps/desktop/src/ui/mod.rs)（支持 macOS 原生双击空白标题栏放大/还原与拖动、Windows 窗口控制按钮，以及 `⌘K / Ctrl+K` [命令面板](../apps/desktop/src/ui/palette.rs)）。概览顶部固定展示「实时吞吐」「通道分布」「虚拟网卡 / 本机代理」三张仪表盘卡片及 4 张核心 KPI，下方「VPN 连接矩阵」按可用宽度自动扩展列数并在高度不足时独立滚动。概览缓存顶栏和各 VPN 行，保留原有鼠标事件目标。仅统计发生变化时更新总计和收发计数变化的行，结构、状态、路由或交互发生变化时按范围重绘。引擎逐次保留最近的拨号结果和按目标查询的诊断记录。每条会话首次拨号、结果或入口类型变化立即通知，重复结果沿用 500 毫秒统计周期，认证、授权和流控不依赖界面刷新。
+[连接概览](../apps/desktop/src/ui/overview.rs)采用[顶部统一胶囊导航](../apps/desktop/src/ui/mod.rs)（支持 macOS 原生双击空白标题栏放大/还原与拖动、Windows 窗口控制按钮，以及 `⌘K / Ctrl+K` [命令面板](../apps/desktop/src/ui/palette.rs)）。概览顶部固定展示「实时吞吐」「通道分布」「虚拟网卡」三张仪表盘卡片及 4 张核心 KPI，下方「VPN 连接矩阵」按可用宽度自动扩展列数并在高度不足时独立滚动。概览缓存顶栏和各 VPN 行，保留原有鼠标事件目标。仅统计发生变化时更新总计和收发计数变化的行，结构、状态、路由或交互发生变化时按范围重绘。引擎逐次保留最近的拨号结果和按目标查询的诊断记录。每条会话首次拨号、结果或入口类型变化立即通知，重复结果沿用 500 毫秒统计周期，认证、授权和流控不依赖界面刷新。
 
 概览卡片矩阵和托盘均按 `Settings.profiles` 展示。[拖拽排序](../apps/desktop/src/ui/order.rs)按来源和目标 UUID 提交，后台核对版本，仅在 SQLite 事务中移动 `profiles.position`，提交成功后发布新列表。排序不增加登录配置版本，不重新编译路由或重建监听器。排队中的配置编辑保留最新顺序，新 VPN 追加到末尾。
 

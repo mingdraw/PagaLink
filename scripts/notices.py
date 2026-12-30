@@ -49,7 +49,7 @@ def supplement(pkg, packages):
         return [ROOT / "third_party/ec-compat/LICENSES/BSD-3-Clause-GeiserX-tailscale-rs.txt"]
     if pkg["repository"] == "https://github.com/madsmtm/objc2" and pkg["license"] == "MIT":
         return [EXTRA / "objc2-MIT.txt", EXTRA / "objc2-current.md"]
-    if pkg["license"] in {"MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0",
+    if pkg["license"] in {"MIT OR Apache-2.0", "Apache-2.0 OR MIT", "MIT/Apache-2.0", "Apache-2.0",
                           "Zlib OR Apache-2.0 OR MIT"}:
         return [EXTRA / "Apache-2.0.txt"]
     raise ValueError(f"missing license file for {name} {pkg['version']}, review before packaging")

@@ -1,11 +1,11 @@
 //! Only invoked by the explicit install/remove UI. The running service never
 //! accepts an install path or executes a command supplied over its socket.
-use crate::EXE;
+use crate::{EXE, package::Package};
 use pagalink_tun_protocol::digest;
 use std::{
     fs,
     io::{self, ErrorKind, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -32,6 +32,7 @@ fn directory(path: &Path) -> io::Result<()> {
     }
     if !path.try_exists()? {
         fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
     protect(path, true)
 }
@@ -93,11 +94,13 @@ impl Change {
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(mode)
+                .mode(0o600)
                 .open(path)?;
             change.active = true;
             io::copy(bytes, &mut file)?;
             file.flush()?;
+            // A restrictive umask must not hide the control policy from polkitd.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.sync_all()?;
         }
         Ok(change)
@@ -127,10 +130,7 @@ pub fn manage(install: bool) -> io::Result<()> {
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|uid| *uid != 0)
         .ok_or(denied)?;
-    let exe = std::env::current_exe()?;
-    if exe.file_name() != Some(EXE.as_ref()) {
-        return Err(denied.into());
-    }
+    let package = Package::verify(uid, true)?;
     let dir = Path::new(DIR);
     let unit = Path::new(UNIT_PATH);
     let policy = Path::new(POLICY_PATH);
@@ -162,29 +162,17 @@ pub fn manage(install: bool) -> io::Result<()> {
         return Ok(());
     }
 
-    let mut source = exe.with_file_name("PagaLink");
-    if install && !source.try_exists()? {
-        source = exe.with_file_name("pagalink-desktop");
-    }
-    let mut pin = Vec::new();
-    if install {
-        for path in [&source, &exe] {
-            let f = path.symlink_metadata()?;
-            if !f.is_file()
-                || ![0, uid].contains(&f.uid())
-                || f.mode() & 0o022 != 0
-                || f.mode() & 0o111 == 0
-            {
-                return Err(denied.into());
-            }
-        }
-        pin=serde_json::to_vec(&serde_json::json!({"uid":uid,"path":source.to_str().ok_or(denied)?,"sha256":digest(&source)?})).map_err(io::Error::other)?;
-    }
-    if installed {
-        systemctl(&["disable", "--now", UNIT])?;
-    }
+    let pin = serde_json::to_vec(&serde_json::json!({
+        "uid": uid,
+        "path": package.desktop.to_str().ok_or(denied)?,
+        "sha256": package.pair.client,
+    }))
+    .map_err(io::Error::other)?;
     let mut changes = Vec::new();
     let result = (|| {
+        if installed {
+            systemctl(&["disable", "--now", UNIT])?;
+        }
         if install {
             // Copy the running image itself, never a re-opened, replaceable sibling.
             changes.push(Change::stage(
@@ -192,6 +180,11 @@ pub fn manage(install: bool) -> io::Result<()> {
                 0o755,
                 Some(&mut fs::File::open("/proc/self/exe")?),
             )?);
+            if digest(&target)? != package.pair.service
+                || digest(&package.desktop)? != package.pair.client
+            {
+                return Err(denied.into());
+            }
             changes.push(Change::stage(&record, 0o600, Some(&mut pin.as_slice()))?);
             changes.push(Change::stage(policy, 0o644, Some(&mut POLICY.as_bytes()))?);
             changes.push(Change::stage(unit, 0o644, Some(&mut SYSTEMD.as_bytes()))?);
@@ -224,4 +217,21 @@ pub fn manage(install: bool) -> io::Result<()> {
         let _ = fs::remove_dir(dir);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_files_have_explicit_modes_and_roll_back() {
+        for mode in [0o600, 0o644, 0o755] {
+            let name = format!("pagalink-stage-{}", uuid::Uuid::new_v4());
+            let path = std::env::temp_dir().join(name);
+            let change = Change::stage(&path, mode, Some(&mut &b"fixture"[..])).unwrap();
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, mode);
+            drop(change);
+            assert!(!path.exists());
+        }
+    }
 }

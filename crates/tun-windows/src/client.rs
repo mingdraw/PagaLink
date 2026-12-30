@@ -1,6 +1,6 @@
 use crate::{
-    EXE, NAME, PIPE, PROBE,
-    identity::{signed, wide},
+    NAME, PIPE, PROBE,
+    identity::{Package, wide},
 };
 use pagalink_tun_core::{
     MemoryProfile, PacketDevice, Power, ServiceAction, ServiceState, Status,
@@ -13,7 +13,6 @@ use std::{
     io,
     num::NonZeroU32,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::PathBuf,
     time::Duration,
 };
 use tokio::{
@@ -34,13 +33,11 @@ use windows_sys::Win32::{
     UI::Shell::*,
 };
 
-const REPAIR: &str = "虚拟网卡组件不可用，请从签名有效的完整应用手动安装或更新";
-fn sibling() -> io::Result<PathBuf> {
-    let desktop = std::env::current_exe()?;
-    let service = desktop.with_file_name(EXE);
-    signed(&desktop)?;
-    signed(&service)?;
-    Ok(service)
+const REPAIR: &str = "虚拟网卡组件不可用，请在连接概览中更新组件";
+const UNTRUSTED: &str = "无法验证虚拟网卡组件的发布来源，请重新解压官方 Windows 完整包";
+
+fn sibling() -> io::Result<Package> {
+    Package::open("PagaLink.exe")
 }
 
 fn connect(name: &str) -> io::Result<NamedPipeClient> {
@@ -62,7 +59,8 @@ fn connect(name: &str) -> io::Result<NamedPipeClient> {
 }
 
 fn elevate(action: ServiceAction) -> io::Result<()> {
-    let helper = wide(sibling()?);
+    let package = sibling()?;
+    let helper = wide(&package.service);
     let verb = wide("runas");
     let arg = wide(match action {
         ServiceAction::Install => "install",
@@ -97,19 +95,30 @@ fn elevate(action: ServiceAction) -> io::Result<()> {
 
 pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'static str>) {
     if action != ServiceAction::Check {
-        if !matches!(
-            tokio::task::spawn_blocking(move || elevate(action)).await,
-            Ok(Ok(()))
-        ) {
+        let result = tokio::task::spawn_blocking(move || elevate(action)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            let (state, message) = probe_service().await;
+            if state == ServiceState::UntrustedPackage {
+                return (state, message);
+            }
+            let cancelled = matches!(result, Ok(Err(e)) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32));
             return (
-                ServiceState::Update,
-                Some("组件操作未完成，请核对管理员授权、应用签名和 Wintun 驱动"),
+                state,
+                Some(if cancelled {
+                    "已取消管理员授权"
+                } else {
+                    "组件操作未完成，请检查管理员授权、系统安全策略及 Wintun 下载和校验"
+                }),
             );
         }
         if action == ServiceAction::Remove {
             return (ServiceState::Missing, None);
         }
     }
+    probe_service().await
+}
+
+async fn probe_service() -> (ServiceState, Option<&'static str>) {
     let probe = async {
         let mut stream = connect(PROBE)?;
         wire::write(&mut stream, &Request::Probe(VERSION)).await?;
@@ -119,7 +128,7 @@ pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'st
         Ok(Ok(Reply::Ready(VERSION))) => (ServiceState::Ready, None),
         result => {
             if !matches!(tokio::task::spawn_blocking(sibling).await, Ok(Ok(_))) {
-                return (ServiceState::UntrustedPackage, Some(REPAIR));
+                return (ServiceState::UntrustedPackage, Some(UNTRUSTED));
             }
             if matches!(result, Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound) {
                 (ServiceState::Missing, None)

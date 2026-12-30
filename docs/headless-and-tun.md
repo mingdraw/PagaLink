@@ -6,7 +6,7 @@
 
 1. 退出 PagaLink 后，备份配置目录和对应版本的程序。保留系统凭据库，单独复制 SQLite 文件不能恢复受系统密钥保护的内容。Windows、Linux 和移动端启用分项加密存储时数据库版本至少为 16。旧程序会拒绝打开新库。首次读取旧凭据时，先保存加密条目再清除原条目。回退旧库可能需要重新登录。
 2. Windows 和 Linux 首次升级到包含 `pagalink-network-service` 的版本时手动替换整个程序目录。旧更新器不认识新增文件。以后更换程序、变更签名或移动目录时，按组件状态手动更新。主程序与会话插件保持普通用户权限。网卡组件和 VPN 插件分开管理。
-3. Windows 和 Linux 默认保留「本机代理」卡片。点击「虚拟网卡」进入设置，按提示安装，再启用「仅 VPN 流量」。启用后概览和托盘显示网卡控制，设置中可单独启停回环 SOCKS5。SOCKS5 默认关闭，从 28080 起避让占用，使用随机密码和 SOCKS5h。固定 TCP 映射不自动换端口。macOS 继续使用一张可选 utun 和固定映射。
+3. 三端均在「连接概览」的「虚拟网卡」卡片中安装组件、选择接管范围和启停网卡。首次安装后建议先启用「仅 VPN 流量」。Windows 和 Linux 的「本机代理」固定在「设置」中，可独立启停、修改端口和复制凭据。回环 SOCKS5 默认关闭，从 28080 起避让占用，使用随机密码和 SOCKS5h。固定 TCP 映射不自动换端口。macOS 继续使用一张可选 utun 和固定映射。
 4. 仅在基础分流、分域 DNS 和物理出口均健康时手动选择「全部流量」。全流量安装或复核失败时尝试恢复已验证的基础分流。基础分流也失败则停止接管。组件不可用时可以手动启用本机代理或配置固定映射。不会自动启动代理、修改全局代理或弹出提权窗口。
 5. 卸载前停用网卡，点击「卸载组件」，核对路由和 DNS 已恢复，再移除应用。回退版本时先用当前程序卸载组件并退出，恢复整套旧程序与备份的旧配置，避免混用新旧数据库。
 
@@ -36,16 +36,23 @@
 
 [utun 驱动](../crates/tun-macos/src) 转换地址族包头，沿用手动管理的 launchd 组件、调用方身份校验和临时分域解析。安装方式见[项目首页](../README.md)。本地自检使用临时套接字，不安装服务。
 
+### Windows 和 Linux 的安装授权
+
+在「连接概览 → 虚拟网卡」中点击「安装组件」，按系统提示完成授权后点击「启用」。首次安装、更新和卸载需要各自确认，日常启停不重复申请管理员授权。若取消授权，应用会重新检查当前状态，不会自动重试安装。
+
+请使用带[官方发布证明](releases.md#新增随包资源)的完整包。Windows 无 Authenticode 签名时和 Linux 都会在请求授权前、授权后分别[离线验证](../crates/tun-protocol/src/release.rs)当前版本、架构、主程序和服务文件。缺失、错版或改动过的证明无法用于安装。旧包和普通本地构建没有官方证明，仍可使用本机代理和固定映射。更换整个应用或移动目录后，若卡片显示「更新组件」，需重新授权绑定新程序。仅更新会话插件可沿用原证明。
+
 ### Windows
 
-- [打包脚本](../scripts/package-windows.ps1) 可通过 `PAGALINK_WINDOWS_SIGNER` 指定当前用户 `Cert:\CurrentUser\My` 的代码签名证书指纹。安装要求主程序和服务的 Authenticode 签名有效、证书一致。未签名构建不能安装网卡，SOCKS5 和固定映射仍可用。
+- 带官方证明的完整包无需商业代码签名证书。UAC 仍可能显示「未知发布者」。若设备[只允许提升已签名且验证通过的程序](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/settings-and-configuration/)，请使用符合管理员策略的签名包。[打包脚本](../scripts/package-windows.ps1)仍支持通过 `PAGALINK_WINDOWS_SIGNER` 指定当前用户 `Cert:\CurrentUser\My` 的证书指纹。主程序和服务需同时通过 Authenticode 且证书一致，错签或仅单个文件带签名会停止安装。
 - 用户手动授权 UAC 后，[安装脚本](../packaging/windows/network.ps1) 在 `%ProgramFiles%\PagaLinkNetwork` 安装 `PagaLinkNetwork` 服务，记录客户端路径与摘要。安装时下载 [Wintun 官方 0.14.1 原包](https://www.wintun.net/builds/wintun-0.14.1.zip)，核对压缩包、对应架构 DLL 的摘要及签名，保留许可。桌面包不内嵌 DLL，需能访问[官方站点](https://www.wintun.net/)。详见[第三方声明](../THIRD_PARTY_NOTICES.md)。
 - [服务和客户端](../crates/tun-windows/src) 分开传送控制帧和 IP 包，校验命名管道对端、服务身份和活动登录用户。IP Helper 写入路由。NRPT 规则区分精确域名与子域，服务在启动、断开和退出时清理带 `50414741-4c4e-4b56-` 标记的自身规则并刷新缓存。另行核对[有效 NRPT 策略](https://learn.microsoft.com/en-us/powershell/module/dnsclient/get-dnsclientnrptpolicy?view=windowsserver2025-ps)，防止本地写入未实际生效。外层连接按地址族设置单播接口，解析使用物理接口上的 `DnsQueryEx`。
 
 ### Linux
 
 - 需要可用的 `/dev/net/tun`、systemd、polkit 和 [systemd-resolved 的 D-Bus 分域接口](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)。当前要求 `/etc/resolv.conf` 仅通过 `127.0.0.53` 查询。混用其他服务器、缺少分域能力或不满足前提时停止接管并提示，程序不会覆写该文件。
-- 用户手动授权 `pkexec` 后，[安装器](../crates/tun-linux/src/install.rs) 使用 `/usr/libexec/pagalink`、[systemd 单元](../packaging/linux/pagalink-network.service)和 [polkit 策略](../packaging/linux/app.pagalink.network.policy)。控制套接字为 `/run/pagalink/network.sock`。服务核对本机对端身份、客户端可执行文件和授权，将非持久化 TUN 文件描述符通过 `SCM_RIGHTS` 交给普通权限客户端。
+- 需要 `/usr/bin/pkexec`、`pkcheck` 和桌面 polkit 授权代理。请在本机文件系统完整解压，保留两份程序的执行权限，不允许其他用户或组写入。点击安装时，[客户端](../crates/tun-linux/src/client.rs)保持已校验的服务文件打开，通过 [pkexec](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) 请求系统授权。授权窗口可能显示 `/proc/<进程号>/fd/<文件描述符>`。
+- [安装器](../crates/tun-linux/src/install.rs) 从运行中的服务映像安装到 `/usr/libexec/pagalink`，写入[内置 systemd 单元](../packaging/linux/pagalink-network.service)和 [polkit 策略](../packaging/linux/app.pagalink.network.policy)。控制套接字为 `/run/pagalink/network.sock`。服务核对登录用户、进程、可执行文件和授权，将非持久化 TUN 文件描述符通过 `SCM_RIGHTS` 交给普通权限客户端。
 - [路由与 DNS](../crates/tun-linux/src) 使用 netlink 管理源地址、出口接口和独立路由表，通过 resolved 设置链路级 DNS 与路由域，停用后撤回。检查或清理只针对组件持有的状态，避免手动清空系统规则或其他 VPN 的路由。
 
 ## 移动端构建与宿主接入
@@ -106,7 +113,7 @@ python3 scripts/check-mobile-memory.py "${CARGO_TARGET_DIR:-target}/debug/exampl
 
 ## 实机检查表
 
-可先在不提权的环境运行 `python3 scripts/test-release.py`，核对可执行文件清单、Linux 服务和 polkit 策略。在 PowerShell 中执行 `./scripts/check-windows-service.ps1` 可检查脚本语法和七种模拟 NRPT 生效结果。两者均不改动系统网络。
+可先在不提权的环境运行 `python3 scripts/test-release.py`，核对可执行文件清单、发布证明的打包流程、Linux 服务和 polkit 策略。在 PowerShell 中执行 `./scripts/check-windows-service.ps1` 可检查脚本语法、组件暂存校验和七种模拟 NRPT 生效结果。两者均不改动系统网络。
 
 仅在获准的测试设备和网络中执行。事先保留网络恢复途径。记录系统版本、架构、构建、实际模式、结果与清理情况，隐去实际网关、网络地址和身份材料。
 
@@ -115,7 +122,8 @@ python3 scripts/check-mobile-memory.py "${CARGO_TARGET_DIR:-target}/debug/exampl
 | 三端桌面 | 首次启动、组件缺失和连接失败不主动提权。手动安装、更新、停用、卸载后状态正确。切换概览、托盘和设置时状态一致。主程序普通权限，未授权客户端无法修改网络。 |
 | 分流与回退 | 先确认基础分流。再开启全流量，分别核对物理双栈出口、局域网、网关和受管域名。制造全流量检查失败后恢复基础分流。基础分流失败后停止接管、清理临时状态。 |
 | 双 VPN | 按[真实网关清单](gateway-checklist.md)核对同址双线、首选离线与恢复、指定入口拒绝、刷新撤权和另一侧长连接。两种登录顺序都要验证。不可见目标不得经其他 VPN、公共 DNS 或公网泄露。 |
-| Windows | 核对未签名、错签和失效客户端拒绝。以 `Get-Service PagaLinkNetwork`、`Get-NetRoute`、`Get-DnsClientNrptPolicy -Effective` 比较前后状态。覆盖组策略覆盖、客户端退出、服务异常退出与重启、卸载后无所属 NRPT 和路由残留。 |
+| Windows / Linux 组件 | 用带证明的正式包验证首次授权、取消后重试、安装后启停、移动目录后更新、卸载。删除证明、替换任一程序或混用其他架构的证明，确认在授权前停止。 |
+| Windows | 核对同证书签名包可用，错签、失效签名及错误 Wintun 文件被拒绝。以 `Get-Service PagaLinkNetwork`、`Get-NetRoute`、`Get-DnsClientNrptPolicy -Effective` 比较前后状态。覆盖组策略覆盖、客户端退出、服务异常退出与重启、卸载后无所属 NRPT 和路由残留。 |
 | Linux | 核对 `systemctl status pagalink-network`、`ip -4 rule`、`ip -6 rule`、两族 `route show table all` 和 `resolvectl status`。测试控制通道断开、进程异常退出与重启后的 TUN、规则及 DNS 回收。验证不支持的 DNS 环境下不改 `resolv.conf`，本机代理可独立使用。 |
 | Android 与 iOS | 在真机验证物理出口保护失败、Wi-Fi 与蜂窝切换、休眠、撤销权限、再次启动和旧代次丢包。核对密钥库锁定、认证交互、内存峰值与脱敏输出。 |
 

@@ -11,3 +11,9 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }
+
+[dev-dependencies]
+sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }

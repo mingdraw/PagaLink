@@ -58,6 +58,7 @@ const MAX_ADDITIONAL_FILES: usize = 512;
 const MAX_RESOURCE_DEPTH: usize = 10;
 const MAX_RESOURCE_SIZE: u64 = 64 * 1024 * 1024;
 const RESOURCE_LIST: &str = include_str!("../../../../packaging/resources.txt");
+const NETWORK_PROOF: &str = "Resources/packaging/assets/network-release.json";
 
 pub struct Staged {
     pub work: TempDir,
@@ -226,6 +227,29 @@ fn check_installed(root: &Path, layout: Layout) -> Result<()> {
 
 fn check_declared(root: &Path, layout: Layout, list: &str) -> Result<()> {
     let mut expected = files(layout);
+    // Generated only for official portable releases. A missing proof disables
+    // component installation, but must not prevent updating an older desktop.
+    if layout != Layout::Mac
+        && root
+            .join(NETWORK_PROOF)
+            .try_exists()
+            .map_err(|_| LOCATION)?
+    {
+        let path = root.join(NETWORK_PROOF);
+        let meta = regular(&path)?;
+        if !meta.is_file() || !(1..=128 * 1024).contains(&meta.len()) {
+            return Err(INVALID);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o111 != 0 || meta.nlink() != 1 {
+                return Err(INVALID);
+            }
+        }
+        check_data(&path)?;
+        expected.insert(NETWORK_PROOF.to_owned(), false);
+    }
     let mut keys: HashSet<_> = expected.keys().map(|name| name.to_lowercase()).collect();
     for (i, item) in list
         .lines()
@@ -705,6 +729,33 @@ mod tests {
             check_declared(&installed, layout, "").unwrap();
             fs::write(installed.join("personal.txt"), "keep").unwrap();
             assert_eq!(check_declared(&installed, layout, ""), Err(EXTRA));
+        }
+    }
+    #[test]
+    fn portable_updates_preserve_the_generated_network_proof_as_data_only() {
+        for layout in [Layout::Windows, Layout::Linux] {
+            let tmp = tempfile::tempdir().unwrap();
+            let extra = (NETWORK_PROOF, 0o644);
+            if layout == Layout::Windows {
+                extract_zip(archive_with(None, &[extra]), tmp.path()).unwrap();
+            } else {
+                extract_tar(tarball_with(None, ARM, Some(extra)), tmp.path()).unwrap();
+            }
+            let root = tmp.path().join(layout.root(ARM));
+            let proof = root.join(NETWORK_PROOF);
+            assert_eq!(fs::read(&proof).unwrap(), b"additional data");
+            check_declared(&root, layout, "").unwrap();
+            for bad in [b"MZBad".to_vec(), vec![], vec![0; 128 * 1024 + 1]] {
+                fs::write(&proof, bad).unwrap();
+                assert_eq!(check_declared(&root, layout, ""), Err(INVALID));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(&proof, b"fixture").unwrap();
+                fs::set_permissions(&proof, fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(check_declared(&root, layout, ""), Err(INVALID));
+            }
         }
     }
     #[test]

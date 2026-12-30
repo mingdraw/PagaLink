@@ -24,7 +24,7 @@
 
 - **多 VPN 并发与同址隔离**：每个活动 VPN 独占一个普通权限会话进程（`pagalink-session-<类型>`），单条会话断开、失效或崩溃不影响其他 VPN 的长连接；不依赖原厂客户端、后台服务、上游 CLI 或虚拟机。
 - **先选 VPN，再解析与连接**：按域名、IP 和端口从在线候选中选路；遇到重叠路由可在「统一路由 → 路由冲突」一键指定首选 VPN，或用独立回环端口的固定 TCP 映射分别访问。
-- **现代仪表盘、独立图标与托盘控制**：顶部居中胶囊导航（连接概览 / 统一路由 / 路由诊断 / 日志 / 插件管理 / 设置）、三卡仪表盘（实时吞吐、通道分布、虚拟网卡 / 本机代理）、自适应多列 VPN 矩阵、七种协议专属双色矢量图标（自动适配浅/深色主题）、`⌘K / Ctrl+K` 命令面板，以及 macOS / Windows GPU 绘制托盘控制面板（Linux 提供精简 D-Bus 菜单）。
+- **现代仪表盘、独立图标与托盘控制**：顶部居中胶囊导航（连接概览 / 统一路由 / 路由诊断 / 日志 / 插件管理 / 设置）、三卡仪表盘（实时吞吐、通道分布、虚拟网卡）、自适应多列 VPN 矩阵、七种协议专属双色矢量图标（自动适配浅/深色主题）、`⌘K / Ctrl+K` 命令面板，以及 macOS / Windows GPU 绘制托盘控制面板（Linux 提供精简 D-Bus 菜单）。
 - **虚拟网卡与本机入口**：桌面源码支持 macOS `utun`、Windows Wintun 和 Linux TUN；组件均需手动安装，默认「仅 VPN 流量」，外层连接无法绑定物理出口时停止，防止回环泄露；Windows / Linux 另保留默认关闭的回环 SOCKS5h 入口。
 - **[Clash(Mihomo) 分流](docs/mihomo.md)与连接日志**：首次拉取 HTTPS 订阅并选好策略组节点后加密保存，连接和重连直接使用本地缓存；详情页离线展示已保存规则，在线展示实际分流并可临时切换节点；顶部「日志」记录经 PagaLink 接管的连接选路，支持按 VPN、直连、未命中与异常筛选。
 - **分项凭据保护与独立插件更新**：通过 macOS 钥匙串、Windows 凭据库或 Linux Secret Service 分项保护敏感凭据；主程序支持 IPC 20–31，Clash 缓存连接与订阅拉取至少需要 Mihomo 插件 0.1.6 和 IPC 30，业务 UDP 需协商 IPC 31 的 `DATAGRAMS`，Windows / Linux 透明接管需 IPC 31 的 `PHYSICAL_EGRESS`；首次引入新协议类型需完整更新应用。
@@ -55,7 +55,7 @@
 | macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.6/pagalink_v0.1.6_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.6/pagalink_v0.1.6_macos_arm64.dmg) | 打开 DMG，拖入「应用程序」 |
 | Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.6/pagalink_v0.1.6_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.6/pagalink_v0.1.6_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
-Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、D-Bus、XKB 和中文字体；保存凭据需启用 Secret Service（如 GNOME Keyring）。macOS 试用包使用临时签名（未经公证），Windows 便携包未签名。
+Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、D-Bus、XKB 和中文字体。保存凭据需启用 Secret Service（如 GNOME Keyring）。macOS 试用包使用临时签名（未经公证）。Windows 便携包默认没有 Authenticode 发布者签名，授权时系统可能显示「未知发布者」。
 
 ## 支持的协议
 
@@ -76,9 +76,9 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 1. **添加配置**：点击顶栏右侧 `+` 或概览页「添加 VPN」，填写名称并选择协议。同一类型可添加多个配置。选择 Clash(Mihomo) 时，粘贴 HTTPS 订阅链接并点击「拉取订阅」，选好各策略组的节点或保留默认选择后保存。
 2. **连接与证书信任**：点击「连接」按提示完成认证。Clash 直接加载本地缓存。「编辑分流」在输入框内显示完整订阅链接，修改链接或首次补齐早期测试版缺少的缓存时，请重新拉取并保存。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任，详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。
 3. **启用网络入口**：
-   - **macOS**：在「连接概览」的「虚拟网卡」卡片首次点击「安装组件」并完成授权，后续选择「仅 VPN 流量」（默认）或「全部流量」直接启停，无需再次授权。应用不监听 SOCKS5 端口，请取消指向旧端口的系统/浏览器代理。
-   - **Windows / Linux 本机代理**：在「连接概览」按需启用回环统一 SOCKS5 入口（默认从 `28080` 起避让占用，用户名 `pagalink`，随机密码每次重建轮换），按域名分流请使用远程解析（SOCKS5h）。
-   - **Windows / Linux 虚拟网卡**：在「本机代理」点击「虚拟网卡」进入设置。Linux 需要 systemd、polkit 及可分域的 systemd-resolved。Windows 要求主程序和服务均带有效的同一发布者签名，**本次未签名的 Windows 便携包无法安装网卡组件**。手动安装并启用后，概览显示网卡，本机代理移至设置，两者独立开关。详见[组件安装与验证](docs/headless-and-tun.md)。
+   - **虚拟网卡**在 macOS、Windows 和 Linux 上都位于「连接概览」。首次使用时点击「安装组件」并完成授权，在同一张卡片选择「仅 VPN 流量」（默认）或「全部流量」，然后点击「启用」。停用后卡片仍保留在原位。
+   - **安装条件**见[组件安装与验证](docs/headless-and-tun.md)。请完整解压带发布证明的官方 Windows / Linux 包，保留程序同目录下的网卡组件和 `Resources`。Windows 通过 UAC 授权，安装时需联网下载并校验 Wintun。Linux 通过 polkit 授权，需要 systemd、TUN 和支持分域 DNS 的 systemd-resolved。旧包没有这份证明时请更新完整应用。
+   - **本机代理**在 Windows 和 Linux 的「设置」中独立启停。回环 SOCKS5 默认关闭，从 `28080` 起避让占用，用户名为 `pagalink`，每次重建监听时更换随机密码。按域名分流请使用 SOCKS5h。macOS 不监听 SOCKS5 端口，请取消指向旧端口的系统或浏览器代理。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
 
 ### 日常操作与快捷键
@@ -91,7 +91,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 ## 从源码构建
 
-工具链要求：**Rust 1.100.1**、**GPUI Kit 1.1.0**、**Python 3.11+**。macOS 建议 15+ 并安装 Xcode 命令行工具；Windows 需对应架构 MSVC、C++ 桌面工具、含 `fxc.exe` 的 Windows SDK 和 CMake；Linux 依赖清单见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
+使用 **Rust 1.100.1**、**GPUI Kit 1.1.0**、**Python 3.11+** 构建。macOS 建议 15+ 并安装 Xcode 命令行工具。Windows 需对应架构 MSVC、C++ 桌面工具、含 `fxc.exe` 的 Windows SDK 和 CMake。构建 AWS-LC 时，Windows ARM64 需 `clang-cl`，x64 可安装 NASM 或与 CI 一样设置 `AWS_LC_SYS_PREBUILT_NASM=1`。Linux 依赖清单见[验证工作流](.github/workflows/verify.yml)。运行应用无需 Python。
 
 完整构建和单独构建 Mihomo 还需要 **Go 1.25+** 及本机 C 编译器（CI 使用 Go 1.27.x）。Windows 另将 `PAGALINK_MIHOMO_LLVM` 指向含 `bin` 的 [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) 解压目录，Rust 仍使用 MSVC。直接在 Windows 运行下方的 `go test` 时，按[验证工作流](.github/workflows/verify.yml)设置 `CGO_ENABLED=1`，并将 `CC` 指向对应架构的 MinGW Clang。运行应用或单独构建其他插件无需 Go。
 

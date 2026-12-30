@@ -11,6 +11,10 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'mingdraw/PagaLink'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/verify.yml
     with:
       release: true

@@ -279,6 +279,9 @@ async fn serve() -> io::Result<()> {
     result.and(netlink::recover())
 }
 pub fn service_main() -> io::Result<()> {
+    if std::env::args_os().skip(1).eq(["--verify-release"]) {
+        return crate::package::Package::verify(Uid::current().as_raw(), true).map(drop);
+    }
     if !Uid::effective().is_root() {
         return Err(ErrorKind::PermissionDenied.into());
     }

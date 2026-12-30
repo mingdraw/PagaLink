@@ -7,6 +7,7 @@ const INTERFACE: &str = "pagalink0";
 
 #[cfg(feature = "client")]
 mod client;
+mod package;
 #[cfg(feature = "client")]
 pub use client::{manage_service, run};
 

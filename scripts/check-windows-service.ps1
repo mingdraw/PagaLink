@@ -1,4 +1,4 @@
-# Check only script syntax and the effective-policy predicate. Never start an
+# Check script syntax, staging predicates and effective policy. Never start an
 # installer, touch the registry, or issue a DNS query on the build host.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -7,8 +7,53 @@ $checker = Join-Path $windows 'check-nrpt.ps1'
 foreach ($file in @($checker, (Join-Path $windows 'network.ps1'), (Join-Path $PSScriptRoot 'package-windows.ps1'))) {
     $tokens = $null
     $errors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw "Could not parse $file. $errors" }
+    if ([IO.Path]::GetFileName($file) -eq 'network.ps1') {
+        # Load only pure checks, never the install/remove body.
+        $checks = $ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -in 'Require-Hash','Require-Signature','Assert-AppPair'
+        }, $false)
+        if ($checks.Count -ne 3) { throw 'Missing staging checks' }
+        foreach ($check in $checks) { . ([scriptblock]::Create($check.Extent.Text)) }
+    }
+}
+
+function Test-PagaLinkStaging([string]$scenario,[bool]$accept) {
+    $hashes = @{client='a' * 64;service='b' * 64;proof='c' * 64}
+    $expected = $hashes.Clone()
+    $signatures = @{client='NotSigned';service='NotSigned';driver='NotSigned'}
+    if ($scenario -in 'signed','mixed','publishers','missing') { $expected.proof = '' }
+    if ($scenario -in 'signed','mixed','publishers') { $signatures.client = 'Valid' }
+    if ($scenario -in 'signed','publishers') { $signatures.service = 'Valid' }
+    if ($scenario -eq 'invalid') { $signatures.service = 'HashMismatch' }
+    if ($scenario -in 'client','service','proof') { $hashes[$scenario] = 'e' * 64 }
+    function Get-PagaLinkFixtureHash([string]$LiteralPath,[string]$Algorithm) {
+        if ($Algorithm -ne 'SHA256') { throw 'Expected SHA256' }
+        [pscustomobject]@{Hash=$hashes[$LiteralPath]}
+    }
+    function Get-PagaLinkFixtureSignature([string]$LiteralPath) {
+        $publisher = if ($scenario -eq 'publishers' -and $LiteralPath -eq 'service') { 'other' } else { 'one' }
+        [pscustomobject]@{Status=$signatures[$LiteralPath];SignerCertificate=@{Thumbprint=$publisher}}
+    }
+    Set-Alias -Scope Local -Name Get-FileHash -Value Get-PagaLinkFixtureHash
+    Set-Alias -Scope Local -Name Get-AuthenticodeSignature -Value Get-PagaLinkFixtureSignature
+    $passed = $true
+    try {
+        Assert-AppPair 'client' 'service' 'proof' $expected
+        if ($scenario -eq 'driver') { [void](Require-Signature 'driver') }
+    } catch {
+        if ($accept) { throw }
+        $passed = $false
+    }
+    if ($passed -ne $accept) { throw "Unexpected staging result for $scenario" }
+}
+Test-PagaLinkStaging 'signed' $true
+Test-PagaLinkStaging 'attested' $true
+foreach ($test in 'client','service','proof','mixed','publishers','missing','invalid','driver') {
+    Test-PagaLinkStaging $test $false
 }
 
 function Test-PagaLinkEffectivePolicy([string]$scenario, [int]$expectedExit) {
@@ -58,5 +103,5 @@ Test-PagaLinkEffectivePolicy 'delayed' 0
 foreach ($test in 'foreign', 'partial', 'exact', 'redirected', 'mixed') {
     Test-PagaLinkEffectivePolicy $test 1
 }
-Write-Output 'Windows network component scripts and seven NRPT fixtures passed'
+Write-Output 'Windows network component scripts, ten staging and seven NRPT fixtures passed'
 exit 0

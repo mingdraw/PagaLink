@@ -12,6 +12,7 @@ PagaLink contributors 于 2026 年编写的主程序、会话运行器、适配�
 | hyper-util 0.1.22 派生版 | [crates.io 源包](https://crates.io/crates/hyper-util/0.1.22) | [MIT](third_party/hyper-util/LICENSE)，在外层 HTTP 建连前调用物理出口保护。见[修改记录](third_party/hyper-util/PAGALINK.md)。 |
 | Mihomo v1.19.36 | [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.36) | [GPLv3](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/LICENSE)，仅静态链接到 `pagalink-session-mihomo`。版本和替换依赖见 [go.mod](adapters/mihomo/core/go.mod) 和 [go.sum](adapters/mihomo/core/go.sum)。 |
 | china-operator-ip 2026-12-28 | [gaoyifan/china-operator-ip @ aacde8b](https://github.com/gaoyifan/china-operator-ip/blob/aacde8b11d4b545105e5257817d3e5be64f07b23/china46.txt) | [MIT](adapters/mihomo/core/geoip/LICENSE-MIT)，仅 Mihomo 插件内置 `GEOIP,CN` 双栈网段表。见[来源与校验信息](adapters/mihomo/core/geoip/README.md)。 |
+| sigstore-verify 0.18.0 | [sigstore/sigstore-rust](https://github.com/sigstore/sigstore-rust) | Apache-2.0，用于 Windows 和 Linux 网卡组件的离线构建证明验证。随包依赖清单和许可包含实际使用的 Sigstore 与 AWS-LC 组件。 |
 | GPUI Kit、GPUI 与其他依赖 | [Cargo.lock](Cargo.lock) | 依赖版本以锁文件为准。打包时按目标平台生成组件清单与随包许可文件，部分为构建或测试依赖。 |
 
 [Mihomo 构建脚本](adapters/mihomo/build.rs)在临时副本中修改 v1.19.36 的 `component/dialer/dialer.go`，为回环 UDP 对端选择同地址族的本地回环地址。在线构建和离线源码包使用相同修改，保留上游许可和原始模块。

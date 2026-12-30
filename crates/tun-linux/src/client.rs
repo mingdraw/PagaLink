@@ -1,4 +1,4 @@
-use crate::{EXE, INTERFACE, SOCKET};
+use crate::{INTERFACE, SOCKET, package::Package};
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     sys::socket::{ControlMessageOwned, MsgFlags, recvmsg},
@@ -26,6 +26,7 @@ use tokio::{
 };
 
 const REPAIR: &str = "虚拟网卡组件不可用，请检查 systemd 和 polkit 或手动更新组件";
+const UNTRUSTED: &str = "无法验证虚拟网卡组件，请重新解压官方 Linux 完整包并检查文件权限";
 const DNS: &str = "未能使用 systemd-resolved 分域 DNS，已停止接管。可在设置中启用本机 SOCKS5";
 
 async fn connect() -> io::Result<UnixStream> {
@@ -36,16 +37,25 @@ async fn connect() -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+async fn package() -> io::Result<Package> {
+    tokio::task::spawn_blocking(|| Package::verify(nix::unistd::Uid::current().as_raw(), false))
+        .await?
+}
+
 async fn manage(action: ServiceAction) -> io::Result<()> {
     let arg = match action {
         ServiceAction::Install => "install",
         ServiceAction::Remove => "remove",
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let exe = std::env::current_exe()?.with_file_name(EXE);
-    if !exe.symlink_metadata()?.is_file() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    // Keep the verified inode open during the authorization prompt. A rename or
+    // symlink swap in the portable directory cannot redirect pkexec.
+    let package = package().await?;
+    let exe = format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        package.service.as_raw_fd()
+    );
     let status = Command::new("/usr/bin/pkexec")
         .arg(exe)
         .arg(arg)
@@ -54,6 +64,8 @@ async fn manage(action: ServiceAction) -> io::Result<()> {
         .await?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(126) {
+        Err(io::ErrorKind::Interrupted.into())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
     }
@@ -61,19 +73,30 @@ async fn manage(action: ServiceAction) -> io::Result<()> {
 
 pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'static str>) {
     if action != ServiceAction::Check {
-        if !matches!(
-            timeout(Duration::from_secs(120), manage(action)).await,
-            Ok(Ok(()))
-        ) {
+        let result = timeout(Duration::from_secs(120), manage(action)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            let (state, message) = probe_service().await;
+            if state == ServiceState::UntrustedPackage {
+                return (state, message);
+            }
+            let cancelled = matches!(result, Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted);
             return (
-                ServiceState::Update,
-                Some("组件操作失败，请核对管理员授权、systemd、polkit 和应用目录权限"),
+                state,
+                Some(if cancelled {
+                    "已取消管理员授权"
+                } else {
+                    "组件操作失败，请核对管理员授权、systemd、polkit 和应用目录权限"
+                }),
             );
         }
         if action == ServiceAction::Remove {
             return (ServiceState::Missing, None);
         }
     }
+    probe_service().await
+}
+
+async fn probe_service() -> (ServiceState, Option<&'static str>) {
     let probe = async {
         let mut stream = connect().await?;
         wire::write(&mut stream, &Request::Probe(VERSION)).await?;
@@ -82,8 +105,16 @@ pub async fn manage_service(action: ServiceAction) -> (ServiceState, Option<&'st
     match timeout(Duration::from_secs(6), probe).await {
         Ok(Ok(Reply::Ready(VERSION))) => (ServiceState::Ready, None),
         Ok(Ok(Reply::UnsupportedDns)) => (ServiceState::UnsupportedDns, Some(DNS)),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => (ServiceState::Missing, None),
-        _ => (ServiceState::Update, Some(REPAIR)),
+        result => {
+            if package().await.is_err() {
+                return (ServiceState::UntrustedPackage, Some(UNTRUSTED));
+            }
+            if matches!(result, Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound) {
+                (ServiceState::Missing, None)
+            } else {
+                (ServiceState::Update, Some(REPAIR))
+            }
+        }
     }
 }
 

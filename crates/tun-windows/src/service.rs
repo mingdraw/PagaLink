@@ -193,13 +193,15 @@ pub(super) fn powershell() -> io::Result<Command> {
 }
 
 fn install(verb: &str) -> io::Result<()> {
-    let source = std::env::current_exe()?;
-    if source.file_name() != Some(OsStr::new(EXE)) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    crate::identity::signed(&source)?;
+    let package = crate::identity::Package::open(EXE)?;
     let status = powershell()?
-        .env("PAGALINK_SOURCE", source)
+        .env("PAGALINK_SOURCE", &package.service)
+        .env("PAGALINK_CLIENT_SHA256", &package.pair.client)
+        .env("PAGALINK_SERVICE_SHA256", &package.pair.service)
+        .env(
+            "PAGALINK_PROOF_SHA256",
+            package.proof_hash.as_deref().unwrap_or_default(),
+        )
         .env(
             "PAGALINK_ARCH",
             if cfg!(target_arch = "aarch64") {
@@ -223,6 +225,7 @@ fn install(verb: &str) -> io::Result<()> {
 pub fn service_main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     match (args.next().as_deref().and_then(OsStr::to_str), args.next()) {
+        (Some("--verify-release"), None) => crate::identity::verify_release(),
         (Some("serve"), None) => {
             service_dispatcher::start(NAME, dispatch).map_err(io::Error::other)
         }

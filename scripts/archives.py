@@ -48,6 +48,7 @@ def resource_list(root):
 
 RESOURCES = resource_list(ROOT)
 LINUX_SERVICE = ("pagalink-network.service", "app.pagalink.network.policy")
+NETWORK_PROOF = "Resources/packaging/assets/network-release.json"
 
 
 def read_dependencies(resources):
@@ -109,6 +110,12 @@ def expected_files(target):
 def validate_stage(root, target, complete=True):
     """Reject even a known filename at an unexpected location, before copying."""
     allowed = expected_files(target)
+    if not target.mac and (root / NETWORK_PROOF).exists():
+        proof = root / NETWORK_PROOF
+        if (not proof.is_file() or not 0 < proof.stat().st_size <= 128 * 1024
+                or proof.stat().st_nlink != 1 or (os.name != "nt" and proof.stat().st_mode & 0o111)):
+            raise ValueError("invalid network release attestation")
+        allowed.add(NETWORK_PROOF)
     if root.is_symlink() or root.parent.is_symlink():
         raise ValueError("untrusted staging directory")
     found = set()
@@ -126,3 +133,4 @@ def validate_stage(root, target, complete=True):
     if complete:
         for name in target.executables:
             target.verify_binary(root / name)
+    return found

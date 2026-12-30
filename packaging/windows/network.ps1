@@ -1,4 +1,4 @@
-# Embedded by the signed service. Never invoke a script from a user-writable folder.
+# Embedded by the verified service. No scripts or arguments from the package directory.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $name = 'PagaLinkNetwork'
@@ -27,7 +27,25 @@ function Require-Signature([string]$path) {
     return $sig.SignerCertificate.Thumbprint
 }
 function Require-Hash([string]$path,[string]$hash) {
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected file digest' }
+    if ($hash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) {
+        throw 'Unexpected file digest'
+    }
+}
+function Assert-AppPair([string]$client,[string]$service,[string]$proof,[hashtable]$expected) {
+    # The elevated Rust helper always supplies its own verified digests. Recheck
+    # the staged bytes before registration, including the proof for later IPC.
+    Require-Hash $client $expected.client
+    Require-Hash $service $expected.service
+    if ($expected.proof) {
+        Require-Hash $proof $expected.proof
+        foreach ($file in $client,$service) {
+            if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'NotSigned') {
+                throw 'Unexpected Authenticode status'
+            }
+        }
+    } elseif ((Require-Signature $service) -ne (Require-Signature $client)) {
+        throw 'Different service publisher'
+    }
 }
 Assert-SafePath $dir
 foreach ($file in $files) { Assert-SafePath (Join-Path $dir $file) }
@@ -47,17 +65,27 @@ if ($env:PAGALINK_ACTION -eq 'remove') {
     exit 0
 }
 if ($env:PAGALINK_ACTION -ne 'install') { throw 'Unsupported service operation' }
+$expected = @{
+    client=$env:PAGALINK_CLIENT_SHA256
+    service=$env:PAGALINK_SERVICE_SHA256
+    proof=$env:PAGALINK_PROOF_SHA256
+}
 $client = Join-Path (Split-Path -Parent $env:PAGALINK_SOURCE) 'PagaLink.exe'
 Assert-SafePath $client
-$publisher = Require-Signature $client
-$pin = (Get-FileHash -LiteralPath $client -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-SafePath $env:PAGALINK_SOURCE
 [void][IO.Directory]::CreateDirectory($dir)
 $stage = Join-Path $dir ([Guid]::NewGuid().ToString())
 [void][IO.Directory]::CreateDirectory($stage)
 try {
     $service = Join-Path $stage 'pagalink-network-service.exe'
     [IO.File]::Copy($env:PAGALINK_SOURCE,$service)
-    if ((Require-Signature $service) -ne $publisher) { throw 'Different service publisher' }
+    $proof = Join-Path $stage 'network-release.json'
+    if ($expected.proof) {
+        $source = Join-Path (Split-Path -Parent $client) 'Resources\packaging\assets\network-release.json'
+        Assert-SafePath $source
+        [IO.File]::Copy($source,$proof)
+    }
+    Assert-AppPair $client $service $proof $expected
     $zip = Join-Path $stage 'wintun.zip'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -UseBasicParsing -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip -TimeoutSec 60
@@ -70,11 +98,12 @@ try {
     }
     Require-Hash $dll $hashes[$env:PAGALINK_ARCH]
     [void](Require-Signature $dll)
-    Require-Hash $client $pin
-    if ((Require-Signature $client) -ne $publisher) { throw 'Client changed during install' }
+    Assert-AppPair $client $service $proof $expected
     [IO.File]::Copy($dll,(Join-Path $stage 'wintun.dll'))
     [IO.File]::Copy((Join-Path $stage 'wintun\LICENSE.txt'),(Join-Path $stage 'Wintun-LICENSE.txt'))
-    $json = @{path=$client;sha256=$pin} | ConvertTo-Json -Compress
+    $record = @{path=$client;sha256=$expected.client}
+    if ($expected.proof) { $record.release = [IO.File]::ReadAllText($proof) }
+    $json = $record | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $stage 'client.json'),$json,[Text.UTF8Encoding]::new($false))
     $previous = Get-Service -Name $name -ErrorAction SilentlyContinue
     $running = $previous -and $previous.Status -eq 'Running'
