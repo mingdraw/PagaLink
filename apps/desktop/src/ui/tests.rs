@@ -643,6 +643,8 @@ fn vpn_card_grid_uses_fixed_three_columns(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn preferences_collapse_credentials_and_logs_when_many_vpns(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+
     let mut cfg = Settings::default();
     for i in 0..6 {
         let mut p = Profile::demo(i % 2 == 0);
@@ -670,6 +672,14 @@ fn preferences_collapse_credentials_and_logs_when_many_vpns(cx: &mut TestAppCont
         assert!(w.try_find(forget).is_none());
 
         w.click("toggle-logs", cx);
+        // Platform-specific settings can push the first log row below the viewport.
+        w.scroll(
+            "toggle-logs",
+            ScrollDelta::Pixels(point(px(0.), px(-320.))),
+            cx,
+        );
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
         assert!(w.find(open_log.clone()).visible());
         w.click("toggle-logs", cx);
         assert!(w.try_find(open_log).is_none());

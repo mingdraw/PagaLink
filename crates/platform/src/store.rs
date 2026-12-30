@@ -23,7 +23,7 @@ const PLUGIN_OPTIONS_VERSION: i64 = 9;
 const MIHOMO_VERSION: i64 = 10;
 const BINDINGS_VERSION: i64 = 12;
 pub(crate) const WRAPPED_VERSION: i64 = 16;
-const EGRESS_VERSION: i64 = 17;
+pub(crate) const EGRESS_VERSION: i64 = 17;
 
 // Keep the target in the profile's existing row, outside of the login
 // profile sent to the session process. Older rows have no opt-in.

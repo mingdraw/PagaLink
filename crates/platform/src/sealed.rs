@@ -436,9 +436,15 @@ mod tests {
         let version: i64 = db
             .query_one("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        if !cfg!(target_os = "macos") {
-            assert_eq!(version, crate::store::WRAPPED_VERSION);
-        }
+        // Only desktop v16 vaults migrate to the egress schema with no subscriptions.
+        let expected = if cfg!(target_os = "macos") {
+            crate::store::TERMINAL_VERSION
+        } else if cfg!(any(target_os = "android", target_os = "ios")) {
+            crate::store::WRAPPED_VERSION
+        } else {
+            crate::store::EGRESS_VERSION
+        };
+        assert_eq!(version, expected);
         drop(store);
         let mut reopened = host.open().unwrap();
         let passwords = reopened.passwords();
