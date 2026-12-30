@@ -1817,8 +1817,8 @@ impl Render for Dashboard {
             self.pending_drop = None;
         }
         let content_w = (viewport_w - pad_x * 2.).max(320.);
-        let unresolved =
-            self.prepare_overview(&view, c, viewport_w, content_w, topbar_h, chrome, cx);
+        let topbar_size = size(viewport_w, topbar_h);
+        let unresolved = self.prepare_overview(&view, c, topbar_size, content_w, chrome, cx);
         let body = match self.page {
             Page::Home => self.home(&view, content_w, pad_y, pinned_home, c, cx),
             Page::Details(id) => self.details(id, &view, c, window, cx),

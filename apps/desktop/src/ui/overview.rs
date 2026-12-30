@@ -55,9 +55,8 @@ pub(super) struct Overview {
     frame: Arc<View>,
     colors: Colors,
     unresolved: usize,
-    viewport_w: f32,
+    topbar_size: Size<f32>,
     pub(super) card_w: f32,
-    topbar_h: f32,
     chrome: TopbarChrome,
     topbar: Entity<Part>,
     rows: Vec<Entity<Part>>,
@@ -89,8 +88,8 @@ impl Render for Part {
                         .into_any_element(),
                     None => dashboard.topbar(
                         parts.unresolved,
-                        parts.viewport_w,
-                        parts.topbar_h,
+                        parts.topbar_size.width,
+                        parts.topbar_size.height,
                         parts.chrome,
                         parts.colors,
                         cx,
@@ -115,7 +114,7 @@ impl Overview {
             .cached(
                 StyleRefinement::default()
                     .w_full()
-                    .h(px(self.topbar_h))
+                    .h(px(self.topbar_size.height))
                     .flex_none(),
             )
             .into_any_element()
@@ -127,9 +126,8 @@ impl Dashboard {
         &mut self,
         v: &Arc<View>,
         c: Colors,
-        viewport_w: f32,
+        topbar_size: Size<f32>,
         content_w: f32,
-        topbar_h: f32,
         chrome: TopbarChrome,
         cx: &mut Ui,
     ) -> usize {
@@ -158,15 +156,14 @@ impl Dashboard {
             && parts.colors.dark == c.dark
             && Arc::ptr_eq(&parts.frame.config, &v.config)
         {
-            let size_changed = (parts.viewport_w - viewport_w).abs() > 0.5
-                || (parts.topbar_h - topbar_h).abs() > 0.5
+            let size_changed = (parts.topbar_size.width - topbar_size.width).abs() > 0.5
+                || (parts.topbar_size.height - topbar_size.height).abs() > 0.5
                 || parts.chrome != chrome;
             parts.frame = v.clone();
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
-            parts.viewport_w = viewport_w;
+            parts.topbar_size = topbar_size;
             parts.card_w = card_w;
-            parts.topbar_h = topbar_h;
             parts.chrome = chrome;
             if size_changed {
                 App::notify(cx, parts.topbar.entity_id());
@@ -185,9 +182,8 @@ impl Dashboard {
                 frame: v.clone(),
                 colors: c,
                 unresolved,
-                viewport_w,
+                topbar_size,
                 card_w,
-                topbar_h,
                 chrome,
                 can_connect,
                 topbar: part(None),

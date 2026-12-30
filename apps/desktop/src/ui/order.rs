@@ -71,7 +71,7 @@ pub(super) fn scroll_edge(list: &ScrollHandle, pointer: Point<Pixels>) -> bool {
     if !bounds.contains(&pointer) {
         return false;
     }
-    let zone = px((f32::from(bounds.size.height) * 0.28).min(44.).max(16.));
+    let zone = px((f32::from(bounds.size.height) * 0.28).clamp(16., 44.));
     let top_dist = pointer.y - bounds.top();
     let bottom_dist = bounds.bottom() - pointer.y;
     let offset = list.offset();
