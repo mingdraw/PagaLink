@@ -43,17 +43,17 @@
 
 ## 下载与安装
 
-**版本范围**：下表是已发布的 `v0.1.4`。Windows / Linux 虚拟网卡、无头内核和移动端示例是后续源码变更，尚待平台实机验收。首次迁入含网卡服务的新版本时，Windows / Linux 请手动替换完整目录，并提前备份配置。详见[组件安装与验证](docs/headless-and-tun.md)。
+**升级到 v0.1.5** 时，Windows 和 Linux 用户请手动下载完整安装包。旧版更新器会拒绝新增的网卡服务。先断开 VPN、从托盘退出并[备份配置目录](#本机数据与回滚)，再把新版解压到新目录。凭据迁移后，旧版无法打开升级后的数据库。
 
-> **从 `v0.1.3` 或更早版本升级时，请手动下载完整安装包。** 旧版更新器会拒绝新增的 Mihomo 插件。请先断开 VPN 并从托盘退出 PagaLink，保留旧副本，再按下表安装新版。
+macOS 可从 `v0.1.4` 在应用内更新。从 `v0.1.3` 或更早版本升级时，请手动下载完整安装包，旧版更新器会拒绝新增的 Mihomo 插件。
 
-**[PagaLink v0.1.4](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.4)** 提供以下原生安装包，用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/checksums.txt) 核对 SHA-256，源码压缩包可下载 [v0.1.4 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.1.4.zip)。
+**[PagaLink v0.1.5](https://github.com/mingdraw/PagaLink/releases/tag/v0.1.5)** 提供以下原生安装包，用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/checksums.txt) 核对 SHA-256，源码压缩包可下载 [v0.1.5 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.1.5.zip)。
 
 | 平台 | Intel / AMD 64 位 | ARM 64 位 | 使用方法 |
 | --- | --- | --- | --- |
-| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
-| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_macos_arm64.dmg) | 打开 DMG，拖入「应用程序」 |
-| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.4/pagalink_v0.1.4_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
+| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
+| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_macos_arm64.dmg) | 打开 DMG，拖入「应用程序」 |
+| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.1.5/pagalink_v0.1.5_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
 Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、D-Bus、XKB 和中文字体；保存凭据需启用 Secret Service（如 GNOME Keyring）。macOS 试用包使用临时签名（未经公证），Windows 便携包未签名。
 
@@ -77,8 +77,8 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 2. **连接与证书信任**：点击「连接」按提示完成认证。Clash 直接加载本地缓存。「编辑分流」在输入框内显示完整订阅链接，修改链接或首次补齐早期测试版缺少的缓存时，请重新拉取并保存。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任，详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。
 3. **启用网络入口**：
    - **macOS**：在「连接概览」的「虚拟网卡」卡片首次点击「安装组件」并完成授权，后续选择「仅 VPN 流量」（默认）或「全部流量」直接启停，无需再次授权。应用不监听 SOCKS5 端口，请取消指向旧端口的系统/浏览器代理。
-   - **Windows / Linux（v0.1.4）**：在「连接概览」按需启用回环统一 SOCKS5 入口（默认从 `28080` 起避让占用，用户名 `pagalink`，随机密码每次重建轮换），按域名分流请使用远程解析（SOCKS5h）。
-   - **Windows / Linux（新版源码）**：在「本机代理」点击「虚拟网卡」进入设置。Windows 要求主程序和服务均带有效的同一发布者签名，Linux 需要 systemd、polkit 及可分域的 systemd-resolved。手动安装后再启用；启用时概览显示网卡、本机代理移至设置，两者独立开关。组件不可用时仍可手动启用代理或使用固定映射。
+   - **Windows / Linux 本机代理**：在「连接概览」按需启用回环统一 SOCKS5 入口（默认从 `28080` 起避让占用，用户名 `pagalink`，随机密码每次重建轮换），按域名分流请使用远程解析（SOCKS5h）。
+   - **Windows / Linux 虚拟网卡**：在「本机代理」点击「虚拟网卡」进入设置。Linux 需要 systemd、polkit 及可分域的 systemd-resolved。Windows 要求主程序和服务均带有效的同一发布者签名，**本次未签名的 Windows 便携包无法安装网卡组件**。手动安装并启用后，概览显示网卡，本机代理移至设置，两者独立开关。详见[组件安装与验证](docs/headless-and-tun.md)。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
 
 ### 日常操作与快捷键
