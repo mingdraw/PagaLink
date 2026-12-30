@@ -265,6 +265,28 @@ impl Store {
             _ => Err(Fault::Storage),
         }
     }
+    pub fn update_use_system_proxy(&self) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT update_use_proxy FROM preferences WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(store_error)
+    }
+    pub fn set_update_use_system_proxy(&self, enabled: bool) -> Result<()> {
+        match self
+            .db
+            .execute(
+                "UPDATE preferences SET update_use_proxy=?1 WHERE id=1",
+                [enabled],
+            )
+            .map_err(store_error)?
+        {
+            1 => Ok(()),
+            _ => Err(Fault::Storage),
+        }
+    }
     pub fn load(&self) -> Result<Settings> {
         Self::read_settings(&self.db)
     }
@@ -949,6 +971,11 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 "ALTER TABLE preferences ADD COLUMN check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1));"
             ).map_err(store_error)?;
         }
+        if missing("update_use_proxy") {
+            db.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN update_use_proxy INTEGER NOT NULL DEFAULT 0 CHECK(update_use_proxy IN (0,1));"
+            ).map_err(store_error)?;
+        }
         if version < BINDINGS_VERSION {
             // Keep IDs, port limits and row order. Imported bindings continue
             // to supply missing routes without winning cross-VPN conflicts.
@@ -977,8 +1004,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
         CREATE TABLE preferences(id INTEGER PRIMARY KEY CHECK(id=1),dark INTEGER NOT NULL,forbid_forward INTEGER NOT NULL,
             tunnel_enabled INTEGER NOT NULL DEFAULT 0,tunnel_all INTEGER NOT NULL DEFAULT 0,
             appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark')),
-            check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1)));
-        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1);").map_err(store_error)?;
+            check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1)),
+            update_use_proxy INTEGER NOT NULL DEFAULT 0 CHECK(update_use_proxy IN (0,1)));
+        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1,0);").map_err(store_error)?;
     tx.pragma_update(None, "user_version", BASE_VERSION)
         .map_err(store_error)?;
     tx.commit().map_err(store_error)
@@ -1184,6 +1212,37 @@ mod tests {
         );
         db.set_check_updates_on_startup(true).unwrap();
         assert!(db.check_updates_on_startup().unwrap());
+    }
+    #[test]
+    fn update_proxy_preference_survives_migration_and_vpn_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let db = open();
+        assert!(!db.update_use_system_proxy().unwrap());
+        db.db
+            .execute_batch("ALTER TABLE preferences DROP COLUMN update_use_proxy;")
+            .unwrap();
+        drop(db);
+        let mut db = open();
+        assert!(!db.update_use_system_proxy().unwrap());
+        db.set_update_use_system_proxy(true).unwrap();
+        db.save(&Settings::default()).unwrap();
+        assert!(
+            db.db
+                .execute("UPDATE preferences SET update_use_proxy=2", [])
+                .is_err()
+        );
+        drop(db);
+        let db = open();
+        assert!(db.update_use_system_proxy().unwrap());
+        assert_eq!(
+            db.db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            BASE_VERSION
+        );
+        db.set_update_use_system_proxy(false).unwrap();
+        assert!(!db.update_use_system_proxy().unwrap());
     }
     #[test]
     fn appearance_preference_migrates_and_round_trips() {

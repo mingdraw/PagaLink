@@ -2423,6 +2423,80 @@ fn update_prompt_download_and_restart_are_separate_actions(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn update_dialog_supports_version_badge_proxy_toggle_and_in_place_disconnect(
+    cx: &mut TestAppContext,
+) {
+    use crate::update::{Command, Phase as UpdatePhase};
+    let mut cfg = Settings::default();
+    let [a, _] = crate::desktop::demo(&mut cfg);
+    mount(cx, 1120., 800., cfg, |w, client, rx, cx| {
+        let mut status = crate::update::preview();
+        status.prompt = false;
+        client.test_update(status.clone());
+        client.test_status(ready_status(a, 1, vec![]));
+        w.render_frame(cx);
+
+        // Clicking version badge opens the update dialog without leaving Home.
+        w.click("version-badge", cx);
+        assert!(w.find("close-update-dialog").visible());
+        assert!(w.find("open-unified").visible());
+
+        // Toggle system proxy preference.
+        w.click("update-proxy", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::UseSystemProxy(true)))
+        ));
+
+        // Direct network error offers one-click enable-proxy-and-retry recovery.
+        status.error = true;
+        status.message = "无法直连 GitHub，请检查网络，或开启「跟随系统代理」后重试。";
+        status.use_system_proxy = false;
+        client.test_update(status.clone());
+        w.render_frame(cx);
+        w.click("update-retry-proxy", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::UseSystemProxy(true)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::Download(tag))) if tag == "v0.1.1"
+        ));
+
+        // Ready state with an online VPN requires in-place disconnect before installing.
+        status.error = false;
+        status.message = "下载完成，SHA-256 校验通过。";
+        status.phase = UpdatePhase::Ready;
+        client.test_update(status.clone());
+        w.render_frame(cx);
+        assert!(w.try_find("install-update").is_none());
+        w.click("update-ask-disconnect", cx);
+        w.click("update-cancel-disconnect", cx);
+        assert!(rx.is_empty());
+        w.click("update-ask-disconnect", cx);
+        w.click("update-confirm-disconnect", cx);
+        assert!(matches!(rx.try_recv(), Ok(Action::StopAll)));
+
+        // Once offline, install button appears in place.
+        let mut offline = ready_status(a, 1, vec![]);
+        offline.phase = Phase::Offline;
+        client.test_status(offline);
+        w.render_frame(cx);
+        w.click("install-update", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Update(Command::Install(tag))) if tag == "v0.1.1"
+        ));
+
+        // Escape closes the update dialog cleanly.
+        w.press("escape", cx);
+        assert!(w.try_find("close-update-dialog").is_none());
+        assert!(rx.is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn minimum_window_selection_diagnosis_and_preferences(cx: &mut TestAppContext) {
     let mut cfg = Settings::default();
     let [_, id] = crate::desktop::demo(&mut cfg);

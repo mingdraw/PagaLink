@@ -139,6 +139,14 @@ fn render_demo(
             dashboard.update(cx, |d, cx| d.preview_palette(w, cx));
             w.render_frame(cx);
         }
+        if name == "update" {
+            dashboard.update(cx, |d, cx| d.dismiss_update_dialog(w, cx));
+            w.render_frame(cx);
+        }
+        if matches!(name, "update-dialog" | "update-dialog-dark") {
+            dashboard.update(cx, |d, cx| d.preview_update_dialog(w, cx));
+            w.render_frame(cx);
+        }
         if matches!(name, "mihomo-preview" | "mihomo-edit" | "mihomo-link") {
             dashboard.update(cx, |d, cx| {
                 d.preview_clash_draft(id, None, cx);
@@ -187,7 +195,13 @@ fn render_demo(
     let update = detached(Settings::default());
     update.test_update(crate::update::preview());
     capture("update-banner", Page::Home, Some(update));
+    capture("update-dialog", Page::Home, None);
     capture("update", Page::Preferences, None);
+    let mut update_dark_cfg = Settings::default();
+    update_dark_cfg.appearance = Appearance::Dark;
+    let update_dark = detached(update_dark_cfg);
+    update_dark.test_update(crate::update::preview());
+    capture("update-dialog-dark", Page::Home, Some(update_dark));
     capture("welcome", Page::Home, Some(detached(Settings::default())));
     capture("add", Page::Edit(None), None);
     capture("missing-name", Page::Edit(None), None);
@@ -1325,7 +1339,10 @@ pub fn run() -> pagalink_contracts::Result<()> {
         }
         store.save(&settings)?;
     }
-    let updater = crate::update::Controller::new(store.check_updates_on_startup()?);
+    let updater = crate::update::Controller::with_proxy(
+        store.check_updates_on_startup()?,
+        store.update_use_system_proxy()?,
+    );
     let mut backend = Backend::with_updater(store, temp, &dir, updater)?;
     let client = backend.client.clone();
     if smoke.is_some() {

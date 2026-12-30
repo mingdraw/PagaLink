@@ -27,6 +27,7 @@ mod connection;
 mod connections;
 #[cfg(all(feature = "visual-check", debug_assertions))]
 pub(crate) use captcha::test_image;
+mod markdown;
 mod methods;
 mod order;
 mod overview;
@@ -394,7 +395,7 @@ fn alert_dialog(
     id: &'static str,
     heading: &'static str,
     focus: &FocusHandle,
-    panel: Div,
+    panel: impl IntoElement,
     cx: &mut Ui,
     cancel: impl Fn(&mut Dashboard, &mut Window, &mut Ui) + 'static,
 ) -> AnyElement {
@@ -531,6 +532,8 @@ pub struct Dashboard {
     page: Page,
     overview: Option<overview::Overview>,
     batch: Option<overview::BatchDialog>,
+    update_dialog: Option<updates::UpdateDialog>,
+    update_confirm_disconnect: bool,
     selected: HashSet<Uuid>,
     protocol: Protocol,
     fields: Vec<Entity<InputState>>,
@@ -860,6 +863,8 @@ impl Dashboard {
             page: Page::Home,
             overview: None,
             batch: None,
+            update_dialog: None,
+            update_confirm_disconnect: false,
             selected: HashSet::new(),
             protocol: Protocol::ATrust,
             fields: vec![],
@@ -1015,6 +1020,8 @@ impl Dashboard {
         cx: &mut Ui,
     ) {
         use crate::tray::Destination;
+        self.update_dialog = None;
+        self.update_confirm_disconnect = false;
         let view = self.client.view();
         match destination {
             Destination::Main => return,
@@ -1287,6 +1294,7 @@ impl Dashboard {
     }
     pub(super) fn topbar(
         &self,
+        v: &View,
         unresolved: usize,
         viewport_w: f32,
         topbar_h: f32,
@@ -1332,6 +1340,53 @@ impl Dashboard {
         let brand_node = row().id("brand-home");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let brand_node = gpui_kit::test::TestSupportExt::test_support(brand_node);
+        let (ver_label, ver_color, ver_dot, ver_aria) = match v.update.phase {
+            crate::update::Phase::Available => {
+                let tag = v.update.release.as_ref().map_or("新版", |r| r.tag.as_str());
+                (
+                    tag.to_owned(),
+                    c.cyan,
+                    true,
+                    format!("发现新版本 {tag}，点击查看更新"),
+                )
+            }
+            crate::update::Phase::Downloading(p) => (
+                format!("{p}%"),
+                c.cyan,
+                true,
+                format!("正在下载更新 {p}%，点击查看详情"),
+            ),
+            crate::update::Phase::Ready => (
+                "待安装".to_owned(),
+                c.good,
+                true,
+                "更新已就绪，点击重启并安装".to_owned(),
+            ),
+            crate::update::Phase::Checking => (
+                "检查中".to_owned(),
+                c.blue,
+                true,
+                "正在检查应用更新".to_owned(),
+            ),
+            crate::update::Phase::Installing | crate::update::Phase::Restarting => (
+                "安装中".to_owned(),
+                c.blue,
+                true,
+                "正在安装应用更新".to_owned(),
+            ),
+            crate::update::Phase::Idle => (
+                env!("CARGO_PKG_VERSION").to_owned(),
+                c.cyan,
+                false,
+                format!("当前版本 {}，点击检查更新", env!("CARGO_PKG_VERSION")),
+            ),
+        };
+        let has_update_badge = matches!(
+            v.update.phase,
+            crate::update::Phase::Available
+                | crate::update::Phase::Downloading(_)
+                | crate::update::Phase::Ready
+        );
         let brand_home = brand_node
             .flex_none()
             .gap(px(7.))
@@ -1341,13 +1396,36 @@ impl Dashboard {
             .child(brand(22.))
             .child(title("PagaLink", 15., c.ink).font_weight(FontWeight::BOLD))
             .when(show_version, |r| {
+                let version_node = row().id("version-badge");
+                #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+                let version_node = gpui_kit::test::TestSupportExt::test_support(version_node);
                 r.child(
-                    text(env!("CARGO_PKG_VERSION"), 10., c.cyan)
-                        .font_family(mono_font())
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgb(c.soft(c.cyan))),
+                    version_node
+                        .flex_none()
+                        .gap(px(4.))
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .rounded(px(4.5))
+                        .border_1()
+                        .border_color(if ver_dot {
+                            rgb(c.edge(ver_color))
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .bg(rgb(c.soft(ver_color)))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label(ver_aria)
+                        .hover(move |s| s.border_color(rgb(ver_color)))
+                        .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.open_update_dialog(w, cx);
+                        }))
+                        .when(ver_dot, |vrow| {
+                            vrow.child(div().size(px(5.)).rounded_full().bg(rgb(ver_color)))
+                        })
+                        .child(text(ver_label, 10., ver_color).font_family(mono_font())),
                 )
             })
             .on_click(cx.listener(|s, _, w, cx| {
@@ -1484,14 +1562,30 @@ impl Dashboard {
                     ))
                 },
             )
-            .child(nav_tab(
-                cx,
-                "prefs",
-                "settings",
-                "设置",
-                Page::Preferences,
-                self.page == Page::Preferences,
-            ));
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(nav_tab(
+                        cx,
+                        "prefs",
+                        "settings",
+                        "设置",
+                        Page::Preferences,
+                        self.page == Page::Preferences,
+                    ))
+                    .when(!show_version && has_update_badge, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(ver_color)),
+                        )
+                    }),
+            );
 
         let add_node = row().id("new");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
@@ -1907,10 +2001,17 @@ impl Render for Dashboard {
                     })),
             );
         }
+        if self.update_confirm_disconnect
+            && (view.update.phase != crate::update::Phase::Ready
+                || !view.sessions.values().any(|s| s.phase.active()))
+        {
+            self.update_confirm_disconnect = false;
+        }
         let palette = self.command_palette_overlay(&view, unresolved, c, cx);
         let dialog = self
             .connection_dialog(&view, c, window, cx)
-            .or_else(|| self.batch_dialog(c, cx));
+            .or_else(|| self.batch_dialog(c, cx))
+            .or_else(|| self.update_dialog_overlay(&view, c, cx));
         let now_ts = now();
         let needs_tick = self.toast.is_some()
             || self.certificate_dialog.is_some()
@@ -1997,7 +2098,7 @@ impl Render for Dashboard {
             }))
             .child(match &self.overview {
                 Some(parts) => parts.topbar(),
-                None => self.topbar(unresolved, viewport_w, topbar_h, chrome, c, cx),
+                None => self.topbar(&view, unresolved, viewport_w, topbar_h, chrome, c, cx),
             })
             .child(main.child(content))
             .children(palette)

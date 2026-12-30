@@ -6,7 +6,7 @@ mod release;
 pub use install::confirm_launch;
 pub use package::check_current_layout;
 use pagalink_app_core::update as api;
-pub use pagalink_app_core::update::{Command, Driver, Phase};
+pub use pagalink_app_core::update::{Command, Driver, Phase, Progress};
 pub use release::RELEASES;
 use release::{Check, Release};
 use std::{fs::File, sync::Arc};
@@ -33,7 +33,7 @@ pub fn preview() -> api::Status {
 
 pub enum Event {
     Checked(Check),
-    Progress(u8),
+    Progress(Progress),
     Downloaded(File),
     Prepared(install::Handoff),
 }
@@ -44,26 +44,32 @@ pub struct Controller {
     startup_checked: bool,
     automatic_check: bool,
     jobs: JoinSet<Result<Event>>,
-    progress: watch::Receiver<u8>,
+    progress: watch::Receiver<Progress>,
     archive: Option<File>,
     handoff: Option<install::Handoff>,
 }
 
 impl Controller {
-    pub fn new(automatic: bool) -> Self {
+    pub fn with_proxy(automatic: bool, use_system_proxy: bool) -> Self {
         Self {
             display: None,
             status: Status {
                 automatic,
+                use_system_proxy,
                 ..Default::default()
             },
             startup_checked: false,
             automatic_check: false,
             jobs: JoinSet::new(),
-            progress: watch::channel(0).1,
+            progress: watch::channel(Progress::default()).1,
             archive: None,
             handoff: None,
         }
+    }
+
+    #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+    pub fn new(automatic: bool) -> Self {
+        Self::with_proxy(automatic, false)
     }
 
     fn phase(&mut self, phase: Phase, message: &'static str) {
@@ -81,6 +87,9 @@ impl Controller {
         } else {
             Phase::Idle
         };
+        if !matches!(phase, Phase::Ready | Phase::Downloading(_)) {
+            self.status.progress = None;
+        }
         self.phase(phase, message);
         self.status.error = true;
     }
@@ -92,11 +101,13 @@ impl Driver for Controller {
     fn status(&self) -> api::Status {
         api::Status {
             automatic: self.status.automatic,
+            use_system_proxy: self.status.use_system_proxy,
             phase: self.status.phase,
             release: self.display.clone(),
             prompt: self.status.prompt,
             message: self.status.message,
             error: self.status.error,
+            progress: self.status.progress,
         }
     }
 
@@ -113,6 +124,9 @@ impl Driver for Controller {
                     }
                 }
             }
+            Command::UseSystemProxy(enabled) => {
+                self.status.use_system_proxy = enabled;
+            }
             Command::Dismiss => self.status.prompt = false,
             Command::Startup | Command::Check => {
                 let startup = matches!(command, Command::Startup);
@@ -128,20 +142,37 @@ impl Driver for Controller {
                 self.automatic_check = startup;
                 self.display = None;
                 self.status.release = None;
-                self.phase(Phase::Checking, "正在检查 GitHub 正式版…");
+                self.status.progress = None;
+                let use_proxy = self.status.use_system_proxy;
+                self.phase(
+                    Phase::Checking,
+                    if use_proxy {
+                        "正在经系统代理检查 GitHub 正式版…"
+                    } else {
+                        "正在检查 GitHub 正式版…"
+                    },
+                );
                 self.jobs
-                    .spawn(async { release::check().await.map(Event::Checked) });
+                    .spawn(async move { release::check(use_proxy).await.map(Event::Checked) });
             }
             Command::Download(tag) if phase == Phase::Available => {
                 let Some(release) = self.status.release.clone().filter(|r| r.tag == tag) else {
                     return;
                 };
+                let initial = Progress {
+                    percent: 0,
+                    downloaded: 0,
+                    total: release.size,
+                    bytes_per_sec: 0,
+                };
+                self.status.progress = Some(initial);
                 self.phase(Phase::Downloading(0), "");
-                let (progress, rx) = watch::channel(0);
+                let (progress, rx) = watch::channel(initial);
                 self.progress = rx;
+                let use_proxy = self.status.use_system_proxy;
                 self.jobs.spawn(async move {
                     package::current()?;
-                    release::download(&release, progress)
+                    release::download(&release, use_proxy, progress)
                         .await
                         .map(Event::Downloaded)
                 });
@@ -151,6 +182,7 @@ impl Driver for Controller {
                 // result from a cancelled download from reappearing on the next try.
                 self.jobs = JoinSet::new();
                 self.archive = None;
+                self.status.progress = None;
                 self.phase(Phase::Available, "已取消更新。");
             }
             Command::Install(tag) if phase == Phase::Ready => {
@@ -179,7 +211,7 @@ impl Driver for Controller {
         }
         tokio::select! {
             Some(result) = self.jobs.join_next() => result.unwrap_or(Err("更新任务中断，请重试。")),
-            Ok(()) = self.progress.changed(), if matches!(self.status.phase,Phase::Downloading(_)) =>
+            Ok(()) = self.progress.changed(), if matches!(self.status.phase, Phase::Downloading(_)) =>
                 Ok(Event::Progress(*self.progress.borrow_and_update())),
         }
     }
@@ -188,22 +220,41 @@ impl Driver for Controller {
     fn finish(&mut self, result: Result<Event>, can_install: bool) -> bool {
         match result {
             Err(message) => self.failed(message),
-            Ok(Event::Checked(Check::Current)) => self.phase(Phase::Idle, "当前已是最新版本。"),
+            Ok(Event::Checked(Check::Current)) => {
+                self.status.progress = None;
+                self.phase(Phase::Idle, "当前已是最新版本。");
+            }
             Ok(Event::Checked(Check::Unpublished)) => {
-                self.phase(Phase::Idle, "GitHub 暂未提供可用的正式版。")
+                self.status.progress = None;
+                self.phase(Phase::Idle, "GitHub 暂未提供可用的正式版。");
             }
             Ok(Event::Checked(Check::Available(release))) => {
+                self.status.progress = None;
                 self.phase(Phase::Available, "");
                 self.display = Some(Arc::new(api::Release {
                     tag: release.tag.clone(),
                     notes: release.notes.clone(),
                     size: release.size,
+                    published_at: release.published_at.clone(),
+                    truncated: release.truncated,
                 }));
                 self.status.release = Some(Arc::new(release));
                 self.status.prompt = self.automatic_check && self.status.automatic;
             }
-            Ok(Event::Progress(percent)) => self.phase(Phase::Downloading(percent), ""),
+            Ok(Event::Progress(progress)) => {
+                self.status.progress = Some(progress);
+                self.phase(Phase::Downloading(progress.percent), "");
+            }
             Ok(Event::Downloaded(file)) => {
+                if let Some(release) = &self.status.release {
+                    let prev_speed = self.status.progress.map_or(0, |p| p.bytes_per_sec);
+                    self.status.progress = Some(Progress {
+                        percent: 100,
+                        downloaded: release.size,
+                        total: release.size,
+                        bytes_per_sec: prev_speed,
+                    });
+                }
                 self.archive = Some(file);
                 self.phase(Phase::Ready, "下载完成，SHA-256 校验通过。");
             }
@@ -265,6 +316,7 @@ mod tests {
         updater.handle(Command::Cancel, true);
         assert!(updater.jobs.is_empty());
         assert_eq!(updater.status.phase, Phase::Available);
+        assert!(updater.status.progress.is_none());
     }
     #[test]
     fn only_matching_confirmed_download_can_prepare_and_never_with_active_sessions() {
@@ -281,5 +333,23 @@ mod tests {
         assert!(updater.archive.is_some() && updater.jobs.is_empty());
         updater.handle(Command::Cancel, true);
         assert!(updater.archive.is_none());
+    }
+    #[test]
+    fn toggling_system_proxy_preserves_ready_archive() {
+        let mut updater = Controller::with_proxy(true, false);
+        assert!(!updater.status().use_system_proxy);
+        updater.finish(
+            Ok(Event::Checked(Check::Available(release::preview()))),
+            true,
+        );
+        updater.finish(Ok(Event::Downloaded(tempfile::tempfile().unwrap())), true);
+        updater.handle(Command::UseSystemProxy(true), true);
+        assert!(updater.status().use_system_proxy);
+        assert_eq!(updater.status.phase, Phase::Ready);
+        assert!(updater.archive.is_some());
+        updater.handle(Command::UseSystemProxy(false), true);
+        assert!(!updater.status().use_system_proxy);
+        assert_eq!(updater.status.phase, Phase::Ready);
+        assert!(updater.archive.is_some());
     }
 }

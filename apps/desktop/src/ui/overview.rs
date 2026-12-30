@@ -49,6 +49,19 @@ fn compact_host(gateway: &str) -> &str {
         .trim_end_matches('/')
 }
 
+fn update_changed(
+    old: &pagalink_app_core::update::Status,
+    new: &pagalink_app_core::update::Status,
+) -> bool {
+    old.phase != new.phase
+        || old.prompt != new.prompt
+        || old.error != new.error
+        || old.automatic != new.automatic
+        || old.use_system_proxy != new.use_system_proxy
+        || old.release.as_ref().map(|r| r.tag.as_str())
+            != new.release.as_ref().map(|r| r.tag.as_str())
+}
+
 // Keep the interactive views alive across counter updates, including between
 // mouse-down and mouse-up. GPUI can then repaint a hovered card independently.
 pub(super) struct Overview {
@@ -87,6 +100,7 @@ impl Render for Part {
                         .vpn_row(v, i, parts.can_connect, parts.card_w, parts.colors, cx)
                         .into_any_element(),
                     None => dashboard.topbar(
+                        v,
                         parts.unresolved,
                         parts.topbar_size.width,
                         parts.topbar_size.height,
@@ -158,7 +172,8 @@ impl Dashboard {
         {
             let size_changed = (parts.topbar_size.width - topbar_size.width).abs() > 0.5
                 || (parts.topbar_size.height - topbar_size.height).abs() > 0.5
-                || parts.chrome != chrome;
+                || parts.chrome != chrome
+                || update_changed(&parts.frame.update, &v.update);
             parts.frame = v.clone();
             parts.unresolved = unresolved;
             parts.can_connect = can_connect;
@@ -211,6 +226,9 @@ impl Dashboard {
             || !Arc::ptr_eq(&old.conflicts, &new.conflicts)
             || old.start_errors != new.start_errors
             || old.sessions.len() != new.sessions.len()
+            || update_changed(&old.update, &new.update)
+            || old.update.progress != new.update.progress
+            || old.update.message != new.update.message
         {
             return w.refresh();
         }

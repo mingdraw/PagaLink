@@ -1534,6 +1534,7 @@ impl<U: update::Driver> Worker<U> {
                     | Action::MoveProfile { .. }
                     | Action::Forget(_)
                     | Action::Update(update::Command::Automatic(_))
+                    | Action::Update(update::Command::UseSystemProxy(_))
             ) {
                 let result = self.handle(action, &mut previous).await;
                 if let Err(error) = result {
@@ -1764,6 +1765,8 @@ impl<U: update::Driver> Worker<U> {
                 }
                 if let update::Command::Automatic(enabled) = command {
                     self.store.set_check_updates_on_startup(enabled)?;
+                } else if let update::Command::UseSystemProxy(enabled) = command {
+                    self.store.set_update_use_system_proxy(enabled)?;
                 }
                 let allowed = !matches!(command, update::Command::Install(_)) || self.can_install();
                 self.updater.handle(command, allowed);

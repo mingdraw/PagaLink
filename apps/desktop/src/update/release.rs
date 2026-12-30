@@ -1,26 +1,43 @@
 //! Public releases only. A gateway, login challenge or release body cannot choose the update URL.
 use super::Result;
+use pagalink_app_core::update as api;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, time::Duration};
+use std::{
+    fs::File,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncWriteExt, sync::watch};
 
 pub const RELEASES: &str = "https://github.com/mingdraw/PagaLink/releases";
 const LATEST: &str = "https://api.github.com/repos/mingdraw/PagaLink/releases/latest";
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+const MAX_NOTE_LINES: usize = 80;
+const MAX_NOTE_LINE_CHARS: usize = 360;
 const INVALID: &str = "GitHub 发布信息不完整，请查看发布页。";
-const NETWORK: &str = "无法连接 GitHub，请检查网络后重试。";
+const NETWORK_DIRECT: &str = "无法直连 GitHub，请检查网络，或开启「跟随系统代理」后重试。";
+const NETWORK_PROXY: &str = "无法经系统代理连接 GitHub，请检查系统代理设置后重试。";
 const TRANSFER: &str = "下载中断或安装包大小不符，请重新下载。";
 const IO: &str = "无法保存更新，请检查可用空间和目录权限。";
+
+fn network_error(use_system_proxy: bool) -> &'static str {
+    if use_system_proxy {
+        NETWORK_PROXY
+    } else {
+        NETWORK_DIRECT
+    }
+}
 
 #[derive(Debug)]
 pub struct Release {
     pub tag: String,
     pub notes: String,
     pub size: u64,
+    pub published_at: Option<String>,
+    pub truncated: bool,
     digest: String,
     url: String,
 }
@@ -30,6 +47,7 @@ struct Metadata {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    published_at: Option<String>,
     body: Option<String>,
     assets: Vec<Asset>,
 }
@@ -67,6 +85,23 @@ pub fn asset_name(tag: &str, (os, cpu): (&str, &str)) -> Result<String> {
     Ok(format!("pagalink_{tag}_{os}_{arch}.{ext}"))
 }
 
+fn parse_date(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let date = s.get(..10)?;
+    let bytes = date.as_bytes();
+    if bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        Some(date.to_owned())
+    } else {
+        None
+    }
+}
+
 fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
     let meta: Metadata = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let tag = meta.tag_name;
@@ -97,46 +132,100 @@ fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("安装包缺少有效的 SHA-256，已停止更新。")?
         .to_ascii_lowercase();
+    let (notes, truncated) = notes(meta.body.as_deref().unwrap_or_default());
     Ok(Check::Available(Release {
         tag,
-        notes: notes(meta.body.as_deref().unwrap_or_default()),
+        notes,
         size: asset.size,
+        published_at: parse_date(meta.published_at.as_deref()),
+        truncated,
         digest,
         url,
     }))
 }
 
-// Treat notes as bounded plain text. Do not resolve remote images or clickable URLs.
-fn notes(body: &str) -> String {
+// Preserve bounded, sanitized Markdown. Remote images and untrusted clickable URLs
+// are stripped at render time and never fetched or launched automatically.
+fn notes(body: &str) -> (String, bool) {
     let mut result = Vec::new();
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line == "<!-- pagalink:details -->" {
+    let mut content_lines = 0usize;
+    let mut truncated = false;
+    let mut in_comment = false;
+    let mut last_blank = true;
+
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "<!-- pagalink:details -->" {
             break;
         }
-        if result.len() == 20 {
-            result.push("更多内容请查看发布页。".into());
+        if in_comment {
+            if trimmed.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            if !trimmed.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !last_blank {
+                result.push(String::new());
+                last_blank = true;
+            }
+            continue;
+        }
+        if content_lines == MAX_NOTE_LINES {
+            truncated = true;
             break;
         }
-        let line = line.trim_start_matches('#').trim_start();
-        let line = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .map_or_else(|| line.to_owned(), |s| format!("•  {s}"));
-        let clean: String = line
-            .chars()
-            .filter(|c| {
-                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-            .take(180)
-            .collect();
-        if !clean.is_empty() {
-            result.push(clean);
+        let mut lead = 0usize;
+        let mut rest = raw;
+        while lead < 8 {
+            if let Some(after) = rest.strip_prefix(' ') {
+                lead += 1;
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('\t') {
+                lead = (lead + 2).min(8);
+                rest = after;
+            } else {
+                break;
+            }
         }
+        let rest = rest.trim_end();
+        let mut clean = String::with_capacity(lead + rest.len().min(MAX_NOTE_LINE_CHARS));
+        for _ in 0..lead {
+            clean.push(' ');
+        }
+        let mut count = 0usize;
+        for ch in rest.chars() {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                continue;
+            }
+            if count == MAX_NOTE_LINE_CHARS {
+                truncated = true;
+                break;
+            }
+            clean.push(ch);
+            count += 1;
+        }
+        if clean.trim().is_empty() {
+            continue;
+        }
+        result.push(clean);
+        content_lines += 1;
+        last_blank = false;
+    }
+
+    while result.last().is_some_and(String::is_empty) {
+        result.pop();
     }
     if result.is_empty() {
-        return "本版本未提供更新说明。".into();
+        return ("本版本未提供更新说明。".into(), false);
     }
-    result.join("\n")
+    (result.join("\n"), truncated)
 }
 
 fn trusted_redirect(url: &Url) -> bool {
@@ -155,7 +244,7 @@ fn trusted_redirect(url: &Url) -> bool {
         )
 }
 
-fn client(download: bool) -> Result<Client> {
+fn client(download: bool, use_system_proxy: bool) -> Result<Client> {
     let redirect = if download {
         Policy::custom(|attempt| {
             if attempt.previous().len() <= 3 && trusted_redirect(attempt.url()) {
@@ -167,38 +256,40 @@ fn client(download: bool) -> Result<Client> {
     } else {
         Policy::none()
     };
-    Client::builder()
+    let mut builder = Client::builder()
         .use_rustls_tls()
         .https_only(true)
-        .no_proxy()
         .referer(false)
         .redirect(redirect)
         .user_agent(concat!("PagaLink/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(25))
-        .timeout(Duration::from_secs(if download { 900 } else { 15 }))
-        .build()
-        .map_err(|_| NETWORK)
+        .timeout(Duration::from_secs(if download { 900 } else { 15 }));
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| network_error(use_system_proxy))
 }
 
-pub async fn check() -> Result<Check> {
-    let mut response = client(false)?
+pub async fn check(use_system_proxy: bool) -> Result<Check> {
+    let net_err = network_error(use_system_proxy);
+    let mut response = client(false, use_system_proxy)?
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2026-03-10")
         .send()
         .await
-        .map_err(|_| NETWORK)?;
+        .map_err(|_| net_err)?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => return Ok(Check::Unpublished),
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
             return Err("GitHub 暂时限制了请求，请稍后再试。");
         }
-        _ => return Err(NETWORK),
+        _ => return Err(net_err),
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| net_err)? {
         if chunk.len() > MAX_JSON - bytes.len() {
             return Err(INVALID);
         }
@@ -207,12 +298,17 @@ pub async fn check() -> Result<Check> {
     parse(&bytes, env!("CARGO_PKG_VERSION"), HOST)
 }
 
-pub async fn download(release: &Release, progress: watch::Sender<u8>) -> Result<File> {
-    let mut response = client(true)?
+pub async fn download(
+    release: &Release,
+    use_system_proxy: bool,
+    progress: watch::Sender<api::Progress>,
+) -> Result<File> {
+    let net_err = network_error(use_system_proxy);
+    let mut response = client(true, use_system_proxy)?
         .get(&release.url)
         .send()
         .await
-        .map_err(|_| NETWORK)?;
+        .map_err(|_| net_err)?;
     if response.status() != StatusCode::OK
         || response.content_length().is_some_and(|n| n != release.size)
     {
@@ -222,6 +318,14 @@ pub async fn download(release: &Release, progress: watch::Sender<u8>) -> Result<
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| IO)?);
     let mut hash = Sha256::new();
     let mut received = 0u64;
+    let started = Instant::now();
+    let mut last_emit = started;
+    progress.send_replace(api::Progress {
+        percent: 0,
+        downloaded: 0,
+        total: release.size,
+        bytes_per_sec: 0,
+    });
     while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
         received += chunk.len() as u64;
         if received > release.size {
@@ -230,13 +334,30 @@ pub async fn download(release: &Release, progress: watch::Sender<u8>) -> Result<
         file.write_all(&chunk).await.map_err(|_| IO)?;
         hash.update(&chunk);
         let percent = (received * 100 / release.size) as u8;
-        progress.send_if_modified(|previous| {
-            if *previous == percent {
+        let elapsed = started.elapsed().as_secs_f64();
+        let bytes_per_sec = if elapsed >= 0.05 {
+            (received as f64 / elapsed) as u64
+        } else {
+            0
+        };
+        let now = Instant::now();
+        let should_emit =
+            received == release.size || now.duration_since(last_emit) >= Duration::from_millis(120);
+        let emitted = progress.send_if_modified(|previous| {
+            if !should_emit && previous.percent == percent {
                 return false;
             }
-            *previous = percent;
+            *previous = api::Progress {
+                percent,
+                downloaded: received,
+                total: release.size,
+                bytes_per_sec,
+            };
             true
         });
+        if emitted {
+            last_emit = now;
+        }
     }
     file.flush().await.map_err(|_| IO)?;
     verify(release, received, hash)?;
@@ -255,14 +376,23 @@ fn verify(release: &Release, received: u64, hash: Sha256) -> Result<()> {
 
 #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
 pub fn preview() -> Release {
+    let (notes, truncated) = notes(concat!(
+        "**重要提示**：应用内更新仍会核对 `SHA-256`、签名及插件握手。\n\n",
+        "> [!NOTE]\n",
+        "> 支持在更新弹窗中直接查看 Markdown 说明并切换「跟随系统代理」。\n\n",
+        "### 体验优化\n",
+        "- 在连接概览拖动整张 VPN 卡片即可排序，支持 **实时让位预览** 与 `Esc` 取消。\n",
+        "- 优化 `aTrust` 收发缓冲复用和资源匹配。\n",
+        "  - 减少高并发吞吐下的重复内存分配。",
+    ));
     Release {
         tag: "v0.1.1".into(),
         size: 44 * 1024 * 1024,
+        published_at: Some("2026-12-30".into()),
+        truncated,
         url: String::new(),
         digest: String::new(),
-        notes: notes(
-            "## 体验优化\n- 在连接概览拖动 VPN，侧栏和托盘会同步更新排序。\n- 优化 aTrust 收发缓冲复用和资源匹配。",
-        ),
+        notes,
     }
 }
 
@@ -273,7 +403,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "explicit opt-in: checks only public GitHub metadata without credentials"]
     async fn public_release_endpoint() {
-        match check().await.unwrap() {
+        match check(false).await.unwrap() {
             Check::Unpublished => println!("No published GitHub stable release"),
             Check::Current => println!("Installed version is current"),
             Check::Available(release) => println!("Available {}", release.tag),
@@ -283,19 +413,21 @@ mod tests {
     #[tokio::test]
     async fn both_clients_enforce_https_before_connecting() {
         for download in [false, true] {
-            let err = client(download)
-                .unwrap()
-                .get("http://127.0.0.1:1/")
-                .send()
-                .await
-                .unwrap_err();
-            assert!(err.is_builder());
+            for use_proxy in [false, true] {
+                let err = client(download, use_proxy)
+                    .unwrap()
+                    .get("http://127.0.0.1:1/")
+                    .send()
+                    .await
+                    .unwrap_err();
+                assert!(err.is_builder());
+            }
         }
     }
     const ASSET: &str = "pagalink_v0.10.0_macos_arm64.dmg";
     const MAC_ARM: (&str, &str) = ("macos", "aarch64");
     fn fixture() -> Value {
-        json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,"body":"## 优化\n- 提高稳定性\n<!-- pagalink:details -->\nignore",
+        json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,"published_at":"2026-12-30T08:15:30Z","body":"## 优化\n- **提高** `稳定性`\n<!-- pagalink:details -->\nignore",
             "assets":[{"name":ASSET,"state":"uploaded","size":3,
             "digest":format!("sha256:{:x}", Sha256::digest(b"abc")),
             "browser_download_url":format!("{RELEASES}/download/v0.10.0/{ASSET}")}]})
@@ -337,7 +469,9 @@ mod tests {
         let Check::Available(r) = read(&data).unwrap() else {
             panic!()
         };
-        assert_eq!(r.notes, "优化\n•  提高稳定性");
+        assert_eq!(r.notes, "## 优化\n- **提高** `稳定性`");
+        assert_eq!(r.published_at.as_deref(), Some("2026-12-30"));
+        assert!(!r.truncated);
         assert!(verify(&r, 3, Sha256::new_with_prefix(b"abc")).is_ok());
         assert!(verify(&r, 2, Sha256::new_with_prefix(b"abc")).is_err());
         assert!(verify(&r, 3, Sha256::new_with_prefix(b"bad")).is_err());
@@ -402,9 +536,29 @@ mod tests {
         ));
     }
     #[test]
-    fn notes_are_bounded_plain_text() {
-        assert_eq!(notes("## 更\u{202e}新\r\n* a"), "更新\n•  a");
-        assert_eq!(notes(&"a".repeat(512)).chars().count(), 180);
-        assert_eq!(notes(&"- a\n".repeat(1000)).lines().count(), 21);
+    fn notes_are_bounded_markdown() {
+        let (parsed, truncated) = notes(
+            "## 更\u{202e}新\r\n<!-- hidden\ncomment -->\n\n\n  - **加粗** 与 `code`\n<!-- pagalink:details -->\nignored",
+        );
+        assert_eq!(parsed, "## 更新\n\n  - **加粗** 与 `code`");
+        assert!(!truncated);
+
+        let (long_line, line_truncated) = notes(&"a".repeat(512));
+        assert_eq!(long_line.chars().count(), MAX_NOTE_LINE_CHARS);
+        assert!(line_truncated);
+
+        let (many_lines, count_truncated) = notes(&"- a\n".repeat(200));
+        assert_eq!(many_lines.lines().count(), MAX_NOTE_LINES);
+        assert!(count_truncated);
+
+        assert_eq!(
+            notes("<!-- only comment -->\n   "),
+            ("本版本未提供更新说明。".into(), false)
+        );
+        assert_eq!(
+            parse_date(Some("2026-12-30T12:00:00Z")).as_deref(),
+            Some("2026-12-30")
+        );
+        assert_eq!(parse_date(Some("invalid")), None);
     }
 }

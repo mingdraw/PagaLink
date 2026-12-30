@@ -16,6 +16,7 @@ enum PaletteCommand {
     Connect(Uuid),
     Disconnect(Uuid),
     Open(Page),
+    OpenUpdate,
     OpenConflicts,
     ToggleTunnel,
     SetAppearance(Appearance),
@@ -89,7 +90,8 @@ fn lookup_target(query: &str) -> Option<Target> {
 
 impl Dashboard {
     pub(super) fn toggle_palette(&mut self, w: &mut Window, cx: &mut Ui) {
-        if self.batch.is_some() || self.certificate_dialog.is_some() {
+        if self.batch.is_some() || self.certificate_dialog.is_some() || self.update_dialog.is_some()
+        {
             return;
         }
         if self.palette.is_some() {
@@ -262,6 +264,51 @@ impl Dashboard {
             });
         }
 
+        if matches("应用更新 检查更新 升级 update release", "下载 校验 重启") {
+            let (title, detail, badge, accent) = match v.update.phase {
+                crate::update::Phase::Available => {
+                    let tag = v
+                        .update
+                        .release
+                        .as_ref()
+                        .map_or("新版本", |r| r.tag.as_str());
+                    (
+                        format!("查看可用更新 {tag}"),
+                        "查看 Markdown 更新说明并下载安装",
+                        Some("新版本"),
+                        c.cyan,
+                    )
+                }
+                crate::update::Phase::Downloading(p) => (
+                    format!("查看更新下载进度 ({p}%)"),
+                    "查看速率、校验进度或取消下载",
+                    Some("下载中"),
+                    c.cyan,
+                ),
+                crate::update::Phase::Ready => (
+                    "重启并安装更新".to_owned(),
+                    "安装包已完成 SHA-256 校验，打开更新窗口继续",
+                    Some("待安装"),
+                    c.good,
+                ),
+                _ => (
+                    "检查应用更新".to_owned(),
+                    "查看当前版本、系统代理选项与更新说明",
+                    None,
+                    c.blue,
+                ),
+            };
+            items.push(PaletteItem {
+                id: SharedString::from("palette-update"),
+                icon: Glyph::Symbol("refresh-cw"),
+                accent,
+                title: SharedString::from(title),
+                detail: SharedString::from(detail),
+                badge,
+                command: PaletteCommand::OpenUpdate,
+            });
+        }
+
         for (id, icon_name, label, detail, page) in [
             (
                 "palette-home",
@@ -363,6 +410,14 @@ impl Dashboard {
             PaletteCommand::Connect(id) => self.connect(id, w, cx),
             PaletteCommand::Disconnect(id) => self.send(Action::Stop(id)),
             PaletteCommand::Open(page) => self.go(page, w, cx),
+            PaletteCommand::OpenUpdate => {
+                if self.client.view().update.phase == crate::update::Phase::Idle
+                    && self.client.view().update.release.is_none()
+                {
+                    self.send(Action::Update(crate::update::Command::Check));
+                }
+                self.open_update_dialog(w, cx);
+            }
             PaletteCommand::OpenConflicts => {
                 self.go(Page::Rules, w, cx);
                 self.catalog.show_conflicts();
