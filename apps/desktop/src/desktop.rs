@@ -1508,22 +1508,17 @@ pub fn run() -> pagalink_contracts::Result<()> {
     let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);
-    let opening = Rc::new(Cell::new(None));
-    let main_window: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
-    let popover_window: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
-    let last_popover_dismiss: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let windows = WindowState::new();
     let telemetry = Telemetry::shared();
     let reopened = client.clone();
-    let pending = opening.clone();
-    let reopen_main = main_window.clone();
+    let reopen_windows = windows.clone();
     let reopen_tel = telemetry.clone();
     app.on_reopen(move |cx| {
         show(
             cx,
             reopened.clone(),
             reopen_tel.clone(),
-            opening_clone(&pending),
-            reopen_main.clone(),
+            reopen_windows.clone(),
             Destination::Main,
         )
     });
@@ -1554,20 +1549,18 @@ pub fn run() -> pagalink_contracts::Result<()> {
         })
         .detach();
         let c = client.clone();
-        let pending = opening.clone();
-        let show_main_handle = main_window.clone();
+        let show_main_windows = windows.clone();
         let show_main_tel = telemetry.clone();
         cx.on_action(move |_: &ShowMain, cx| {
             show(
                 cx,
                 c.clone(),
                 show_main_tel.clone(),
-                pending.clone(),
-                show_main_handle.clone(),
+                show_main_windows.clone(),
                 Destination::Main,
             )
         });
-        let close_main_handle = main_window.clone();
+        let close_main_handle = windows.main.clone();
         cx.on_action(move |_: &CloseMain, cx| {
             if let Some(w) = close_main_handle.get() {
                 let _ = w.update(cx, |_, window, _| window.remove_window());
@@ -1592,38 +1585,12 @@ pub fn run() -> pagalink_contracts::Result<()> {
                 MenuItem::action("退出 PagaLink", Quit),
             ],
         }]);
-        let fallback = client.clone();
-        let closed_main = main_window.clone();
-        let closed_popover = popover_window.clone();
-        let closed_at = last_popover_dismiss.clone();
-        cx.on_window_closed(move |_cx, id| {
-            if closed_popover.get().is_some_and(|h| h.window_id() == id) {
-                closed_popover.set(None);
-                closed_at.set(Some(Instant::now()));
-                return;
-            }
-            if closed_main.get().is_some_and(|h| h.window_id() == id) {
-                closed_main.set(None);
-            }
-            if closed_main.get().is_some() {
-                return;
-            }
-            if !can_hide.load(std::sync::atomic::Ordering::Acquire) {
-                fallback.quit();
-            } else {
-                // Only closing the last main window enters tray mode. Minimizing
-                // or opening the popover keeps the Dock policy independent.
-                #[cfg(target_os = "macos")]
-                _cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
-        })
-        .detach();
+        install_window_close_handler(cx, windows.clone(), can_hide, client.clone());
         show(
             cx,
             client.clone(),
             telemetry.clone(),
-            opening.clone(),
-            main_window.clone(),
+            windows.clone(),
             Destination::Main,
         );
         if smoke.is_none() {
@@ -1682,14 +1649,14 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         return true;
                     }
                     if !reported && let Some(count) = smoke
-                        && tray_ok && main_window.get().is_some() && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0)
+                        && tray_ok && windows.main.get().is_some() && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0)
                         && view.sessions.len() == count && view.ports.is_empty()
                         && view.sessions.values().all(|s|s.phase == pagalink_contracts::Phase::Ready) {
                         reported = true;
                         println!("Local ready observation {} ms",launched.elapsed().as_millis());
                     }
                     if verify_reopen && !close_started && start.elapsed() > Duration::from_millis(900)
-                        && tray_ok && let Some(handle) = main_window.get()
+                        && tray_ok && let Some(handle) = windows.main.get()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Ready)
                         && view.sessions.len() == 2 {
                         live_before.extend(view.sessions.values().map(|s| (s.id,s.pid)));
@@ -1698,22 +1665,22 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         // Drive the same wake path while tray-hidden, without
                         // actually suspending the computer or touching utun.
                         client.system_sleep(true);
-                    } else if verify_reopen && close_started && !slept && main_window.get().is_none()
+                    } else if verify_reopen && close_started && !slept && windows.main.get().is_none()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Preparing && s.snapshot.is_some()) {
                         slept = true;
                         client.system_sleep(false);
-                    } else if verify_reopen && slept && !reopened && main_window.get().is_none()
+                    } else if verify_reopen && slept && !reopened && windows.main.get().is_none()
                         && view.sessions.values().all(|s| s.phase == pagalink_contracts::Phase::Ready && s.snapshot.as_ref().is_some_and(|snap|snap.refresh_epoch>0)) {
                         reopened = true;
                         #[cfg(target_os="macos")]
                         assert!(tray.as_ref().is_some_and(Tray::vpn_badge_visible), "missing live VPN tray indicator");
                         println!("Tray-hidden sleep and wake revalidated both demo sessions");
-                        show(cx, client.clone(), telemetry.clone(), opening.clone(), main_window.clone(), Destination::Main);
+                        show(cx, client.clone(), telemetry.clone(), windows.clone(), Destination::Main);
                         let _ = client.send(Action::ReadPluginVersions);
                     } else if let Some(signal) = tray_signal {
                         match signal {
                             TraySignal::Open(destination) => {
-                                show(cx, client.clone(), telemetry.clone(), opening.clone(), main_window.clone(), destination);
+                                show(cx, client.clone(), telemetry.clone(), windows.clone(), destination);
                             }
                             #[cfg(not(target_os = "linux"))]
                             TraySignal::TogglePopover(anchor) => {
@@ -1721,10 +1688,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                                     cx,
                                     client.clone(),
                                     telemetry.clone(),
-                                    opening.clone(),
-                                    main_window.clone(),
-                                    popover_window.clone(),
-                                    last_popover_dismiss.clone(),
+                                    windows.clone(),
                                     anchor,
                                 );
                             }
@@ -1742,7 +1706,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         if let Ok(mut t) = telemetry.lock() {
                             t.record(&view);
                         }
-                        if let Some(handle) = main_window.get() {
+                        if let Some(handle) = windows.main.get() {
                             let _ = handle.update(cx, |_, w, cx| refresh_view(&last_view, &view, w, cx));
                         }
                         #[cfg(any(
@@ -1750,7 +1714,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                             test,
                             all(feature = "visual-check", debug_assertions)
                         ))]
-                        if let Some(handle) = popover_window.get() {
+                        if let Some(handle) = windows.popover.get() {
                             let _ = handle.update(cx, |_, w, cx| {
                                 refresh_popover(&last_view, &view, w, cx)
                             });
@@ -1766,12 +1730,12 @@ pub fn run() -> pagalink_contracts::Result<()> {
                                 test,
                                 all(feature = "visual-check", debug_assertions)
                             ))]
-                            if let Some(handle) = popover_window.get() {
+                            if let Some(handle) = windows.popover.get() {
                                 let _ = handle.update(cx, |_, w, cx| {
                                     refresh_popover_telemetry(w, cx)
                                 });
                             }
-                            if let Some(handle) = main_window.get() {
+                            if let Some(handle) = windows.main.get() {
                                 let _ = handle.update(cx, |_, w, cx| {
                                     refresh_view(&last_view, &view, w, cx)
                                 });
@@ -1781,7 +1745,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                             && last_ui_tick.elapsed() >= Duration::from_secs(1)
                         {
                             last_ui_tick = Instant::now();
-                            if let Some(handle) = main_window.get() {
+                            if let Some(handle) = windows.main.get() {
                                 let _ = handle.update(cx, |_, w, _| w.refresh());
                             }
                         }
@@ -1798,7 +1762,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                         if ready == count && verified || start.elapsed() > Duration::from_secs(12) {
                             checked = tray_ok && ready == count && view.ports.is_empty()
                                 && verified
-                                && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0) && main_window.get().is_some()
+                                && view.socks.len() == usize::from(view.capabilities.supports_socks && count > 0) && windows.main.get().is_some()
                                 && (!verify_reopen || (reopened && live_before.iter().all(|(key, pid)|
                                     view.sessions.get(&key.profile).is_some_and(|s| s.id == *key && s.pid == *pid))));
                             if checked && verify_reopen {
@@ -1806,7 +1770,7 @@ pub fn run() -> pagalink_contracts::Result<()> {
                                 println!("Main window restored with both original session processes, same-address markers and echoes verified");
                                 #[cfg(all(feature="visual-check",debug_assertions))]
                                 if preview() {
-                                    if let Some(handle) = main_window.get() {
+                                    if let Some(handle) = windows.main.get() {
                                         handle.update(cx, |_, w, cx| render_demo(&view,&client.engine,w,cx)).unwrap();
                                     }
                                     render_popover_previews(cx, &view, client.clone());
@@ -1829,8 +1793,93 @@ pub fn run() -> pagalink_contracts::Result<()> {
     Ok(())
 }
 
-fn opening_clone(cell: &Rc<Cell<Option<Destination>>>) -> Rc<Cell<Option<Destination>>> {
-    cell.clone()
+#[derive(Clone)]
+struct WindowState {
+    opening: Rc<Cell<Option<Destination>>>,
+    main: Rc<Cell<Option<AnyWindowHandle>>>,
+    popover: Rc<Cell<Option<AnyWindowHandle>>>,
+    last_popover_dismiss: Rc<Cell<Option<Instant>>>,
+    activation_policy: Rc<Cell<ActivationPolicy>>,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        Self {
+            opening: Rc::new(Cell::new(None)),
+            main: Rc::new(Cell::new(None)),
+            popover: Rc::new(Cell::new(None)),
+            last_popover_dismiss: Rc::new(Cell::new(None)),
+            activation_policy: Rc::new(Cell::new(ActivationPolicy::Regular)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    Ignore,
+    PopoverClosed,
+    EnterTray,
+    Quit,
+}
+
+fn classify_window_close(id: WindowId, state: &WindowState, can_hide: bool) -> CloseAction {
+    if state.popover.get().is_some_and(|h| h.window_id() == id) {
+        state.popover.set(None);
+        return CloseAction::PopoverClosed;
+    }
+    if state.main.get().is_some_and(|h| h.window_id() == id) {
+        state.main.set(None);
+        if state.opening.get().is_some() {
+            return CloseAction::Ignore;
+        }
+        return if can_hide {
+            CloseAction::EnterTray
+        } else {
+            CloseAction::Quit
+        };
+    }
+    // Ignore closes for already-cleared popovers or temporary preview windows.
+    CloseAction::Ignore
+}
+
+fn ensure_regular_policy(state: &WindowState, cx: &mut App) -> bool {
+    let was_accessory = state.activation_policy.get() != ActivationPolicy::Regular;
+    if was_accessory {
+        state.activation_policy.set(ActivationPolicy::Regular);
+        #[cfg(target_os = "macos")]
+        cx.set_activation_policy(ActivationPolicy::Regular);
+    }
+    let _ = cx;
+    was_accessory
+}
+
+fn install_window_close_handler(
+    cx: &mut App,
+    state: WindowState,
+    can_hide: Arc<std::sync::atomic::AtomicBool>,
+    fallback: Client,
+) {
+    cx.on_window_closed(move |_cx, id| {
+        match classify_window_close(
+            id,
+            &state,
+            can_hide.load(std::sync::atomic::Ordering::Acquire),
+        ) {
+            CloseAction::Ignore => {}
+            CloseAction::PopoverClosed => {
+                state.last_popover_dismiss.set(Some(Instant::now()));
+            }
+            CloseAction::Quit => fallback.quit(),
+            CloseAction::EnterTray => {
+                // Only closing the last main window enters tray mode. Minimizing
+                // or closing the popover keeps the Dock policy independent.
+                state.activation_policy.set(ActivationPolicy::Accessory);
+                #[cfg(target_os = "macos")]
+                _cx.set_activation_policy(ActivationPolicy::Accessory);
+            }
+        }
+    })
+    .detach();
 }
 pub(crate) fn refresh_view(
     old: &crate::backend::View,
@@ -2059,25 +2108,22 @@ fn resolve_physical_anchor(
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
 fn toggle_popover(
     cx: &mut App,
     client: Client,
     telemetry: Arc<Mutex<Telemetry>>,
-    opening: Rc<Cell<Option<Destination>>>,
-    main_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    popover_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    last_dismiss: Rc<Cell<Option<Instant>>>,
+    state: WindowState,
     anchor: Option<crate::tray::PopoverAnchor>,
 ) {
     use crate::tray::{DisplayTarget, popover};
 
-    if let Some(handle) = popover_window.get() {
+    if let Some(handle) = state.popover.get() {
         let _ = handle.update(cx, |_, w, _| w.remove_window());
-        popover_window.set(None);
+        state.popover.set(None);
         return;
     }
-    if last_dismiss
+    if state
+        .last_popover_dismiss
         .get()
         .is_some_and(|when| when.elapsed() < Duration::from_millis(220))
     {
@@ -2160,32 +2206,26 @@ fn toggle_popover(
     };
     let open_client = client.clone();
     let open_tel = telemetry.clone();
-    let open_pending = opening.clone();
-    let open_main = main_window.clone();
+    let open_state = state.clone();
     let on_open: popover::OpenCallback = Rc::new(move |dest, cx| {
-        show(
-            cx,
-            open_client.clone(),
-            open_tel.clone(),
-            open_pending.clone(),
-            open_main.clone(),
-            dest,
-        );
+        let client = open_client.clone();
+        let telemetry = open_tel.clone();
+        let state = open_state.clone();
+        // Defer until the popover's remove_window() finishes tearing down so
+        // main window creation and activation run strictly after popover close.
+        cx.defer(move |cx| show(cx, client, telemetry, state, dest));
     });
-    let close_cell = popover_window.clone();
-    let close_at = last_dismiss.clone();
+    let close_cell = state.popover.clone();
+    let close_at = state.last_popover_dismiss.clone();
     let on_close: popover::CloseCallback = Rc::new(move |window, _| {
         close_cell.set(None);
         close_at.set(Some(Instant::now()));
         window.remove_window();
     });
-    let result = gpui_kit::open_window(options, cx, move |w, cx| {
+    let popover_in_build = state.popover.clone();
+    gpui_kit::open_window(options, cx, move |w, cx| {
+        popover_in_build.set(Some(w.window_handle()));
         cx.new(|cx| popover::TrayPopover::new(client, telemetry, on_open, on_close, w, cx))
-    });
-    cx.spawn(async move |_| {
-        if let Ok((handle, _)) = result.await {
-            popover_window.set(Some(handle));
-        }
     })
     .detach();
 }
@@ -2194,26 +2234,28 @@ fn show(
     cx: &mut App,
     client: Client,
     telemetry: Arc<Mutex<Telemetry>>,
-    opening: Rc<Cell<Option<Destination>>>,
-    main_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    state: WindowState,
     destination: Destination,
 ) {
-    if opening.get().is_some() {
+    #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_variables))]
+    let was_accessory = ensure_regular_policy(&state, cx);
+    if state.opening.get().is_some() {
         if destination != Destination::Main {
-            opening.set(Some(destination));
+            state.opening.set(Some(destination));
+        }
+        if !preview() {
+            cx.activate(true);
         }
         return;
-    }
-    #[cfg(target_os = "macos")]
-    if main_window.get().is_none() {
-        cx.set_activation_policy(ActivationPolicy::Regular);
     }
     if !preview() {
         cx.activate(true);
     }
-    if let Some(handle) = main_window.get() {
+    if let Some(handle) = state.main.get() {
         let _ = handle.update(cx, |root, w, cx| {
-            w.activate_window();
+            if !preview() {
+                w.activate_window();
+            }
             if destination != Destination::Main
                 && let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                 && let Ok(dashboard) = root.read(cx).view().clone().downcast::<Dashboard>()
@@ -2221,9 +2263,22 @@ fn show(
                 dashboard.update(cx, |d, cx| d.open_from_tray(destination, w, cx));
             }
         });
+        if !preview() {
+            let state_after = state.clone();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| {
+                    if state_after.main.get() == Some(handle) {
+                        ensure_regular_policy(&state_after, cx);
+                        cx.activate(true);
+                        let _ = handle.update(cx, |_, w, _| w.activate_window());
+                    }
+                });
+            })
+            .detach();
+        }
         return;
     }
-    opening.set(Some(destination));
+    state.opening.set(Some(destination));
     apply_appearance(client.view().config.appearance, cx);
     let options = WindowOptions {
         show: !preview(),
@@ -2251,32 +2306,53 @@ fn show(
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
         ..Default::default()
     };
-    let pending = opening.clone();
+    let pending = state.opening.clone();
+    let main_in_build = state.main.clone();
     let result = gpui_kit::open_window(options, cx, move |w, cx| {
+        main_in_build.set(Some(w.window_handle()));
         cx.new(|cx| {
             let mut dashboard = Dashboard::with_telemetry(client, telemetry, w, cx);
             dashboard.open_from_tray(pending.take().unwrap_or(Destination::Main), w, cx);
             dashboard
         })
     });
-    cx.spawn(async move |cx| {
-        let opened = result.await;
-        if let Ok((handle, _)) = &opened {
-            main_window.set(Some(*handle));
+    let state_after = state.clone();
+    cx.spawn(async move |cx| match result.await {
+        Ok((handle, _view)) => {
+            #[cfg(all(feature = "visual-check", debug_assertions))]
+            if preview() {
+                cx.update(|cx| cx.set_global(DemoRoot(_view)));
+            }
+            if !preview() && state_after.main.get() == Some(handle) {
+                cx.update(|cx| {
+                    ensure_regular_policy(&state_after, cx);
+                    cx.activate(true);
+                    let _ = handle.update(cx, |_, w, _| w.activate_window());
+                });
+                #[cfg(all(target_os = "macos", not(test)))]
+                if was_accessory {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    cx.update(|cx| {
+                        if state_after.main.get() == Some(handle)
+                            && state_after.activation_policy.get() == ActivationPolicy::Regular
+                        {
+                            cx.activate(true);
+                            let _ = handle.update(cx, |_, w, _| w.activate_window());
+                        }
+                    });
+                }
+            }
+            if std::env::var_os("PAGALINK_UPDATE_LAUNCH").is_some() {
+                cx.background_executor()
+                    .spawn(async { crate::update::confirm_launch() })
+                    .detach();
+            }
         }
-        #[cfg(all(feature = "visual-check", debug_assertions))]
-        if preview()
-            && let Ok((_, d)) = &opened
-        {
-            cx.update(|cx| cx.set_global(DemoRoot(d.clone())));
-        }
-        let ok = opened.is_ok();
-        if !ok {
+        Err(_) => {
+            state_after.opening.set(None);
             cx.update(|cx| cx.quit());
-        } else if std::env::var_os("PAGALINK_UPDATE_LAUNCH").is_some() {
-            cx.background_executor()
-                .spawn(async { crate::update::confirm_launch() })
-                .detach();
         }
     })
     .detach();
@@ -2473,5 +2549,194 @@ mod tests {
         let (id, logical) = resolve_physical_anchor(sec_raw, &[primary, secondary_left]).unwrap();
         assert_eq!(id, d2);
         assert_eq!(logical.origin, point(px(-200.), px(1040.)));
+    }
+
+    #[gpui_kit::test]
+    fn window_close_classification_ignores_popover_and_tracks_main_only(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{CloseAction, Destination, WindowState, classify_window_close};
+        use gpui_kit::{EmptyView, px, size};
+
+        let first = cx.open_window(size(px(100.), px(100.)), |_, _| EmptyView);
+        let second = cx.open_window(size(px(100.), px(100.)), |_, _| EmptyView);
+        let h1: gpui_kit::AnyWindowHandle = first.into();
+        let h2: gpui_kit::AnyWindowHandle = second.into();
+
+        // Closing a tracked popover only reports PopoverClosed even when can_hide is false.
+        let state = WindowState::new();
+        state.popover.set(Some(h1));
+        assert_eq!(
+            classify_window_close(h1.window_id(), &state, false),
+            CloseAction::PopoverClosed
+        );
+        assert!(state.popover.get().is_none());
+
+        // Closing a popover whose handle was already cleared while main is None is ignored.
+        assert_eq!(
+            classify_window_close(h1.window_id(), &state, true),
+            CloseAction::Ignore
+        );
+        assert_eq!(
+            classify_window_close(h1.window_id(), &state, false),
+            CloseAction::Ignore
+        );
+
+        // Closing the tracked main window enters tray when can_hide=true, quits when false.
+        state.main.set(Some(h2));
+        assert_eq!(
+            classify_window_close(h2.window_id(), &state, true),
+            CloseAction::EnterTray
+        );
+        assert!(state.main.get().is_none());
+
+        state.main.set(Some(h2));
+        assert_eq!(
+            classify_window_close(h2.window_id(), &state, false),
+            CloseAction::Quit
+        );
+        assert!(state.main.get().is_none());
+
+        // Closing main while a replacement window is opening is ignored.
+        state.main.set(Some(h2));
+        state.opening.set(Some(Destination::Main));
+        assert_eq!(
+            classify_window_close(h2.window_id(), &state, true),
+            CloseAction::Ignore
+        );
+        assert!(state.main.get().is_none());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[gpui_kit::test]
+    fn tray_popover_navigation_restores_dock_and_opens_main_on_first_click(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{
+            ActivationPolicy, Client, Dashboard, Settings, Telemetry, WindowState,
+            install_window_close_handler, toggle_popover,
+        };
+        use crate::ui::Page;
+        use gpui_kit::{AppContext as _, base::Root, test::TestWindowExt as _};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        cx.update(gpui_kit::init);
+        let (client, _rx) = Client::for_test(Settings::default());
+        let telemetry = Telemetry::shared();
+        let state = WindowState::new();
+        state.activation_policy.set(ActivationPolicy::Accessory);
+        let can_hide = Arc::new(AtomicBool::new(true));
+        cx.update(|cx| {
+            install_window_close_handler(cx, state.clone(), can_hide, client.clone());
+        });
+
+        for (button_id, expected_page) in [
+            ("tray-open-main", Page::Home),
+            ("tray-open-diagnose", Page::Diagnose),
+            ("tray-open-prefs", Page::Preferences),
+            ("tray-egress-manage", Page::Egress),
+        ] {
+            state.last_popover_dismiss.set(None);
+            cx.update(|cx| {
+                toggle_popover(cx, client.clone(), telemetry.clone(), state.clone(), None);
+            });
+            cx.run_until_parked();
+            let popover = state.popover.get().expect("popover opened");
+            assert!(state.main.get().is_none(), "case {button_id}");
+            assert_eq!(
+                state.activation_policy.get(),
+                ActivationPolicy::Accessory,
+                "case {button_id}"
+            );
+
+            cx.update_window(popover, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(button_id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            assert!(
+                state.popover.get().is_none(),
+                "popover should close on {button_id}"
+            );
+            assert_eq!(
+                state.activation_policy.get(),
+                ActivationPolicy::Regular,
+                "Dock policy should restore on first click for {button_id}"
+            );
+            let main = state.main.get().unwrap_or_else(|| {
+                panic!("main window should open on first click for {button_id}")
+            });
+            let page = cx
+                .update_window(main, |root, _, cx| {
+                    root.downcast::<Root>()
+                        .unwrap()
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<Dashboard>()
+                        .unwrap()
+                        .read(cx)
+                        .current_page()
+                })
+                .unwrap();
+            assert!(page == expected_page, "case {button_id}");
+
+            cx.update_window(main, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+            assert!(state.main.get().is_none(), "case {button_id}");
+            assert_eq!(
+                state.activation_policy.get(),
+                ActivationPolicy::Accessory,
+                "closing main should re-enter tray mode for {button_id}"
+            );
+        }
+
+        // Existing main window while policy is still Accessory must restore Regular on first click.
+        state.last_popover_dismiss.set(None);
+        cx.update(|cx| {
+            toggle_popover(cx, client.clone(), telemetry.clone(), state.clone(), None);
+        });
+        cx.run_until_parked();
+        let popover = state.popover.get().unwrap();
+        cx.update_window(popover, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("tray-open-main", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let existing_main = state.main.get().unwrap();
+
+        state.activation_policy.set(ActivationPolicy::Accessory);
+        state.last_popover_dismiss.set(None);
+        cx.update(|cx| {
+            toggle_popover(cx, client.clone(), telemetry.clone(), state.clone(), None);
+        });
+        cx.run_until_parked();
+        let popover = state.popover.get().unwrap();
+        cx.update_window(popover, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("tray-open-prefs", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(state.activation_policy.get(), ActivationPolicy::Regular);
+        assert_eq!(state.main.get(), Some(existing_main));
+        let page = cx
+            .update_window(existing_main, |root, _, cx| {
+                root.downcast::<Root>()
+                    .unwrap()
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Dashboard>()
+                    .unwrap()
+                    .read(cx)
+                    .current_page()
+            })
+            .unwrap();
+        assert!(page == Page::Preferences);
     }
 }

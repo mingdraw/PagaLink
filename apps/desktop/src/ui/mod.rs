@@ -1061,6 +1061,11 @@ impl Dashboard {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn current_page(&self) -> Page {
+        self.page
+    }
+
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
         // A missing subscription link can only be restored in the editor.
         let login = matches!(page, Page::Login(_));
