@@ -25,7 +25,9 @@ pub use proxy_service::{
     ProxyServiceStats, ProxyServiceStatus,
 };
 pub use resource::{DomainResource, IpResource, ResourceSnapshot, parse_resource_bytes};
-pub use transport::{L3Tunnel, TcpReader, TcpSender, TcpStreamReader, TcpTunnel, UdpTunnel};
+pub use transport::{
+    L3Tunnel, TcpEvent, TcpObserver, TcpReader, TcpSender, TcpStreamReader, TcpTunnel, UdpTunnel,
+};
 pub use types::{
     AuthChallenge, AuthChallengeKind, AuthConfig, AuthMethodInfo, CallbackTarget, ClientConfig,
     CookieRecord, PasswordLoginInput, ProtocolKind, RouteDecision, RouteHit, SessionMaterial,

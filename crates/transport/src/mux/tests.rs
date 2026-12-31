@@ -22,6 +22,26 @@ fn packet(id: SessionId, signal: Signal) -> Frame {
 }
 
 #[tokio::test]
+async fn optional_notices_yield_to_credits_and_heartbeats() {
+    let (sender, mut receiver) = control::channel();
+    for _ in 0..CONTROL_QUEUE / 2 {
+        sender.try_send(Message::Ping).unwrap();
+    }
+    assert_eq!(
+        sender.try_notice(Notice {
+            topic: 2,
+            payload: vec![]
+        }),
+        Err(Fault::Busy)
+    );
+    sender.try_send(Message::Pong).unwrap();
+    for _ in 0..CONTROL_QUEUE / 2 {
+        assert!(matches!(receiver.try_recv(), Some(Message::Ping)));
+    }
+    assert!(matches!(receiver.try_recv(), Some(Message::Pong)));
+}
+
+#[tokio::test]
 async fn legacy_mux_limits_mixed_flows_until_both_peers_delegate_admission() {
     let old = IpcOffer {
         max: 32,
@@ -292,6 +312,44 @@ async fn malformed_udp_is_confined_to_its_flow_and_transport_revocation_is_indep
     assert!(!udp.cancellation().is_cancelled());
     mux.revalidate(&snapshot(Channel::NativeTcp));
     assert!(udp.cancellation().is_cancelled());
+}
+
+#[tokio::test]
+async fn dns_refresh_revokes_an_alias_without_revoking_its_native_application() {
+    use pagalink_contracts::{Channel, Pattern, Resource};
+    let mux = fixture();
+    let alias = Target::new("alias.corp.test", 443).unwrap();
+    let mut direct = mux.register(1, alias.clone()).unwrap();
+    direct.accept(vec![]).unwrap();
+    let mut resolved = mux
+        .register(2, Target::new("web.corp.test", 443).unwrap())
+        .unwrap();
+    resolved
+        .accept(vec![alias, Target::new("192.0.2.12", 443).unwrap()])
+        .unwrap();
+    let snapshot = Snapshot {
+        revision: 2,
+        refresh_epoch: 1,
+        resources: [
+            ("web.corp.test", Channel::GatewayDns),
+            ("alias.corp.test", Channel::NativeTcp),
+            ("192.0.2.12", Channel::NativeTcp),
+        ]
+        .into_iter()
+        .map(|(host, channel)| Resource {
+            pattern: Pattern::parse(host).unwrap(),
+            first: 443,
+            last: 443,
+            channel,
+        })
+        .collect(),
+    };
+    mux.revalidate(&snapshot);
+    assert!(!resolved.cancellation().is_cancelled());
+    let excluded = DnsExclusions::parse(&["alias.corp.test".into()]).unwrap();
+    mux.revalidate_with_dns(&snapshot, Some(&excluded), |_, _| false);
+    assert!(resolved.cancellation().is_cancelled());
+    assert!(!direct.cancellation().is_cancelled());
 }
 
 #[tokio::test]

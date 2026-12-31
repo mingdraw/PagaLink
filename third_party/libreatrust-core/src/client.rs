@@ -139,6 +139,8 @@ impl AtrClient {
                     RouteDecision::Managed(crate::types::RouteHit {
                         app_id: r.app_id.clone(),
                         node_group_id: r.node_group_id.clone(),
+                        addr_pretend: None,
+                        static_ip: None,
                     })
                 });
         }
@@ -225,6 +227,8 @@ mod tests {
         snapshot.domain_resources.insert(
             "example.com".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 443,
                 port_max: 443,
                 protocol: "tcp".into(),

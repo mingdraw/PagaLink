@@ -1,6 +1,7 @@
 //! Incremental input for the TCP and L3 workers. Only the owning I/O task
 //! touches the TLS stream. Reads never wait on a missing frame suffix.
 use crate::error::{AtrError, AtrResult, TcpFailure};
+use crate::transport::{TcpEvent, TcpObserver};
 use rustls::{ClientConnection, StreamOwned};
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
@@ -51,6 +52,9 @@ impl Wire {
 pub(super) struct Frames {
     wire: Wire,
     after_tcp_status: bool,
+    // None for a legacy short reply or an as-yet incomplete suffix.
+    pub(super) tcp_reusable: Option<bool>,
+    pub(super) status_observer: Option<TcpObserver>,
     bytes: Vec<u8>,
     start: usize,
     end: usize,
@@ -63,6 +67,8 @@ impl Frames {
         Self {
             wire,
             after_tcp_status: matches!(wire, Wire::Tcp),
+            tcp_reusable: None,
+            status_observer: None,
             bytes: vec![0; 16384],
             start: 0,
             end: 0,
@@ -82,20 +88,34 @@ impl Frames {
     }
 
     pub fn next(&mut self, reader: &mut impl Read) -> AtrResult<Option<&[u8]>> {
+        let mut short_close = false;
         loop {
             self.remaining()?;
             let available = &self.bytes[self.start..self.end];
-            // The handshake has consumed [5, status]. A short reply ends
-            // there. For a full IPv4 reply, keep the reserved byte, address
-            // type, address and port together even across separate TLS reads.
-            // Waiting unconditionally for these bytes would stall short replies.
-            let address_tail = self.after_tcp_status && available.starts_with(&[0, 1]);
-            let size = if address_tail {
-                Some(8)
-            } else {
-                self.wire.size(available)
+            // [5, status] may be the entire reply. A full reply also carries
+            // RSV (0 or 1 for reusable), ATYP, BND.ADDR and BND.PORT. We
+            // don't reuse the socket. Consume the opaque address only once.
+            // Both close markers can also prefix a reusable IPv4 binding.
+            // Prefer a complete binding when more bytes are available.
+            let (address_tail, size) = match (self.after_tcp_status, available) {
+                (true, _) if short_close => (false, Some(4)),
+                (true, [0 | 1, 1, ..]) => (true, Some(8)),
+                (true, [0 | 1, 3, 0, ..]) => return Err(TcpFailure::InvalidResponse.into()),
+                (true, [0 | 1, 3, ..]) => (true, available.get(2).map(|&len| 5 + usize::from(len))),
+                (true, [0 | 1, 4, ..]) => (true, Some(20)),
+                _ => (false, self.wire.size(available)),
             };
             if let Some(n) = size.filter(|n| *n <= available.len()) {
+                if self.after_tcp_status {
+                    self.tcp_reusable = address_tail.then(|| available[0] == 1);
+                    if let Some(report) = self.status_observer.take() {
+                        report(match self.tcp_reusable {
+                            None => TcpEvent::ShortStatus,
+                            Some(true) => TcpEvent::ReusableStatus,
+                            Some(false) => TcpEvent::BoundStatus,
+                        });
+                    }
+                }
                 let start = self.start;
                 self.start += n;
                 self.partial = None;
@@ -118,7 +138,13 @@ impl Frames {
             if self.end == self.bytes.len() {
                 self.bytes.resize(self.end + 16384, 0);
             }
+            // The legacy ASCII close must also work with a peer that keeps
+            // TLS open. A zero prefix commonly starts a split 0.0.0.0 binding,
+            // so only accept that ambiguous close at clean plaintext EOF.
+            let ascii_close = self.after_tcp_status && self.bytes[..self.end] == [1, 1, 0x30, 0x30];
+            let zero_close = self.after_tcp_status && self.bytes[..self.end] == [1, 1, 0, 0];
             match reader.read(&mut self.bytes[self.end..]) {
+                Ok(0) if ascii_close || zero_close => short_close = true,
                 Ok(0) if matches!(self.wire, Wire::Tcp) && self.end == 0 => {
                     return Err(TcpFailure::Closed.into());
                 }
@@ -128,6 +154,7 @@ impl Frames {
                     ));
                 }
                 Ok(n) => self.end += n,
+                Err(e) if ascii_close && e.kind() == ErrorKind::WouldBlock => short_close = true,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
@@ -179,20 +206,85 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_status_suffix_is_consumed_once_and_never_relayed_as_data() {
+    fn status_suffix_is_consumed_once_and_never_relayed_as_data() {
         let payload = [1, 0, 0, 3, 7, 8, 9];
-        let mut bytes = vec![0, 1, 1, 0, 0, 2, 80, 80];
-        bytes.extend_from_slice(&payload);
-        for split in 0..bytes.len() {
+        for mut bytes in [
+            vec![0, 1, 1, 0, 0, 2, 80, 80],
+            vec![1, 1, 10, 0, 1, 0, 1, 187],
+            vec![1, 1, 0, 0, 0, 0, 0, 0],
+            vec![1, 3, 2, b'a', b'b', 1, 0],
+            [&[1, 4][..], &[1; 16], &[1, 0]].concat(),
+            vec![0, 3, 2, b'a', b'b', 1, 0],
+            vec![0, 3, 3, b'a', b'b', b'c', 1, 1],
+            [&[0, 3, 255][..], &[b'a'; 255], &[1, 0]].concat(),
+            [&[0, 4][..], &[1; 16], &[1, 0]].concat(),
+        ] {
+            bytes.extend_from_slice(&payload);
+            for split in 0..bytes.len() {
+                let mut f = Frames::new(Wire::Tcp, Duration::from_secs(1));
+                assert!(f.next(&mut Fragment(&bytes[..split])).unwrap().is_none());
+                assert_eq!(
+                    f.tcp_reusable,
+                    (split >= bytes.len() - payload.len()).then(|| bytes[0] == 1)
+                );
+                assert_eq!(
+                    f.next(&mut Fragment(&bytes[split..])).unwrap(),
+                    Some(&payload[..])
+                );
+                assert_eq!(f.tcp_reusable, Some(bytes[0] == 1));
+                assert!(f.remaining().unwrap().is_none());
+                // Later two-byte extensions are independent of the handshake.
+                for extension in [[0, 1], [0, 3], [0, 4]] {
+                    assert_eq!(
+                        f.next(&mut Fragment(&extension)).unwrap(),
+                        Some(&extension[..])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_status_allows_immediate_close_or_data() {
+        for frame in [&[1, 1, 0x30, 0x30][..], &[1, 0, 0, 1, 7]] {
+            for split in 0..frame.len() {
+                let mut f = Frames::new(Wire::Tcp, Duration::from_secs(1));
+                assert!(f.next(&mut Fragment(&frame[..split])).unwrap().is_none());
+                assert_eq!(f.next(&mut Fragment(&frame[split..])).unwrap(), Some(frame));
+                assert_eq!(f.tcp_reusable, None);
+            }
+        }
+    }
+
+    #[test]
+    fn reusable_address_and_an_immediate_short_close_can_share_a_prefix() {
+        for marker in [[1, 1, 0, 0], [1, 1, 0x30, 0x30]] {
             let mut f = Frames::new(Wire::Tcp, Duration::from_secs(1));
-            assert!(f.next(&mut Fragment(&bytes[..split])).unwrap().is_none());
             assert_eq!(
-                f.next(&mut Fragment(&bytes[split..])).unwrap(),
-                Some(&payload[..])
+                f.next(&mut marker.as_slice()).unwrap(),
+                Some(marker.as_slice())
             );
-            assert!(f.remaining().unwrap().is_none());
-            // A later two-byte extension is independent of the handshake.
-            assert_eq!(f.next(&mut Fragment(&[0, 1])).unwrap(), Some(&[0, 1][..]));
+            assert_eq!(f.tcp_reusable, None);
+            let mut f = Frames::new(Wire::Tcp, Duration::from_secs(1));
+            let reply = [marker.as_slice(), &[2, 3, 1, 187, 1, 0, 0, 1, 42]].concat();
+            assert_eq!(f.next(&mut reply.as_slice()).unwrap(), Some(&reply[8..]));
+            assert_eq!(f.tcp_reusable, Some(true));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_empty_domain_status_is_not_a_clean_close() {
+        for mut bytes in [
+            &[0, 3][..],
+            &[0, 3, 0, 1, 0],
+            &[0, 3, 2, b'a', b'b', 1],
+            &[1, 1, 10, 0, 1, 0],
+            &[1, 3, 0, 0, 0],
+            &[1, 4, 0, 1],
+        ] {
+            let mut f = Frames::new(Wire::Tcp, Duration::from_secs(1));
+            let err = f.next(&mut bytes).unwrap_err();
+            assert!(!matches!(err, AtrError::Tcp(TcpFailure::Closed)));
         }
     }
 

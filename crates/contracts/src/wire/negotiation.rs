@@ -26,8 +26,17 @@ const CLASH_EGRESS: u64 = 1 << 7;
 // The host admits new flows using the current settings. No setting is sent
 // to the plugin and lowering a limit never tears down existing flows.
 const HOST_FLOW_LIMITS: u64 = 1 << 8;
+const DNS_EXCLUSIONS: u64 = 1 << 9;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
+const ATRUST_TCP_V1: u16 = 2;
+const ATRUST_TCP_V2: u16 = 3;
+
+fn has_dns_exclusions(resources: &[Resource]) -> bool {
+    resources
+        .iter()
+        .any(|r| matches!(r.pattern, crate::Pattern::SubdomainsExcept(..)))
+}
 
 /// A contiguous range of implemented wire versions and a stable bitset. A
 /// required feature must be offered locally and understood at the chosen version.
@@ -53,7 +62,7 @@ impl IpcOffer {
         required: 0,
     };
     pub const ATRUST: Self = Self {
-        supported: Self::CURRENT.supported | ATRUST_INITIAL_MAC,
+        supported: Self::CURRENT.supported | ATRUST_INITIAL_MAC | DNS_EXCLUSIONS,
         ..Self::CURRENT
     };
     pub const MIHOMO: Self = Self {
@@ -93,6 +102,7 @@ impl IpcOffer {
                     | PHYSICAL_EGRESS
                     | if version >= 32 { CLASH_EGRESS } else { 0 }
                     | if version >= 33 { HOST_FLOW_LIMITS } else { 0 }
+                    | if version >= 34 { DNS_EXCLUSIONS } else { 0 }
             }
             27.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG,
             26 => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS,
@@ -205,6 +215,15 @@ impl IpcSession {
         self.agreement.enabled & DATAGRAMS != 0
     }
 
+    /// A legacy host cannot enforce exclusions. Never send a widened wildcard.
+    pub fn prepare_dns_rules(self, resources: &mut Grants) {
+        if self.agreement.enabled & DNS_EXCLUSIONS == 0 && has_dns_exclusions(resources) {
+            resources
+                .edit()
+                .retain(|r| !matches!(r.pattern, crate::Pattern::SubdomainsExcept(..)));
+        }
+    }
+
     /// Old hosts still receive the revocation and stop, without a new wire tag.
     pub fn failure(self, reason: Fault) -> Message {
         if reason == Fault::UdpUnsupported && !self.datagrams() {
@@ -295,11 +314,13 @@ impl IpcSession {
             | Message::ClashPolicy {
                 snapshot: Some(snapshot),
                 ..
-            } if !self.datagrams()
-                && snapshot
-                    .resources
-                    .iter()
-                    .any(|r| r.channel.legacy() != Some(r.channel)) =>
+            } if (self.agreement.enabled & DNS_EXCLUSIONS == 0
+                && has_dns_exclusions(&snapshot.resources))
+                || (!self.datagrams()
+                    && snapshot
+                        .resources
+                        .iter()
+                        .any(|r| r.channel.legacy() != Some(r.channel))) =>
             {
                 Err(Fault::Protocol)
             }
@@ -398,7 +419,7 @@ impl IpcSession {
                 Err(Fault::UnsupportedAddress)
             }
             Message::InitWithRoutes(_, routes) | Message::UpdateRoutes { routes, .. }
-                if !self.clash_config() && has_v6(routes) =>
+                if has_dns_exclusions(routes) || (!self.clash_config() && has_v6(routes)) =>
             {
                 Err(Fault::PluginVersion)
             }
@@ -594,6 +615,21 @@ impl IpcSession {
             payload: postcard::to_allocvec(&retry).map_err(|_| Fault::Protocol)?,
         })))
     }
+
+    pub fn atrust_tcp_notice(self, reports: &[ATrustTcpReport]) -> Option<Notice> {
+        if self.agreement.enabled & NOTICES == 0
+            || !(1..=ATrustTcpReport::LIMIT).contains(&reports.len())
+            || !reports.iter().all(ATrustTcpReport::valid)
+        {
+            return None;
+        }
+        let rows: Vec<_> = reports.iter().map(|r| (r, r.frames)).collect();
+        let payload = postcard::to_allocvec(&rows).ok()?;
+        (payload.len() <= MAX_NOTICE).then_some(Notice {
+            topic: ATRUST_TCP_V2,
+            payload,
+        })
+    }
 }
 
 /// A single reader owns any partial frame, even across cancelled select arms.
@@ -678,10 +714,37 @@ pub struct Notice {
 
 pub enum Diagnostic {
     DerpRetry(Option<DerpRetry>),
+    ATrustTcp(Vec<ATrustTcpReport>),
 }
 
 impl Notice {
     pub fn decode(self) -> Result<Option<Diagnostic>> {
+        if matches!(self.topic, ATRUST_TCP_V1 | ATRUST_TCP_V2) {
+            // Read the sequence length before allowing any allocation.
+            let (count, mut rest) =
+                postcard::take_from_bytes::<usize>(&self.payload).map_err(|_| Fault::Protocol)?;
+            if !(1..=ATrustTcpReport::LIMIT).contains(&count) {
+                return Err(Fault::Protocol);
+            }
+            let mut reports = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (mut report, next) = postcard::take_from_bytes::<ATrustTcpReport>(rest)
+                    .map_err(|_| Fault::Protocol)?;
+                rest = next;
+                if self.topic == ATRUST_TCP_V2 {
+                    (report.frames, rest) =
+                        postcard::take_from_bytes(rest).map_err(|_| Fault::Protocol)?;
+                }
+                if !report.valid() {
+                    return Err(Fault::Protocol);
+                }
+                reports.push(report);
+            }
+            if !rest.is_empty() {
+                return Err(Fault::Protocol);
+            }
+            return Ok(Some(Diagnostic::ATrustTcp(reports)));
+        }
         if self.topic != DERP_RETRY_V1 {
             return Ok(None);
         }

@@ -20,6 +20,10 @@ pub struct IpResource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainResource {
+    /// The gateway sets this on the application, not on individual A records.
+    pub addr_pretend: Option<bool>,
+    /// Exact application address, scoped to this entry's ports and group.
+    pub static_ip: Option<Ipv4Addr>,
     pub port_min: u16,
     pub port_max: u16,
     pub protocol: String,
@@ -37,6 +41,7 @@ pub struct ResourceSnapshot {
     pub dns_server: Option<String>,
     pub dns_backup: Option<String>,
     pub dns_filters: Vec<String>,
+    pub dns_exclusions: Vec<String>,
     pub major_node_group: String,
     pub node_groups: HashMap<String, Vec<String>>,
     pub best_nodes: HashMap<String, String>,
@@ -82,6 +87,8 @@ struct AppInfo {
 #[derive(Debug, Deserialize)]
 struct AppEntry {
     id: String,
+    #[serde(default, rename = "addrPretend", alias = "AddrPretend")]
+    addr_pretend: serde_json::Value,
     #[serde(rename = "nodeGroupId")]
     node_group_id: String,
     #[serde(rename = "addressList")]
@@ -152,39 +159,81 @@ struct DnsOption {
     second_dns: Option<String>,
     #[serde(default)]
     enable: serde_json::Value,
+    #[serde(default, rename = "autoGenerateTunnelApp")]
+    automatic: Option<AutomaticDns>,
+    #[serde(flatten)]
+    lists: DnsLists,
+}
+
+#[derive(Debug, Deserialize)]
+struct AutomaticDns {
+    #[serde(default)]
+    enable: serde_json::Value,
+    #[serde(default, rename = "dnsFilterConf")]
+    filter: Option<DnsFilter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DnsFilter {
+    #[serde(default)]
+    enable: serde_json::Value,
+    #[serde(flatten)]
+    lists: DnsLists,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DnsLists {
     #[serde(default, alias = "whiteList")]
     whitelist: serde_json::Value,
+    #[serde(default, alias = "blackList")]
+    blacklist: serde_json::Value,
+}
+
+fn enabled(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => true,
+        Value::Bool(x) => *x,
+        Value::Number(n) => n.as_u64() == Some(1),
+        Value::String(s) => matches!(s.as_str(), "1" | "true"),
+        _ => false,
+    }
+}
+
+fn dns_names(value: serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => vec![s],
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl DnsOption {
     fn active(&self) -> bool {
-        use serde_json::Value;
-        match &self.enable {
-            Value::Null => true,
-            Value::Bool(x) => *x,
-            Value::Number(n) => n.as_u64() == Some(1),
-            Value::String(s) => matches!(s.as_str(), "1" | "true"),
-            _ => false,
-        }
+        enabled(&self.enable)
     }
 
     fn apply(self, snapshot: &mut ResourceSnapshot) {
         snapshot.dns_server = self.first_dns.filter(|s| !s.trim().is_empty());
         snapshot.dns_backup = self.second_dns.filter(|s| !s.trim().is_empty());
-        snapshot.dns_filters = match self.whitelist {
-            serde_json::Value::String(s) => vec![s],
-            serde_json::Value::Array(items) => items
-                .into_iter()
-                .filter_map(|v| {
-                    if let serde_json::Value::String(s) = v {
-                        Some(s)
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-            _ => Vec::new(),
+        // A nested policy is authoritative. Never resurrect a stale flat
+        // whitelist when automatic routing or its filter is disabled.
+        let lists = match self.automatic {
+            Some(auto) => match auto.filter {
+                Some(filter) if enabled(&auto.enable) && enabled(&filter.enable) => filter.lists,
+                _ => return,
+            },
+            None => self.lists,
         };
+        snapshot.dns_filters = dns_names(lists.whitelist);
+        snapshot.dns_exclusions = dns_names(lists.blacklist);
     }
 }
 
@@ -207,9 +256,9 @@ pub fn parse_resource_bytes(resource: &[u8], service_host: &str) -> AtrResult<Re
                 let (port_min, port_max) = parse_port_range(&addr.port)?;
                 // Keep the DNS key verbatim before reusing the owned host
                 // string for the wildcard-stripped application selector.
-                if !addr.ip.is_empty()
+                let static_ip = addr.ip.iter().find_map(|s| s.parse::<Ipv4Addr>().ok());
+                if let Some(ip) = static_ip
                     && is_domain_like(&addr.host)
-                    && let Some(ip) = addr.ip.iter().find_map(|s| s.parse::<Ipv4Addr>().ok())
                 {
                     snapshot.dns_resource.insert(addr.host.clone(), ip);
                 }
@@ -223,10 +272,22 @@ pub fn parse_resource_bytes(resource: &[u8], service_host: &str) -> AtrResult<Re
                 )? {
                     match entry {
                         HostEntry::Ip(resource) => snapshot.ip_resources.push(resource),
-                        HostEntry::Domain(resource) => {
+                        HostEntry::Domain(mut resource) => {
+                            // Only an explicit boolean false requests client
+                            // resolution. Legacy and malformed fields keep names.
+                            resource.addr_pretend = app_item.addr_pretend.as_bool();
+                            if resource.addr_pretend == Some(false)
+                                && !addr.host.starts_with(['.', '*'])
+                            {
+                                resource.static_ip = static_ip;
+                            }
                             let mut domain = addr.host;
+                            if domain.starts_with("*.") {
+                                domain.remove(0);
+                            }
                             if domain.contains('*') {
-                                domain.retain(|c| c != '*');
+                                // Unsupported globs cannot become a different literal host.
+                                continue;
                             }
                             match snapshot.domain_resources.entry(domain) {
                                 Entry::Vacant(slot) => {
@@ -388,8 +449,8 @@ impl RouteIndex {
         if snapshot.domain_resources.len() + snapshot.additional_domains.len() >= INDEX_FROM {
             index.domains.reserve(snapshot.domain_resources.len());
             let key = |name: &str| {
-                let stripped = strip_wildcards(name);
-                stripped
+                name.strip_prefix("*.")
+                    .unwrap_or(name)
                     .trim_matches('.')
                     .to_ascii_lowercase()
                     .into_boxed_str()
@@ -604,14 +665,6 @@ fn match_domain_ports(
     select_domain(candidates, host, port, protocol)
 }
 
-fn strip_wildcards(name: &str) -> Cow<'_, str> {
-    if name.contains('*') {
-        Cow::Owned(name.replace('*', ""))
-    } else {
-        Cow::Borrowed(name)
-    }
-}
-
 fn select_domain<'a>(
     candidates: impl Iterator<Item = (&'a String, &'a DomainResource)>,
     host: &str,
@@ -629,23 +682,26 @@ fn select_domain<'a>(
             continue;
         }
 
-        // Parsed rules have already had '*' removed. Borrow their bytes on
-        // the hot path, including mixed-case names, instead of allocating
-        // normalized strings and a dotted suffix for every candidate.
-        let stripped = strip_wildcards(domain);
-        let domain = stripped.trim_end_matches('.');
-        let bare_domain = domain.trim_start_matches('.');
-        let matched = host.eq_ignore_ascii_case(bare_domain)
-            || host.len().checked_sub(domain.len()).is_some_and(|offset| {
-                (domain.starts_with('.') || (offset > 0 && host.as_bytes()[offset - 1] == b'.'))
-                    && host.as_bytes()[offset..].eq_ignore_ascii_case(domain.as_bytes())
-            });
+        // Match the same application scope the adapter published. A literal
+        // parent must never take a child's connection from a wildcard app.
+        let domain = domain.trim_end_matches('.');
+        let suffix = domain
+            .strip_prefix("*.")
+            .or_else(|| domain.strip_prefix('.'));
+        let matched = match suffix {
+            None => host.eq_ignore_ascii_case(domain),
+            Some(base) => host.len().checked_sub(base.len()).is_some_and(|offset| {
+                offset > 1
+                    && host.as_bytes()[offset - 1] == b'.'
+                    && host.as_bytes()[offset..].eq_ignore_ascii_case(base.as_bytes())
+            }),
+        };
         if !matched {
             continue;
         }
         let rank = (
-            bare_domain.len(),
-            !domain.starts_with('.'),
+            suffix.unwrap_or(domain).len(),
+            suffix.is_none(),
             std::cmp::Reverse(resource.port_max.saturating_sub(resource.port_min)),
         );
         if best.as_ref().is_none_or(|(score, _)| rank > *score) {
@@ -655,6 +711,8 @@ fn select_domain<'a>(
     best.map(|(_, resource)| RouteHit {
         app_id: resource.app_id.clone(),
         node_group_id: resource.node_group_id.clone(),
+        addr_pretend: resource.addr_pretend,
+        static_ip: resource.static_ip,
     })
 }
 
@@ -690,6 +748,8 @@ fn match_ip(
             return Some(RouteHit {
                 app_id: resource.app_id.clone(),
                 node_group_id: resource.node_group_id.clone(),
+                addr_pretend: None,
+                static_ip: None,
             });
         }
     }
@@ -792,6 +852,8 @@ fn parse_host_entry(
 
     if is_domain_like(host) {
         return Ok(Some(HostEntry::Domain(DomainResource {
+            addr_pretend: None,
+            static_ip: None,
             port_min,
             port_max,
             protocol: protocol.to_string(),
@@ -860,6 +922,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_dns_policy_is_atomic_and_respects_each_switch() {
+        use serde_json::json;
+        let mut options = json!({
+            "dnsOption": {"firstDNS":"192.0.2.1","whiteList":"*.old.test","blackList":["old.test"]},
+            "dnsOptionV2": {
+                "enable":"1","firstDNS":"192.0.2.2","secondDNS":"192.0.2.3",
+                "whiteList":"*.stale.test",
+                "autoGenerateTunnelApp":{"enable":true,"dnsFilterConf":{
+                    "enable":1,"whiteList":["*.corp.test","site.test"],"blackList":"*.skip.corp.test"
+                }}
+            }
+        });
+        let parse = |opts: &serde_json::Value| {
+            let body = json!({"data":{
+                "appList":{"data":{"appInfo":[],"config":{"nodeGroupConf":{
+                    "majorNodeGroup":{"id":"n"},"nodeGroupList":[]
+                }}}},
+                "sdpPolicy":{"data":{"clientOption":opts}}
+            }});
+            parse_resource_bytes(&serde_json::to_vec(&body).unwrap(), "vpn.test").unwrap()
+        };
+        let s = parse(&options);
+        assert_eq!(s.dns_server.as_deref(), Some("192.0.2.2"));
+        assert_eq!(s.dns_backup.as_deref(), Some("192.0.2.3"));
+        assert_eq!(s.dns_filters, ["*.corp.test", "site.test"]);
+        assert_eq!(s.dns_exclusions, ["*.skip.corp.test"]);
+        for path in [
+            "/dnsOptionV2/autoGenerateTunnelApp/enable",
+            "/dnsOptionV2/autoGenerateTunnelApp/dnsFilterConf/enable",
+        ] {
+            let mut disabled = options.clone();
+            *disabled.pointer_mut(path).unwrap() = false.into();
+            let s = parse(&disabled);
+            assert!(s.dns_filters.is_empty() && s.dns_exclusions.is_empty());
+        }
+        options["dnsOptionV2"]["enable"] = 0.into();
+        let old = parse(&options);
+        assert_eq!(old.dns_server.as_deref(), Some("192.0.2.1"));
+        assert!(old.dns_backup.is_none());
+        assert_eq!(old.dns_filters, ["*.old.test"]);
+        assert_eq!(old.dns_exclusions, ["old.test"]);
+    }
+
+    #[test]
+    fn address_pretending_belongs_to_the_matched_application_in_both_indexes() {
+        let apps: Vec<_> = (0..48)
+            .map(|i| {
+                let mut app = serde_json::json!({
+                    "id":format!("app-{i}"),"nodeGroupId":"n",
+                    "addressList":[{"protocol":"tcp","port":(1000+i).to_string(),
+                        "host": if i < 6 { "*.lab.test".to_string() } else { format!("{i}.test") }}]
+                });
+                if let Some(value) = [
+                    serde_json::json!(true),
+                    serde_json::json!(false),
+                    serde_json::json!(0),
+                    serde_json::json!("false"),
+                    serde_json::Value::Null,
+                ]
+                .get(i)
+                {
+                    app["addrPretend"] = value.clone();
+                }
+                app
+            })
+            .collect();
+        let body = serde_json::json!({"data":{"appList":{"data":{
+            "appInfo":[{"apps":apps}],
+            "config":{"nodeGroupConf":{"majorNodeGroup":{"id":"n"},"nodeGroupList":[]}}
+        }}}});
+        let snap =
+            parse_resource_bytes(&serde_json::to_vec(&body).unwrap(), "gateway.test").unwrap();
+        let index = RouteIndex::new(&snap);
+        for (offset, expected) in [Some(true), Some(false), None, None, None, None]
+            .into_iter()
+            .enumerate()
+        {
+            let port = 1000 + offset as u16;
+            let linear = match_domain(&snap, "a.lab.test", port, ProtocolKind::Tcp).unwrap();
+            assert_eq!(linear.addr_pretend, expected);
+            assert_eq!(
+                index.route_name(&snap, "a.lab.test", port, ProtocolKind::Tcp),
+                RouteDecision::Managed(linear)
+            );
+        }
+    }
+
+    #[test]
     fn parsing_keeps_duplicate_domain_ports_groups_and_the_original_dns_key() {
         let app = |id: &str, port: &str, ip: &[&str]| {
             serde_json::json!({
@@ -887,6 +1037,16 @@ mod tests {
             assert_eq!(lookup(port).unwrap().node_group_id, group);
         }
         assert!(lookup(80).is_none());
+        for (name, expected) in [
+            ("a.b.lab.test", true),
+            ("lab.test", false),
+            ("notlab.test", false),
+        ] {
+            assert_eq!(
+                match_domain(&snap, name, 443, ProtocolKind::Tcp).is_some(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -896,6 +1056,8 @@ mod tests {
             snapshot.domain_resources.insert(
                 format!("X{index}.CoRp.TesT."),
                 DomainResource {
+                    addr_pretend: None,
+                    static_ip: None,
                     port_min: 1,
                     port_max: 65535,
                     protocol: "tcp".into(),
@@ -905,8 +1067,10 @@ mod tests {
             );
         }
         snapshot.additional_domains.push((
-            "x210.corp.test".into(),
+            ".x210.corp.test".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 443,
                 port_max: 443,
                 protocol: "tcp".into(),
@@ -917,7 +1081,18 @@ mod tests {
         let lookup = |host, port| match_domain(&snapshot, host, port, ProtocolKind::Tcp);
         assert!(lookup("prefixx210.corp.test", 443).is_none());
         assert_eq!(lookup("x210.corp.test", 22).unwrap().app_id, "210");
+        assert_eq!(lookup("x210.corp.test", 443).unwrap().app_id, "210");
+        assert!(lookup("file.x210.corp.test", 22).is_none());
         assert_eq!(lookup("FiLe.X210.Corp.Test.", 443).unwrap().app_id, "web");
+        let index = RouteIndex::new(&snapshot);
+        for name in ["X210.Corp.Test.", "a.b.x210.corp.test", "db.x209.corp.test"] {
+            for port in [22, 443] {
+                assert_eq!(
+                    index.route_name(&snapshot, name, port, ProtocolKind::Tcp),
+                    route(&snapshot, name, port, ProtocolKind::Tcp)
+                );
+            }
+        }
         let start = std::time::Instant::now();
         for _ in 0..1000 {
             let hit = lookup(std::hint::black_box("file.x210.corp.test"), 443).unwrap();
@@ -935,6 +1110,8 @@ mod tests {
         snapshot.domain_resources.insert(
             "example.com".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 443,
                 port_max: 443,
                 protocol: "tcp".into(),
@@ -942,21 +1119,17 @@ mod tests {
                 node_group_id: "group".into(),
             },
         );
-        assert!(domain_managed(
+        assert!(!domain_managed(
             &snapshot,
             "www.example.com",
             ProtocolKind::Tcp
         ));
         assert!(domain_managed(&snapshot, "example.com.", ProtocolKind::Tcp));
-        assert!(!domain_managed(
-            &snapshot,
-            "www.example.com",
-            ProtocolKind::Udp
-        ));
+        assert!(!domain_managed(&snapshot, "example.com", ProtocolKind::Udp));
         assert!(!domain_managed(&snapshot, "example.org", ProtocolKind::Tcp));
         // Routing a concrete connection still honours the port range.
         assert!(matches!(
-            route(&snapshot, "www.example.com", 80, ProtocolKind::Tcp),
+            route(&snapshot, "example.com", 80, ProtocolKind::Tcp),
             RouteDecision::Direct
         ));
     }
@@ -1005,6 +1178,8 @@ mod tests {
         snapshot.domain_resources.insert(
             "example.com".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 0,
                 port_max: 65535,
                 protocol: "tcp".into(),
@@ -1071,11 +1246,13 @@ mod tests {
     }
 
     #[test]
-    fn routes_domain_suffix_resource() {
+    fn wildcard_domain_suffix_excludes_the_apex() {
         let mut snapshot = ResourceSnapshot::default();
         snapshot.domain_resources.insert(
             ".cnki.net".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 1,
                 port_max: 65535,
                 protocol: "tcp".into(),
@@ -1088,7 +1265,8 @@ mod tests {
         let subdomain = route(&snapshot, "www.cnki.net", 443, ProtocolKind::Tcp);
         let unrelated = route(&snapshot, "notcnki.net", 443, ProtocolKind::Tcp);
 
-        assert!(matches!(apex, RouteDecision::Managed(_)));
+        // Parsed "*.suffix" applications use a leading dot internally.
+        assert!(matches!(apex, RouteDecision::Direct));
         assert!(matches!(subdomain, RouteDecision::Managed(_)));
         assert!(matches!(unrelated, RouteDecision::Direct));
     }

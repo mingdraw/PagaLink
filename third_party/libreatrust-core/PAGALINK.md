@@ -1,5 +1,22 @@
 # PagaLink 对 libreatrust-core 的修改
 
+2026-12-31，PagaLink contributors 在构建 93 调整了原生域名短隧道。
+
+- `src/transport.rs` 从实际编码的目标类型选择建连流程。初始化和目标仍合并写入。节点授权后，域名目标直接读取建连状态，IPv4 目标保留一次空数据帧。业务数据等待两项检查都通过后才转发。分段、失败和超时均不会触发重发或切换目标。
+- `src/framed.rs` 和 `src/transport/io.rs` 保留完整回执的复用标志，在进入异步收发循环前处理已解密的回执尾部和可能同批到达的首帧。回执明确不复用时，本地释放使用 TLS 关闭通知。带复用标志和旧短回执仍用隧道关闭帧。每条连接独立使用。与 IPv4 绑定地址前缀重叠时，已有完整地址优先。单独的旧式 ASCII 关闭标记仍可立即结束，四字节零长度关闭标记在等待绑定地址的阶段须有干净的 TLS 结束才能消除歧义。
+- `src/transport/stream.rs` 区分建连前空帧、首次非空收发、收到空帧、对端隧道关闭帧和外层 TLS 正常关闭。上传结束不影响继续下载。回调不含目标、业务内容或节点响应原文。
+- 参考公开兼容实现的[初始写入及两次回执](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/tcptunnel.go#L585-L617)、[授权及建连顺序](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/tcptunnel.go#L228-L266)、[数据帧和关闭方式](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/tcptunnel.go#L314-L420)。这些代码只能作为互操作参考，官方诊断中的 0-RTT 和连接复用统计不足以确认官方客户端的逐帧顺序。
+
+2026-12-31，PagaLink contributors 在构建 92 调整了构建 91 的域名处理。
+
+- `src/resource.rs`、`src/types.rs` 和 `src/client.rs` 保留每个应用的 `addrPretend`，按协议、域名与端口取值。未明确关闭时，原生 TCP 应用以域名请求节点连接。明确关闭时，允许使用当前应用的精确静态地址或会话 DNS 给出的地址，再核对节点组与 TCP 服务。静态地址随应用匹配，仅用于本地校验，不写入序列化的路由命中结果。
+- `src/transport.rs` 转义并签名初始化字段，合并发送初始化和目标帧。以原域名请求时省略 `destIP`。显式解析时保留域名和端口，另带 `destIP`，目标帧携带 IPv4。节点授权成功与目标连接成功分开校验。`src/framed.rs` 兼容带复用标志的完整回执，保留原有短回执和关闭帧，不复用连接。
+- `src/lib.rs`、`src/transport/io.rs`、`src/transport/stream.rs` 增加可选事件回调，仅上报握手阶段、回执类型、首次收发及结束状态。保留原有流接口。协议处理对照了公开兼容实现的[应用字段](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/parse.go#L66-L87)、[目标选择](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/tcptunnel.go#L469-L483)和[回执标志](https://github.com/Mythologyli/zju-connect/blob/03784de283555cb210d6a696860ee67ddd4b1a1e/client/atrust/tcptunnel.go#L178-L201)。没有引入该客户端的运行时依赖。这些参考不能证明实际网关采用某一种回执。
+
+2026-12-31，PagaLink contributors 在构建 91 的 `src/transport.rs` 和 `src/transport/stream.rs` 中支持为原生 TCP 应用指定经会话 DNS 解析的 IPv4。原域名决定应用 ID 和节点组，地址须有同组同端口的 TCP 授权。当时节点初始化和目标帧均使用该地址。`src/framed.rs` 在短建连状态后按类型识别可选的 IPv4、域名和 IPv6 绑定地址及端口，保留后续首个业务帧。此处读取节点的绑定地址不增加 IPv6 目标支持。
+
+2026-12-31，PagaLink contributors 在 `src/resource.rs` 中读取 `dnsOptionV2` 或 `dnsOption` 下启用的 `autoGenerateTunnelApp.dnsFilterConf` 黑白名单，兼容旧式列表，交给适配器按会话应用排除项。应用规则保留完整域名与通配子域的区别。线性查找和索引查找均按相同的名称范围、协议和端口选择应用，避免根域与子域互用节点组。
+
 2026-12-29，PagaLink contributors 将登录、资源刷新和托管节点连接统一接入跨平台物理出口与解析策略。认证请求关闭库级自动重试，下载图形挑战时最多读取 512 KiB 加一个检测字节。TLS 名称和证书策略保持独立。
 
 上游为 [jsjtsty/libreatrust](https://github.com/jsjtsty/libreatrust/tree/9719ec7622b8eefb39a89795cc93a79ebde525e1/crates/libreatrust-core) 的 `crates/libreatrust-core`，提交 `9719ec7622b8eefb39a89795cc93a79ebde525e1`，版本 0.3.6。保留上游仓库的 [AGPLv3 许可](LICENSE.txt) 和原作者权利。此版本由 PagaLink contributors 于 2026-12-26 修改，版本标记为 0.3.6-pagalink.1，不代表上游或网关厂商。

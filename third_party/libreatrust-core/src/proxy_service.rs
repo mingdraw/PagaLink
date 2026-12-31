@@ -1448,6 +1448,8 @@ mod tests {
         snapshot.domain_resources.insert(
             "example.com".into(),
             DomainResource {
+                addr_pretend: None,
+                static_ip: None,
                 port_min: 443,
                 port_max: 443,
                 protocol: "tcp".into(),

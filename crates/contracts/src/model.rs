@@ -1,9 +1,11 @@
 use crate::{Fault, Result, Uuid};
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
@@ -789,6 +791,81 @@ pub fn normalize(name: &str) -> Result<String> {
     Ok(canonical)
 }
 
+/// A leading dot excludes only descendants. Literal entries exclude the
+/// name itself. Keep exceptions attached to their selector, never global.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DnsExclusions(BTreeSet<String>);
+
+fn subdomain(host: &str, suffix: &str) -> bool {
+    host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+}
+
+fn dns_items(list: &str) -> impl Iterator<Item = &str> {
+    list.split([';', ',', '|', '\n', '\r']).map(str::trim)
+}
+
+impl DnsExclusions {
+    pub fn parse(lists: &[String]) -> Result<Self> {
+        let mut entries = BTreeSet::new();
+        if lists
+            .iter()
+            .any(|list| dns_items(list).any(|item| item == "*"))
+        {
+            // No DNS selector survives, so this marker never crosses IPC.
+            return Ok(Self(BTreeSet::from(["*".into()])));
+        }
+        for rule in lists.iter().flat_map(|list| Pattern::dns_filter(list)) {
+            entries.insert(match rule {
+                Pattern::Exact(name) => name,
+                Pattern::Subdomains(name) => format!(".{name}"),
+                _ => unreachable!(),
+            });
+            if entries.len() > crate::wire::MAX_RESOURCES {
+                return Err(Fault::Protocol);
+            }
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn matches(&self, host: &str) -> bool {
+        !self.0.is_empty()
+            && (self.0.first().is_some_and(|s| s == "*")
+                || self.0.contains(host)
+                || host
+                    .match_indices('.')
+                    .any(|(i, _)| self.0.contains(&host[i..])))
+    }
+
+    /// An exact name can only be kept or removed. A wildcard may also
+    /// need exclusions, including for a manually selected parent domain.
+    pub fn restrict(&self, pattern: Pattern) -> Option<Pattern> {
+        match &pattern {
+            Pattern::Exact(host) if self.matches(host) => None,
+            Pattern::Subdomains(base) if !self.0.is_empty() => {
+                if self.matches(&format!(".{base}")) {
+                    return None;
+                }
+                let nested: BTreeSet<_> = self.under(base).cloned().collect();
+                if nested.is_empty() {
+                    Some(pattern)
+                } else {
+                    Some(Pattern::SubdomainsExcept(
+                        base.clone(),
+                        Arc::new(Self(nested)),
+                    ))
+                }
+            }
+            _ => Some(pattern),
+        }
+    }
+
+    fn under<'a>(&'a self, base: &'a str) -> impl Iterator<Item = &'a String> {
+        self.0
+            .iter()
+            .filter(move |s| subdomain(s.trim_start_matches('.'), base))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pattern {
     Exact(String),
@@ -798,13 +875,34 @@ pub enum Pattern {
     Range(Ipv4Addr, Ipv4Addr),
     /// Always a canonical prefix, including /128 for a single address.
     Network6(Ipv6Net),
+    /// IPC 34. Live DNS selectors only, never a saved rule or an IP grant.
+    SubdomainsExcept(String, Arc<DnsExclusions>),
 }
 impl Pattern {
+    pub fn dns_exclusion_count(&self) -> usize {
+        match self {
+            Self::SubdomainsExcept(_, exclusions) => exclusions.0.len(),
+            _ => 0,
+        }
+    }
+    /// The configured scope, without ephemeral gateway policy.
+    pub fn scope(&self) -> Self {
+        match self {
+            Self::SubdomainsExcept(name, _) => Self::Subdomains(name.clone()),
+            _ => self.clone(),
+        }
+    }
+    fn suffix(&self) -> Option<(&str, Option<&DnsExclusions>)> {
+        match self {
+            Self::Subdomains(base) => Some((base, None)),
+            Self::SubdomainsExcept(base, exclusions) => Some((base, Some(exclusions))),
+            _ => None,
+        }
+    }
     /// A bare gateway DNS suffix includes its apex. A leading dot or "*."
     /// selects descendants only. A resolver address is never a domain rule.
     pub fn dns_filter(list: &str) -> impl Iterator<Item = Self> + '_ {
-        list.split([';', ',', '|', '\n', '\r'])
-            .map(str::trim)
+        dns_items(list)
             .flat_map(|raw| {
                 let sub = raw.strip_prefix("*.").or_else(|| raw.strip_prefix('.'));
                 let Some(name) = normalize(sub.unwrap_or(raw))
@@ -825,7 +923,7 @@ impl Pattern {
             Self::Exact(s) => s.parse().ok().map(|ip| (ip, ip)),
             Self::Network(net) => Some((net.network(), net.broadcast())),
             Self::Range(a, b) => Some((*a, *b)),
-            Self::Subdomains(_) | Self::Network6(_) => None,
+            Self::Subdomains(_) | Self::SubdomainsExcept(..) | Self::Network6(_) => None,
         }
     }
     pub fn ip_bounds(&self) -> Option<(IpAddr, IpAddr)> {
@@ -866,11 +964,30 @@ impl Pattern {
             (Self::Exact(s), p) | (p, Self::Exact(s)) => {
                 p.matches(s).then(|| Self::Exact(s.clone()))
             }
-            (Self::Subdomains(a), Self::Subdomains(b)) if a == b || self.matches(b) => {
-                Some(other.clone())
+            _ => {
+                let (a, left) = self.suffix()?;
+                let (b, right) = other.suffix()?;
+                let (narrow, wider) = if a == b || subdomain(b, a) {
+                    (other, left)
+                } else if subdomain(a, b) {
+                    (self, right)
+                } else {
+                    return None;
+                };
+                let Some(wider) = wider else {
+                    return Some(narrow.clone());
+                };
+                let mut intersection = wider.restrict(narrow.scope())?;
+                if let Self::SubdomainsExcept(_, inner) = narrow {
+                    match &mut intersection {
+                        Self::SubdomainsExcept(_, excluded) => {
+                            Arc::make_mut(excluded).0.extend(inner.0.iter().cloned());
+                        }
+                        _ => return Some(narrow.clone()),
+                    }
+                }
+                Some(intersection)
             }
-            (Self::Subdomains(a), Self::Subdomains(_)) if other.matches(a) => Some(self.clone()),
-            _ => None,
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
@@ -903,16 +1020,15 @@ impl Pattern {
     pub fn matches(&self, host: &str) -> bool {
         let ip = match self {
             Self::Network(_) | Self::Network6(_) | Self::Range(_, _) => host.parse().ok(),
-            Self::Exact(_) | Self::Subdomains(_) => None,
+            Self::Exact(_) | Self::Subdomains(_) | Self::SubdomainsExcept(..) => None,
         };
         self.matches_with_ip(host, ip)
     }
     pub fn matches_with_ip(&self, host: &str, ip: Option<IpAddr>) -> bool {
         match self {
             Self::Exact(s) => host == s,
-            Self::Subdomains(s) => host
-                .strip_suffix(s.as_str())
-                .is_some_and(|p| p.ends_with('.')),
+            Self::Subdomains(s) => subdomain(host, s),
+            Self::SubdomainsExcept(s, excluded) => subdomain(host, s) && !excluded.matches(host),
             Self::Network(net) => matches!(ip, Some(IpAddr::V4(ip)) if net.contains(&ip)),
             Self::Network6(net) => matches!(ip, Some(IpAddr::V6(ip)) if net.contains(&ip)),
             Self::Range(a, b) => matches!(ip, Some(IpAddr::V4(ip)) if (*a..=*b).contains(&ip)),
@@ -923,35 +1039,39 @@ impl Pattern {
             return a <= d && c <= b;
         }
         match (self, other) {
-            (Self::Exact(a), Self::Exact(b)) => a == b,
-            (Self::Exact(s), Self::Subdomains(d)) | (Self::Subdomains(d), Self::Exact(s)) => {
-                s.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.'))
-            }
-            (Self::Subdomains(a), Self::Subdomains(b)) => {
+            (Self::Exact(host), p) | (p, Self::Exact(host)) => p.matches(host),
+            _ => {
+                let (Some((a, x)), Some((b, y))) = (self.suffix(), other.suffix()) else {
+                    return false;
+                };
                 a == b
-                    || a.strip_suffix(b.as_str()).is_some_and(|p| p.ends_with('.'))
-                    || b.strip_suffix(a.as_str()).is_some_and(|p| p.ends_with('.'))
+                    || (subdomain(b, a) && !x.is_some_and(|e| e.matches(&format!(".{b}"))))
+                    || (subdomain(a, b) && !y.is_some_and(|e| e.matches(&format!(".{a}"))))
             }
-            _ => false,
         }
     }
     pub fn covers(&self, other: &Self) -> bool {
         if let (Some((a, b)), Some((x, y))) = (self.ip_bounds(), other.ip_bounds()) {
             return a <= x && y <= b;
         }
-        match (self, other) {
-            (Self::Exact(a), Self::Exact(b)) => a == b,
-            (Self::Subdomains(a), Self::Exact(b)) | (Self::Subdomains(a), Self::Subdomains(b)) => {
-                a == b && matches!(other, Self::Subdomains(_))
-                    || b.strip_suffix(a.as_str()).is_some_and(|p| p.ends_with('.'))
-            }
-            _ => false,
+        if let Self::Exact(host) = other {
+            return self.matches(host);
         }
+        let (Some((a, x)), Some((b, y))) = (self.suffix(), other.suffix()) else {
+            return false;
+        };
+        (a == b || subdomain(b, a))
+            && x.is_none_or(|excluded| {
+                !excluded.matches(&format!(".{b}"))
+                    && excluded
+                        .under(b)
+                        .all(|name| y.is_some_and(|e| e.matches(name)))
+            })
     }
     pub fn specificity(&self) -> u16 {
         match self {
             Self::Exact(_) => u16::MAX,
-            Self::Subdomains(s) => s.len() as u16,
+            Self::Subdomains(s) | Self::SubdomainsExcept(s, _) => s.len() as u16,
             Self::Network(net) => net.prefix_len() as u16,
             Self::Network6(net) => net.prefix_len() as u16,
             Self::Range(_, _) => 0,
@@ -961,6 +1081,15 @@ impl Pattern {
         match self {
             Self::Exact(s) => normalized_ip(s).is_ok(),
             Self::Subdomains(s) => matches!(normalized_ip(s), Ok(None)),
+            Self::SubdomainsExcept(base, excluded) => {
+                matches!(normalized_ip(base), Ok(None))
+                    && !excluded.0.is_empty()
+                    && excluded.0.len() <= crate::wire::MAX_RESOURCES
+                    && excluded.0.iter().all(|entry| {
+                        let name = entry.strip_prefix('.').unwrap_or(entry);
+                        subdomain(name, base) && matches!(normalized_ip(name), Ok(None))
+                    })
+            }
             Self::Network(net) => net.addr() == net.network(),
             Self::Network6(net) => {
                 net.addr() == net.network() && net.addr().to_ipv4_mapped().is_none()
@@ -973,7 +1102,7 @@ impl fmt::Display for Pattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exact(s) => f.write_str(s),
-            Self::Subdomains(s) => write!(f, "*.{s}"),
+            Self::Subdomains(s) | Self::SubdomainsExcept(s, _) => write!(f, "*.{s}"),
             Self::Network(net) => net.fmt(f),
             Self::Network6(net) if net.prefix_len() == 128 => net.addr().fmt(f),
             Self::Network6(net) => net.fmt(f),
@@ -1066,6 +1195,7 @@ impl Resource {
         self.first > 0
             && self.first <= self.last
             && self.pattern.valid()
+            && (self.dns_only() || !matches!(self.pattern, Pattern::SubdomainsExcept(..)))
             && (!self.dns_only() || !self.pattern.is_ip())
     }
     pub fn allows(&self, t: &Target) -> bool {

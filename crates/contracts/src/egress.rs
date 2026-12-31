@@ -97,7 +97,7 @@ impl EgressMatcher {
             Pattern::Subdomains(s) => Self::Subdomains(s),
             Pattern::Network(n) => Self::Network(n),
             Pattern::Network6(n) => Self::Network6(n),
-            Pattern::Range(..) => return Err(Fault::InvalidTarget),
+            Pattern::Range(..) | Pattern::SubdomainsExcept(..) => return Err(Fault::InvalidTarget),
         })
     }
 

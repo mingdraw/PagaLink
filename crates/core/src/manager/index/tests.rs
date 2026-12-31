@@ -120,6 +120,39 @@ fn compare(s: &mut State, bound: Option<Uuid>, target: &Target) {
 }
 
 #[test]
+fn dns_exceptions_do_not_remove_another_sessions_candidate() {
+    let (mut state, ids) = population(2, 32);
+    let a = state.sessions[&ids[0]].status.id;
+    let b = state.sessions[&ids[1]].status.id;
+    let filtered = pagalink_contracts::DnsExclusions::parse(&["*.except.corp.test".into()])
+        .unwrap()
+        .restrict(Pattern::parse("*.corp.test").unwrap())
+        .unwrap();
+    let selector = resource(filtered, 443, Channel::GatewayDns);
+    let service = tcp("db.except.corp.test");
+    assert!(
+        Router::default()
+            .conflicts([(ids[0], &selector), (ids[1], &service)].into_iter())
+            .items
+            .is_empty()
+    );
+    install(&mut state, a, vec![selector].into());
+    install(&mut state, b, vec![service].into());
+    state.index.current = Index::new(&state.sources());
+    for (host, owners) in [
+        ("ok.corp.test", vec![ids[0]]),
+        ("db.except.corp.test", vec![ids[1]]),
+        ("other.except.corp.test", vec![]),
+    ] {
+        let target = Target::new(host, 443).unwrap();
+        compare(&mut state, None, &target);
+        let result = observe(&state, None, &target, Transport::Tcp);
+        assert_eq!(result.candidates, owners);
+        assert_eq!(result.claimed, !owners.is_empty());
+    }
+}
+
+#[test]
 fn exact_suffix_range_overlap_protocol_and_dynamic_candidates_match_scan() {
     let (mut s, ids) = population(MAX_SESSIONS, 32);
     let a = ids[0];

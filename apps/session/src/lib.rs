@@ -546,6 +546,7 @@ async fn work(
         tokio::select! {
             Some(res)=jobs.join_next()=>{
                 let mut resources=res.map_err(|_|Fault::ProcessLost)??;
+                ipc.prepare_dns_rules(&mut resources);
                 if !ipc.datagrams() {
                     resources.legacy_tcp();
                 }
@@ -565,7 +566,8 @@ async fn work(
                         choice_stale = true;
                     }
                 } else {
-                    mux.revalidate_with(&snapshot, |t, transport| tunnel.permits_resolved_ip(t, transport));
+                    mux.revalidate_with_dns(&snapshot, tunnel.dns_exclusions().as_deref(),
+                        |t, transport| tunnel.permits_resolved_ip(t, transport));
                 }
                 if refresh_requested {continue;}
                 // A normal policy refresh can also rotate the server cookie.
@@ -614,6 +616,11 @@ async fn work(
                     mux.out.send(Message::Pong)?;
                     // Sample at most once per supervisor heartbeat. This path
                     // never refreshes policy or mutates the control session.
+                    if protocol == Protocol::ATrust && current.is_some()
+                        && let Some(notice) = ipc.atrust_tcp_notice(&tunnel.take_atrust_tcp_reports())
+                    {
+                        mux.out.try_notice(notice);
+                    }
                     if protocol == Protocol::Tailscale && current.is_some() {
                         let retry = tunnel.derp_retry();
                         if retry != last_derp_retry {

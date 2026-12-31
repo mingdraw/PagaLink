@@ -3,7 +3,7 @@
 //! waiting for the next frame. The chunk API still preserves packet boundaries.
 use super::{
     AtrClient, AtrError, AtrResult, CancellationToken, IO_BATCH, MIN_CHARGE, TCP_BATCH_BYTES,
-    TCP_WINDOW, TcpFailure, TcpSink, TcpTunnel, TlsStream, Wire, io::Session, tcp_payload,
+    TCP_WINDOW, TcpFailure, TcpSink, TcpTunnel, TlsStream, io::Session, tcp_payload,
 };
 use std::{
     collections::VecDeque,
@@ -20,6 +20,37 @@ use tokio::{
     sync::Notify,
 };
 
+/// Closed-set observations of a single managed stream. Neither request
+/// contents nor addresses, gateway responses or raw errors cross this API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpEvent {
+    NodeFailed,
+    InitFailed,
+    AddressFailed,
+    AuthorizationFailed,
+    AwaitingStatus {
+        sent_empty: bool,
+    },
+    ConnectFailed,
+    Opened,
+    ShortStatus,
+    BoundStatus,
+    ReusableStatus,
+    FirstUpload,
+    EmptyReply,
+    FirstReply,
+    UploadEof,
+    LocalClosed,
+    /// The outer TLS peer sent close_notify at a clean frame boundary.
+    PeerTlsClosed,
+    PeerCloseFrame,
+    Interrupted,
+    InvalidFrame,
+}
+
+/// Runs synchronously outside the stream queue lock. Observers must not block.
+pub type TcpObserver = Arc<dyn Fn(TcpEvent) + Send + Sync>;
+
 #[derive(Default)]
 struct Queue {
     bytes: VecDeque<u8>,
@@ -29,6 +60,9 @@ struct Queue {
     offset: usize,
     charged: usize,
     terminal: Option<Result<(), ErrorKind>>,
+    received: bool,
+    received_empty: bool,
+    close_frame: bool,
     waiting: Option<Waker>,
 }
 
@@ -131,6 +165,15 @@ impl AsyncRead for TcpStreamReader {
 struct Download {
     shared: Arc<Shared>,
     result: Result<(), ErrorKind>,
+    observer: Option<TcpObserver>,
+}
+
+impl Download {
+    fn report(&self, event: TcpEvent) {
+        if let Some(observer) = &self.observer {
+            observer(event);
+        }
+    }
 }
 
 impl Drop for Download {
@@ -155,16 +198,36 @@ impl TcpSink for Download {
     }
 
     fn receive(&self, frame: &[u8]) -> AtrResult<()> {
-        let Some(data) = tcp_payload(frame)?.filter(|data| !data.is_empty()) else {
-            return Ok(());
+        let data = match tcp_payload(frame) {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(()),
+            Err(err @ AtrError::Tcp(TcpFailure::Closed)) => {
+                self.shared.queue.lock().unwrap().close_frame = true;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
         };
         let mut queue = self.shared.queue.lock().unwrap();
+        if data.is_empty() {
+            let first = !queue.received_empty;
+            queue.received_empty = true;
+            drop(queue);
+            if first {
+                self.report(TcpEvent::EmptyReply);
+            }
+            return Ok(());
+        }
+        let first = !queue.received;
+        queue.received = true;
         queue.push(data);
         if queue.charged >= TCP_WINDOW {
             self.shared.full.store(true, Ordering::Release);
         }
         let waiting = queue.waiting.take();
         drop(queue);
+        if first {
+            self.report(TcpEvent::FirstReply);
+        }
         if let Some(waker) = waiting {
             waker.wake();
         }
@@ -182,22 +245,76 @@ impl TcpTunnel {
         runtime: &tokio::runtime::Handle,
         upload: impl AsyncRead + Unpin + Send + 'static,
     ) -> AtrResult<TcpStreamReader> {
-        let stream = Self::handshake(client, host, port)?;
+        Self::connect_stream_with_ip_on(client, host, port, None, runtime, upload)
+    }
+
+    /// A resolved address must itself be managed on the same TCP port and
+    /// node group. The original host still selects the application.
+    pub fn connect_stream_with_ip_on(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        resolved: Option<std::net::Ipv4Addr>,
+        runtime: &tokio::runtime::Handle,
+        upload: impl AsyncRead + Unpin + Send + 'static,
+    ) -> AtrResult<TcpStreamReader> {
+        Self::connect_stream_observed_on(client, host, port, resolved, runtime, upload, None)
+    }
+
+    /// The handshake independently validates the application's address mode
+    /// and the group of any resolved peer before sending the first frame.
+    pub fn connect_stream_observed_on(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        resolved: Option<std::net::Ipv4Addr>,
+        runtime: &tokio::runtime::Handle,
+        upload: impl AsyncRead + Unpin + Send + 'static,
+        observer: Option<TcpObserver>,
+    ) -> AtrResult<TcpStreamReader> {
+        let mut failure = TcpEvent::NodeFailed;
+        let stream = Self::handshake(
+            client,
+            host,
+            port,
+            resolved,
+            &mut failure,
+            observer.as_ref(),
+        )
+        .inspect_err(|_| {
+            if let Some(report) = &observer {
+                report(failure);
+            }
+        })?;
         let reader = TcpStreamReader(Arc::default());
         let mut sink = Download {
             shared: reader.0.clone(),
             result: Err(ErrorKind::ConnectionAborted),
+            observer,
         };
+        sink.report(TcpEvent::Opened);
         runtime.spawn(async move {
             // Publish the download result before releasing the upload pipe.
             // Dropping the pipe may also wake a blocked writer.
             let mut upload = upload;
-            if matches!(
-                pump(stream, &sink, &mut upload).await,
-                Err(AtrError::Tcp(TcpFailure::Closed))
-            ) {
-                sink.result = Ok(());
-            }
+            let end = match pump(stream, &sink, &mut upload).await {
+                Err(AtrError::Tcp(TcpFailure::Closed)) => {
+                    sink.result = Ok(());
+                    if sink.shared.queue.lock().unwrap().close_frame {
+                        TcpEvent::PeerCloseFrame
+                    } else {
+                        // A raw transport EOF returns UnexpectedEof in
+                        // Session::try_receive. Only rustls close_notify
+                        // can produce plaintext EOF at a frame boundary.
+                        TcpEvent::PeerTlsClosed
+                    }
+                }
+                Err(AtrError::Tcp(TcpFailure::InvalidResponse)) => TcpEvent::InvalidFrame,
+                Ok(()) => TcpEvent::LocalClosed,
+                Err(_) if sink.shared.closed.is_cancelled() => TcpEvent::LocalClosed,
+                Err(_) => TcpEvent::Interrupted,
+            };
+            sink.report(end);
             // Publish the terminal state and wake any pending read.
             drop(sink);
         });
@@ -210,10 +327,11 @@ async fn pump(
     sink: &Download,
     upload: &mut (impl AsyncRead + Unpin),
 ) -> AtrResult<()> {
-    let mut io = Session::new(stream, Wire::Tcp)?;
+    let mut io = Session::tcp(stream, sink, sink.observer.clone())?;
     let stop = sink.shared.closed.cancelled();
     tokio::pin!(stop);
     let mut uploading = true;
+    let mut uploaded = false;
     // Four TLS records including the native header. The pipe is cancel-safe
     // and never waits for a full buffer before returning a short request.
     let mut output = vec![0u8; 64 * 1024];
@@ -227,6 +345,7 @@ async fn pump(
                     let n = n?;
                     if n == 0 {
                         uploading = false;
+                        sink.report(TcpEvent::UploadEof);
                         continue;
                     }
                     let [hi, lo] = (n as u16).to_be_bytes();
@@ -236,6 +355,10 @@ async fn pump(
                         // Do not append a close to a partially written record.
                         _ = &mut stop => return Ok(()),
                         result = io.send_tcp(&output[..4 + n], sink) => result?,
+                    }
+                    if !uploaded {
+                        uploaded = true;
+                        sink.report(TcpEvent::FirstUpload);
                     }
                     bytes += 4 + n;
                     frames += 1;
@@ -263,5 +386,5 @@ async fn pump(
         }
         tokio::task::yield_now().await;
     }
-    io.send(&[1, 1, 0, 0]).await
+    io.close_tcp().await
 }

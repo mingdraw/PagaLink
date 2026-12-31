@@ -88,7 +88,7 @@ impl Index {
                         Pattern::Exact(host) => {
                             *exact.entry(host.as_str().into()).or_default() |= bit
                         }
-                        Pattern::Subdomains(host) => {
+                        Pattern::Subdomains(host) | Pattern::SubdomainsExcept(host, _) => {
                             *suffix.entry(host.as_str().into()).or_default() |= bit
                         }
                         _ => return None, // Unrepresentable pattern: use the full scan.

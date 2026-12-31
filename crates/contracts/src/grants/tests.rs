@@ -54,6 +54,84 @@ fn queries(count: usize) -> Vec<Target> {
 }
 
 #[test]
+fn all_domains_can_be_excluded_but_never_implicitly_claimed() {
+    let excluded = crate::DnsExclusions::parse(&["x.corp.test; *".into()]).unwrap();
+    assert!(
+        excluded
+            .restrict(Pattern::parse("a.corp.test").unwrap())
+            .is_none()
+    );
+    assert!(
+        excluded
+            .restrict(Pattern::parse("*.corp.test").unwrap())
+            .is_none()
+    );
+    assert_eq!(Pattern::dns_filter("*").count(), 0);
+}
+
+#[test]
+fn filtered_suffixes_are_scoped_in_both_lookup_paths() {
+    let holes =
+        crate::DnsExclusions::parse(&["blocked.corp.test,*.only.corp.test".into()]).unwrap();
+    let wildcard = Pattern::parse("*.corp.test").unwrap();
+    let filtered = holes.restrict(wildcard.clone()).unwrap();
+    assert!(filtered.valid());
+    assert!(wildcard.covers(&filtered) && !filtered.covers(&wildcard));
+    assert_eq!(filtered.scope(), wildcard);
+    assert!(
+        holes
+            .restrict(Pattern::parse("*.blocked.corp.test").unwrap())
+            .is_none()
+    );
+    let other = crate::DnsExclusions::parse(&["*.other.corp.test".into()])
+        .unwrap()
+        .restrict(wildcard.clone())
+        .unwrap();
+    let shared = filtered.intersection(&other).unwrap();
+    assert_eq!(other.intersection(&filtered).unwrap(), shared);
+    assert!(filtered.covers(&shared) && other.covers(&shared));
+    assert!(shared.matches("db.corp.test"));
+    assert!(!shared.matches("db.other.corp.test") && !shared.matches("blocked.corp.test"));
+    assert!(!filtered.overlaps(&Pattern::parse("*.only.corp.test").unwrap()));
+    assert!(
+        filtered
+            .intersection(&Pattern::parse("blocked.corp.test").unwrap())
+            .is_none()
+    );
+    for count in [0, 512] {
+        let mut rules = policy(count);
+        rules.push(Resource {
+            channel: Channel::GatewayDns,
+            ..rule(filtered.clone(), 1, u16::MAX)
+        });
+        let grants: Grants = rules.into();
+        for (name, accepted) in [
+            ("a.b.corp.test", true),
+            ("corp.test", false),
+            ("badcorp.test", false),
+            ("only.corp.test", true),
+            ("one.only.corp.test", false),
+            ("blocked.corp.test", false),
+            ("x.blocked.corp.test", false),
+            ("notblocked.corp.test", true),
+        ] {
+            let target = Target::new(name, 443).unwrap();
+            assert_eq!(grants.allows(&target), accepted, "{name}");
+            assert_eq!(
+                grants.allows_for(&target, crate::Transport::Udp),
+                accepted,
+                "{name}"
+            );
+            assert_eq!(
+                GrantLookup::new(&target).managed_name(&grants),
+                accepted,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn managed_name_distinguishes_private_dns_from_port_authorization() {
     for count in [2, 512] {
         let grants: Grants = policy(count).into();

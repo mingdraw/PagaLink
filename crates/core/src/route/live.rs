@@ -22,14 +22,14 @@ impl Conflict {
     pub fn same_scope(&self, rule: &Rule) -> bool {
         rule.kind == (RuleKind::Preferred { last: self.last })
             && rule.port == Some(self.first)
-            && rule.pattern == self.pattern
+            && rule.pattern == self.pattern.scope()
     }
 
     pub fn preference(&self, profile: Uuid) -> Rule {
         Rule {
             id: Uuid::new_v4(),
             profile,
-            pattern: self.pattern.clone(),
+            pattern: self.pattern.scope(),
             port: Some(self.first),
             kind: RuleKind::Preferred { last: self.last },
         }
@@ -57,7 +57,8 @@ impl Bounds {
         if let Some((a, b)) = p.ip_bounds() {
             return Self::Ip(a, b);
         }
-        let (Pattern::Exact(s) | Pattern::Subdomains(s)) = p else {
+        let (Pattern::Exact(s) | Pattern::Subdomains(s) | Pattern::SubdomainsExcept(s, _)) = p
+        else {
             unreachable!()
         };
         let mut start = String::with_capacity(s.len() + 1);
@@ -65,7 +66,7 @@ impl Bounds {
             start.push_str(label);
             start.push('.');
         }
-        let end = matches!(p, Pattern::Subdomains(_)).then(|| format!("{start}~"));
+        let end = (!matches!(p, Pattern::Exact(_))).then(|| format!("{start}~"));
         Self::Name(start, end)
     }
 
@@ -151,7 +152,12 @@ impl Router {
         // Repeated grants and overlapping routes from the same gateway must
         // not consume the cross-VPN comparison budget.
         sorted.dedup_by(|a, b| {
-            if a.0 == b.0 && a.1 == b.1 && a.2.first == b.2.first && a.2.last == b.2.last {
+            if a.0 == b.0
+                && a.1 == b.1
+                && a.2.first == b.2.first
+                && a.2.last == b.2.last
+                && (matches!(a.0, Bounds::Ip(..)) || a.2.pattern == b.2.pattern)
+            {
                 b.3 |= a.3;
                 true
             } else {

@@ -98,8 +98,11 @@ impl Index {
         for (i, rule) in rules.iter().enumerate() {
             if let Some((start, end)) = rule.pattern.ip_bounds() {
                 index.ranges.push((start, end, i));
-            } else if let Pattern::Exact(name) | Pattern::Subdomains(name) = &rule.pattern {
-                index.suffixes |= matches!(rule.pattern, Pattern::Subdomains(_));
+            } else if let Pattern::Exact(name)
+            | Pattern::Subdomains(name)
+            | Pattern::SubdomainsExcept(name, _) = &rule.pattern
+            {
+                index.suffixes |= !matches!(rule.pattern, Pattern::Exact(_));
                 index.names.entry(name.as_str().into()).or_default().push(i);
             }
         }

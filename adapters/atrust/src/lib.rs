@@ -1,5 +1,6 @@
 //! Only use managed TCP/UDP services and explicitly granted DNS inside this session.
 #![forbid(unsafe_code)]
+mod diagnostics;
 mod dns;
 mod returning;
 use async_trait::async_trait;
@@ -18,10 +19,12 @@ struct Session {
     login_path: LoginPath,
     auth: AuthConfig,
     state: Arc<Mutex<Authorized>>,
+    reports: Arc<Mutex<diagnostics::Reports>>,
 }
 struct Authorized {
     client: AtrClient,
     grants: Grants,
+    excluded: Arc<DnsExclusions>,
     selectors: Vec<Resource>,
     cache: dns::ScopedCache,
     revision: u64,
@@ -489,9 +492,11 @@ impl Adapter for ATrust {
                             returning: Arc::new(returning),
                             login_path,
                             auth: config,
+                            reports: Arc::default(),
                             state: Arc::new(Mutex::new(Authorized {
                                 client,
                                 grants: first.into(),
+                                excluded: Arc::default(),
                                 selectors: vec![],
                                 cache: dns::ScopedCache::new(id),
                                 revision: 0,
@@ -594,6 +599,9 @@ fn decode_session(
 
 #[async_trait]
 impl Tunnel for Session {
+    fn take_atrust_tcp_reports(&self) -> Vec<ATrustTcpReport> {
+        self.reports.lock().unwrap().drain()
+    }
     fn login_path(&self) -> Option<LoginPath> {
         Some(self.login_path)
     }
@@ -607,6 +615,9 @@ impl Tunnel for Session {
         }
         self.state.lock().unwrap().selectors = routes;
         Ok(())
+    }
+    fn dns_exclusions(&self) -> Option<Arc<DnsExclusions>> {
+        Some(self.state.lock().unwrap().excluded.clone())
     }
     fn saved_session(&self) -> Option<Secret> {
         let guard = self.state.lock().unwrap();
@@ -625,7 +636,7 @@ impl Tunnel for Session {
                     grants,
                     ..
                 } = &mut *state;
-                dns::selectors(client, selectors, grants.edit())?;
+                state.excluded = dns::selectors(client, selectors, grants.edit())?;
                 state.revision = 1;
                 state.cache.replace(1);
                 return Ok(state.grants.clone());
@@ -669,7 +680,7 @@ impl Tunnel for Session {
             if guard.client.session().is_none() {
                 return Err(Fault::Cancelled);
             }
-            dns::selectors(&next, &guard.selectors, &mut grants)?;
+            guard.excluded = dns::selectors(&next, &guard.selectors, &mut grants)?;
             guard.client = next;
             guard.grants = grants.into();
             guard.revision += 1;
@@ -682,18 +693,19 @@ impl Tunnel for Session {
         self.dial(target, None).await
     }
     async fn dial_udp(&self, target: Target) -> Result<Udp> {
-        let (client, grants, cache, revision) = {
+        let (client, grants, excluded, cache, revision) = {
             let mut state = self.state.lock().unwrap();
             let rev = state.revision;
             (
                 state.client.clone(),
                 state.grants.clone(),
+                state.excluded.clone(),
                 state.cache.for_dial(rev, None),
                 rev,
             )
         };
         let (ip, required) =
-            dns::udp_destination(&client, &grants, &cache, revision, target).await?;
+            dns::udp_destination(&client, &grants, &excluded, &cache, revision, target).await?;
         let current = || self.state.lock().unwrap().grants.same_instance(&grants);
         if !current() {
             return Err(Fault::Stale);
@@ -788,36 +800,77 @@ impl Tunnel for Session {
 
 impl Session {
     async fn dial(&self, target: Target, reviews: Option<atr::NodeReviews>) -> Result<Tcp> {
-        let (mut client, grants, cache, revision) = {
+        let (mut client, grants, excluded, cache, revision) = {
             let mut state = self.state.lock().unwrap();
             let revision = state.revision;
             (
                 state.client.clone(),
                 state.grants.clone(),
+                state.excluded.clone(),
                 state.cache.for_dial(revision, reviews.as_ref()),
                 revision,
             )
         };
         client.node_reviews = reviews;
-        let (target, required) =
-            dns::destination(&client, &grants, &cache, revision, target).await?;
+        let started = std::time::Instant::now();
+        let domain = target.host.parse::<std::net::Ipv4Addr>().is_err();
+        let dns::TcpDestination {
+            service,
+            named,
+            resolved,
+            path,
+            required,
+        } = dns::destination(&client, &grants, &excluded, &cache, revision, target)
+            .await
+            .inspect_err(|_| {
+                if domain {
+                    diagnostics::Trace::new(&self.reports, started, ATrustTcpPath::Unselected)
+                        .selection_failed();
+                }
+            })?;
         if !self.state.lock().unwrap().grants.same_instance(&grants) {
             return Err(Fault::Stale);
         }
-        // destination() requires a native TCP grant for the final target.
-        // The SDK itself selects the app and verifies its published node group
-        // before connecting. Keep that lookup on the blocking worker, once.
+        // Select one destination before the handshake. A node refusal or a
+        // failure after opening the stream never retries with another address.
+        let trace = path.map(|path| diagnostics::Trace::new(&self.reports, started, path));
         let runtime = tokio::runtime::Handle::current();
         let (writer, upload) = tokio_util::io::simplex::new(4 * CHUNK);
         let reader = blocking(move || {
-            atr::TcpTunnel::connect_stream_on(&client, &target.host, target.port, &runtime, upload)
-                .map_err(classify)
+            atr::TcpTunnel::connect_stream_observed_on(
+                &client,
+                &service.host,
+                service.port,
+                resolved,
+                &runtime,
+                upload,
+                trace.map(diagnostics::Trace::observer),
+            )
+            .map_err(classify)
         })
         .await?;
         if !self.state.lock().unwrap().grants.same_instance(&grants) {
             return Err(Fault::Stale);
         }
-        Ok(Tcp::new(tokio::io::join(reader, writer), required).drain_on_read_error())
+        let literal = named.is_none() && required.is_empty();
+        let socket = Tcp::new(tokio::io::join(reader, writer), required).drain_on_read_error();
+        if literal {
+            return Ok(socket);
+        }
+        let state = Arc::downgrade(&self.state);
+        Ok(socket.with_revalidation(move |original, required| {
+            state.upgrade().is_some_and(|state| {
+                let current = state.lock().unwrap();
+                dns::permits_tcp(
+                    &current.client,
+                    &current.grants,
+                    &current.excluded,
+                    named.as_ref(),
+                    original,
+                    required,
+                )
+            })
+        }))
     }
 }
 
@@ -985,6 +1038,207 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_dns_exclusions_restrict_gateway_manual_and_cached_targets() {
+        let mut client = AtrClient::new(ClientConfig {
+            server_host: "vpn.example".into(),
+            server_port: 443,
+            auto_detect_interface: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let payload = serde_json::json!({"data":{
+            "appList":{"data":{"appInfo":[{"apps":[{"id":"svc","nodeGroupId":"n","addressList":[
+                {"protocol":"udp","port":"53","host":"10.0.0.53"},
+                {"protocol":"all","port":"22-443","host":"10.0.0.9"},
+                {"protocol":"all","port":"22","host":"native.corp.test"},
+                {"protocol":"tcp","port":"443","host":"*.app.test"}
+            ]}]}],"config":{"nodeGroupConf":{"majorNodeGroup":{"id":"n"},"nodeGroupList":[
+                {"id":"n","addressInfo":[{"type":"wan","address":"vpn.example"}]}
+            ]}}}},
+            "sdpPolicy":{"data":{"clientOption":{"dnsOptionV2":{
+                "enable":1,"firstDNS":"10.0.0.53","autoGenerateTunnelApp":{
+                    "enable":1,"dnsFilterConf":{"enable":1,
+                        "whiteList":["*.CORP.Test.","*.skip.corp.test","api.blocked.corp.test"],
+                        "blackList":["*.skip.corp.test", "blocked.corp.test;native.corp.test", "x.manual.test"]
+                    }
+                }
+            }}}}
+        }});
+        let mut snapshot =
+            parse_snapshot(&serde_json::to_vec(&payload).unwrap(), "vpn.example").unwrap();
+        snapshot
+            .dns_resource
+            .insert("blocked.corp.test".into(), "10.0.0.9".parse().unwrap());
+        let mut grants = resources(&snapshot).unwrap();
+        client.set_resource(snapshot);
+        let manual = ["blocked.corp.test", "*.manual.test"].map(|name| Resource {
+            pattern: Pattern::parse(name).unwrap(),
+            first: 1,
+            last: u16::MAX,
+            channel: Channel::ManualDns,
+        });
+        let excluded = dns::selectors(&client, &manual, &mut grants).unwrap();
+        let grants: Grants = grants.into();
+        for (name, allowed) in [
+            ("db.corp.test", true),
+            ("a.b.corp.test", true),
+            ("corp.test", false),
+            ("nocorp.test", false),
+            ("skip.corp.test", true),
+            ("db.skip.corp.test", false),
+            ("blocked.corp.test", false),
+            ("api.blocked.corp.test", false),
+            ("x.manual.test", false),
+            ("y.manual.test", true),
+            ("native.corp.test", false),
+            ("db.app.test", true),
+            ("app.test", false),
+        ] {
+            let t = Target::new(name, 443).unwrap();
+            assert_eq!(grants.allows(&t), allowed, "{name}");
+        }
+        let native = Target::new("native.corp.test", 22).unwrap();
+        let cache = dns_cache();
+        assert!(grants.allows(&native));
+        let destination = dns::destination(&client, &grants, &excluded, &cache, 0, native.clone())
+            .await
+            .unwrap();
+        assert!(destination.required.is_empty());
+        assert_eq!(destination.service, native);
+        assert!(destination.named.is_some());
+        let t = Target::new("blocked.corp.test", 443).unwrap();
+        assert!(matches!(
+            dns::destination(&client, &grants, &excluded, &cache, 0, t).await,
+            Err(Fault::AccessDenied)
+        ));
+        let answer = pagalink_transport::dns::Answer {
+            addresses: vec!["10.0.0.9".parse().unwrap()],
+            cnames: vec![native.host],
+            ttl: std::time::Duration::from_secs(30),
+        };
+        // The alias also has a native app on this port. Neither a cached
+        // answer nor an independent app authorizes DNS via that alias.
+        let db = Target::new("db.corp.test", 22).unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .insert(0, &db, answer, |t| grants.allows(t))
+            .unwrap();
+        assert!(matches!(
+            dns::destination(&client, &grants, &excluded, &cache, 0, db.clone()).await,
+            Err(Fault::AccessDenied)
+        ));
+        assert!(matches!(
+            dns::udp_destination(&client, &grants, &excluded, &cache, 0, db).await,
+            Err(Fault::AccessDenied)
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_tcp_ignores_cached_dns_and_dns_only_dials_still_check_each_alias_and_port() {
+        let mut client = AtrClient::new(ClientConfig {
+            server_host: "vpn.example".into(),
+            server_port: 443,
+            auto_detect_interface: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let body = serde_json::json!({"data":{"appList":{"data":{
+            "appInfo":[{"apps":[
+                {"id":"named","nodeGroupId":"a","addressList":[
+                    {"protocol":"all","port":"443","host":"*.corp.test"},
+                    {"protocol":"tcp","port":"80-443","host":"alias.site.test"},
+                    {"protocol":"udp","port":"53","host":"10.0.0.53"},
+                    {"protocol":"tcp","port":"443","host":"10.0.0.8"},
+                    {"protocol":"tcp","port":"80","host":"10.0.0.9"}
+                ]},
+                {"id":"other","nodeGroupId":"b","addressList":[
+                    {"protocol":"tcp","port":"443","host":"10.0.0.7"}
+                ]}
+            ]}],
+            "config":{"nodeGroupConf":{"majorNodeGroup":{"id":"a"},"nodeGroupList":[
+                {"id":"a","addressInfo":[{"type":"wan","address":"vpn.example"}]},
+                {"id":"b","addressInfo":[{"type":"wan","address":"other.example"}]}
+            ]}}
+        }}}});
+        let mut snapshot =
+            parse_snapshot(&serde_json::to_vec(&body).unwrap(), "vpn.example").unwrap();
+        snapshot.dns_server = Some("10.0.0.53".into());
+        snapshot.dns_filters = vec!["*.corp.test".into()];
+        let mut rules = resources(&snapshot).unwrap();
+        client.set_resource(snapshot);
+        let excluded = dns::selectors(&client, &[], &mut rules).unwrap();
+        let mut grants: Grants = rules.into();
+        let name = Target::new("login.corp.test", 443).unwrap();
+        let alias = Target::new("alias.site.test", 443).unwrap();
+        let cache = dns_cache();
+        let answer = pagalink_transport::dns::Answer {
+            addresses: [7, 9, 8]
+                .map(|n| std::net::Ipv4Addr::new(10, 0, 0, n))
+                .to_vec(),
+            cnames: vec![alias.host.clone()],
+            ttl: std::time::Duration::from_secs(30),
+        };
+        cache
+            .lock()
+            .unwrap()
+            .insert(0, &name, answer, |t| grants.allows(t))
+            .unwrap();
+        // The DNS result is already cached. The wildcard application on
+        // 443 still takes the name, without inheriting the cached CNAME.
+        let native = dns::destination(&client, &grants, &excluded, &cache, 0, name.clone())
+            .await
+            .unwrap();
+        assert_eq!(native.service, name);
+        assert!(native.required.is_empty());
+        assert_eq!(native.named.unwrap().app_id, "named");
+        // The same name on port 80 is DNS-only. A native alias grant on
+        // that port does not authorize its use in another service's chain.
+        let name = Target::new(&name.host, 80).unwrap();
+        let alias = Target::new(&alias.host, 80).unwrap();
+        let dial = async |grants: &Grants| {
+            dns::destination(&client, grants, &excluded, &cache, 0, name.clone()).await
+        };
+        assert!(matches!(dial(&grants).await, Err(Fault::AccessDenied)));
+        let original = grants.clone();
+        grants.edit().push(Resource {
+            pattern: Pattern::parse(&alias.host).unwrap(),
+            first: 80,
+            last: 80,
+            channel: Channel::GatewayDns,
+        });
+        let connected = dial(&grants).await.unwrap();
+        assert_eq!(connected.service, Target::new("10.0.0.9", 80).unwrap());
+        assert!(connected.named.is_none());
+        assert_eq!(
+            connected.required,
+            [alias, Target::new("10.0.0.9", 80).unwrap()]
+        );
+        let valid = |grants: &Grants| {
+            dns::permits_tcp(
+                &client,
+                grants,
+                &excluded,
+                connected.named.as_ref(),
+                &name,
+                &connected.required,
+            )
+        };
+        assert!(valid(&grants));
+        assert!(!valid(&original));
+        grants.edit().push(Resource {
+            pattern: Pattern::parse(&name.host).unwrap(),
+            first: 80,
+            last: 80,
+            channel: Channel::NativeTcp,
+        });
+        assert!(
+            !valid(&grants),
+            "a new domain tunnel supersedes the DNS-only route"
+        );
+    }
+
+    #[tokio::test]
     async fn gateway_dns_is_automatic_scoped_and_replaced_on_refresh() {
         let cache = dns_cache();
         let mut client = AtrClient::new(ClientConfig {
@@ -1040,10 +1294,12 @@ mod tests {
             assert!(!allowed(&grants, name));
         }
         assert_eq!(grants.iter().filter(|r| r.dns_only()).count(), 4);
+        let excluded = DnsExclusions::default();
         assert!(
             dns::udp_destination(
                 &client,
                 &grants,
+                &excluded,
                 &cache,
                 0,
                 Target::new("10.0.0.53", 53).unwrap()
@@ -1055,6 +1311,7 @@ mod tests {
             dns::udp_destination(
                 &client,
                 &grants,
+                &excluded,
                 &cache,
                 0,
                 Target::new("static.test", 443).unwrap()
@@ -1062,20 +1319,22 @@ mod tests {
             .await,
             Err(Fault::AccessDenied)
         ));
-        let (ip, _) = dns::destination(
+        let destination = dns::destination(
             &client,
             &grants,
+            &excluded,
             &cache,
             0,
             Target::new("static.test", 443).unwrap(),
         )
         .await
         .unwrap();
-        assert_eq!(ip.host, "10.0.0.9");
+        assert_eq!(destination.service.host, "10.0.0.9");
         assert!(matches!(
             dns::destination(
                 &client,
                 &grants,
+                &excluded,
                 &cache,
                 0,
                 Target::new("static.test", 22).unwrap()
@@ -1129,20 +1388,22 @@ mod tests {
             .dns_resource
             .insert("other.corp.test".into(), "10.0.0.8".parse().unwrap());
         client.set_resource(snapshot);
-        dns::selectors(&client, &selectors, &mut grants).unwrap();
+        let excluded = dns::selectors(&client, &selectors, &mut grants).unwrap();
         assert!(grants.iter().any(Resource::dns_only));
         let grants: Grants = grants.into();
-        let (dst, required) = dns::destination(
+        let destination = dns::destination(
             &client,
             &grants,
+            &excluded,
             &cache,
             0,
             Target::new("db.corp.test", 443).unwrap(),
         )
         .await
         .unwrap();
-        assert_eq!(dst.host, "10.0.0.9");
-        assert_eq!(required, [dst]);
+        assert_eq!(destination.service.host, "10.0.0.9");
+        assert_eq!(destination.required, [destination.service]);
+        assert!(destination.named.is_none());
         for (host, port) in [
             ("db.corp.test", 22),
             ("other.corp.test", 443),
@@ -1152,6 +1413,7 @@ mod tests {
                 dns::destination(
                     &client,
                     &grants,
+                    &excluded,
                     &cache,
                     0,
                     Target::new(host, port).unwrap()
@@ -1160,16 +1422,18 @@ mod tests {
                 Err(Fault::AccessDenied)
             ));
         }
-        let (dst, required) = dns::destination(
+        let destination = dns::destination(
             &client,
             &grants,
+            &excluded,
             &cache,
             0,
             Target::new("native.test", 443).unwrap(),
         )
         .await
         .unwrap();
-        assert!(required.is_empty());
-        assert_eq!(dst.host, "native.test");
+        assert!(destination.required.is_empty());
+        assert_eq!(destination.service.host, "native.test");
+        assert_eq!(destination.named.unwrap().app_id, "svc");
     }
 }

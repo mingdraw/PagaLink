@@ -1,7 +1,13 @@
 //! Daily, local-only support logs. Only write values from the closed set of
 //! session counters, states and sanitized faults. Never capture subprocess IO.
 use super::{ProfileStatus, View};
-use pagalink_contracts::{Fault, Profile, Protocol, Transport, Uuid, wire::ChallengeKind};
+use pagalink_contracts::{
+    Fault, Profile, Protocol, Transport, Uuid,
+    wire::{
+        ATrustTcpClose, ATrustTcpPath, ATrustTcpReply, ATrustTcpReport, ATrustTcpState,
+        ChallengeKind,
+    },
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -217,6 +223,79 @@ fn fault(error: Option<impl std::fmt::Display>) -> String {
     error.map(|err| format!("  错误={err}")).unwrap_or_default()
 }
 
+fn atrust_tcp(report: &ATrustTcpReport) -> String {
+    use ATrustTcpState::*;
+    let path = match report.path {
+        ATrustTcpPath::Unselected => "未拨号",
+        ATrustTcpPath::NativeName => "原生域名 ATYP=03 地址伪装=默认",
+        ATrustTcpPath::FakeIpName => "原生域名 ATYP=03 地址伪装=开启",
+        ATrustTcpPath::NativeStatic => "原生应用 静态 DNS → IPv4 ATYP=01 地址伪装=关闭",
+        ATrustTcpPath::NativeDns => "原生应用 隧道 DNS → IPv4 ATYP=01 地址伪装=关闭",
+        ATrustTcpPath::TunnelDns => "隧道 DNS → IPv4 ATYP=01",
+        ATrustTcpPath::StaticDns => "静态 DNS → IPv4 ATYP=01",
+    };
+    let state = match report.state {
+        SelectionFailed => "解析或授权失败",
+        NodeFailed => "节点连接失败",
+        InitFailed => "初始化失败",
+        AddressFailed => "目标帧发送失败",
+        AuthorizationFailed => "节点授权回执失败",
+        ConnectFailed => "目标建连失败",
+        Connected => "已建连",
+        LocalClosed => "本地关闭",
+        PeerClosed => "对端关闭",
+        Interrupted => "通道中断",
+        InvalidFrame => "帧异常",
+    };
+    let mut line = format!(
+        "aTrust TCP #{}  {path}  {state}  耗时={}ms",
+        report.sequence, report.elapsed_ms
+    );
+    if let Some(opened) = report.opened_ms {
+        let status = match report.reply {
+            None => "待判定",
+            Some(ATrustTcpReply::Short) => "短回执",
+            Some(ATrustTcpReply::Bound) => "完整回执",
+            Some(ATrustTcpReply::Reusable) => "完整回执带复用标志",
+        };
+        let up = if report.uploaded { "已发送" } else { "无" };
+        let reply = report
+            .first_reply_ms
+            .map_or_else(|| "未收到".to_owned(), |n| format!("{n}ms"));
+        line.push_str(&format!(
+            "  建连={opened}ms  回执={status}  上行={up}  首个业务回包={reply}"
+        ));
+        if report.upload_eof {
+            line.push_str("  本地上行已结束");
+        }
+    }
+    if let Some(frames) = report.frames {
+        let outgoing = if frames.sent_empty {
+            "已发送"
+        } else {
+            "未发送"
+        };
+        let wait = report
+            .opened_ms
+            .unwrap_or(report.elapsed_ms)
+            .saturating_sub(frames.status_wait_started_ms);
+        line.push_str(&format!("  等待建连回执={wait}ms  建连前空帧={outgoing}"));
+        if let Some(ms) = frames.first_upload_ms {
+            line.push_str(&format!("  首次业务上行={ms}ms"));
+        }
+        if frames.received_empty {
+            line.push_str("  收到下行空帧");
+        }
+        if let Some(close) = frames.peer_close {
+            line.push_str(match close {
+                ATrustTcpClose::Frame => "  收到隧道关闭帧",
+                ATrustTcpClose::TlsNotify => "  收到外层 TLS 关闭通知",
+            });
+        }
+    }
+    line
+}
+
 fn tunnel(status: pagalink_tun::Status) -> &'static str {
     use pagalink_tun::Status::*;
     match status {
@@ -386,6 +465,17 @@ impl Journal {
             {
                 record(retry.to_string());
             }
+            if profile.protocol == Protocol::ATrust
+                && let Some(reports) = s.atrust_tcp.as_deref()
+                && before
+                    .filter(|p| p.id == s.id)
+                    .and_then(|p| p.atrust_tcp.as_deref())
+                    != Some(reports)
+            {
+                for report in reports {
+                    record(atrust_tcp(report));
+                }
+            }
             // A burst of connections with the same result creates only one
             // entry. No host, address, target hash or request body is logged.
             if let Some(tcp) = s.last_tcp
@@ -527,6 +617,81 @@ mod tests {
             !fs::read_to_string(day_file(&view, b, at))
                 .unwrap()
                 .contains("DERP")
+        );
+    }
+
+    #[test]
+    fn atrust_tcp_logs_only_the_changed_session_batch_without_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut view, a, b) = fixture(dir.path());
+        let at = 1_735_689_600;
+        let mut journal = Journal::default();
+        let mut status = ready_status(a, 1, vec![]);
+        let event = ATrustTcpReport {
+            sequence: 1,
+            path: ATrustTcpPath::NativeName,
+            state: ATrustTcpState::PeerClosed,
+            elapsed_ms: 94,
+            opened_ms: Some(43),
+            reply: Some(ATrustTcpReply::Short),
+            first_reply_ms: None,
+            uploaded: true,
+            upload_eof: false,
+            frames: None,
+        };
+        status.atrust_tcp = Some(Arc::from([
+            event,
+            ATrustTcpReport {
+                sequence: 2,
+                path: ATrustTcpPath::TunnelDns,
+                state: ATrustTcpState::LocalClosed,
+                reply: Some(ATrustTcpReply::Bound),
+                first_reply_ms: Some(80),
+                upload_eof: true,
+                frames: Some(pagalink_contracts::wire::ATrustTcpFrames {
+                    status_wait_started_ms: 32,
+                    sent_empty: true,
+                    received_empty: false,
+                    first_upload_ms: Some(50),
+                    peer_close: None,
+                }),
+                ..event
+            },
+            ATrustTcpReport {
+                sequence: 3,
+                path: ATrustTcpPath::FakeIpName,
+                reply: Some(ATrustTcpReply::Reusable),
+                frames: Some(pagalink_contracts::wire::ATrustTcpFrames {
+                    status_wait_started_ms: 20,
+                    sent_empty: false,
+                    received_empty: true,
+                    first_upload_ms: Some(47),
+                    peer_close: Some(ATrustTcpClose::Frame),
+                }),
+                ..event
+            },
+        ]));
+        view.sessions.insert(a, status);
+        view.sessions.insert(b, ready_status(b, 1, vec![]));
+        assert!(!journal.update(&View::default(), &view, at));
+        assert!(!journal.update(&view, &view, at + 1));
+        let log = fs::read_to_string(day_file(&view, a, at)).unwrap();
+        assert_eq!(log.matches("aTrust TCP #").count(), 3);
+        assert!(log.contains("原生域名 ATYP=03 地址伪装=开启  对端关闭"));
+        assert!(log.contains("回执=完整回执带复用标志"));
+        assert!(log.contains("原生域名 ATYP=03 地址伪装=默认  对端关闭"));
+        assert!(log.contains("上行=已发送  首个业务回包=未收到"));
+        assert!(log.contains("隧道 DNS → IPv4 ATYP=01  本地关闭"));
+        assert!(log.contains("首个业务回包=80ms  本地上行已结束"));
+        assert_eq!(log.matches("建连前空帧=").count(), 2);
+        assert!(log.contains("等待建连回执=11ms  建连前空帧=已发送  首次业务上行=50ms"));
+        assert!(log.contains("建连前空帧=未发送  首次业务上行=47ms  收到下行空帧  收到隧道关闭帧"));
+        assert!(!log.contains("外层 TLS 关闭通知"));
+        assert!(!log.contains("internal.example") && !log.contains("private-"));
+        assert!(
+            !fs::read_to_string(day_file(&view, b, at))
+                .unwrap()
+                .contains("aTrust TCP #")
         );
     }
 

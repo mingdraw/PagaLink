@@ -31,6 +31,11 @@ const MAX_SESSIONS: usize = 16;
 
 fn approved_manual(r: &Resource, manual: &HashSet<&Resource>) -> bool {
     match r.channel {
+        Channel::ManualDns if matches!(r.pattern, Pattern::SubdomainsExcept(..)) => manual
+            .contains(&Resource {
+                pattern: r.pattern.scope(),
+                ..r.clone()
+            }),
         Channel::Manual | Channel::ManualDns => manual.contains(r),
         Channel::ManualTcp => manual.contains(&Resource {
             channel: Channel::Manual,
@@ -170,6 +175,8 @@ pub struct ProfileStatus {
     pub last_grants: usize,
     pub opened: u64,
     pub last_tcp: Option<PathAttempt>,
+    /// Last heartbeat's bounded, address-free aTrust observations.
+    pub atrust_tcp: Option<Arc<[ATrustTcpReport]>>,
     pub derp_retry: Option<DerpRetry>,
     /// Last idle check (Unix seconds, outcome), separate from business traffic.
     pub idle_check: Option<(u64, Result<()>)>,
@@ -213,6 +220,7 @@ impl ProfileStatus {
             last_grants: 0,
             opened: 0,
             last_tcp: None,
+            atrust_tcp: None,
             derp_retry: None,
             idle_check: None,
             idle_schedule: None,
@@ -306,6 +314,7 @@ impl Slot {
         self.status = self.read(None);
         self.path_history = PathHistory::default();
         self.status.last_tcp = None;
+        self.status.atrust_tcp = None;
         self.status.derp_retry = None;
         self.refresh_epoch = 0;
         self.refresh_after_login = false;
@@ -2265,6 +2274,20 @@ impl Engine {
                     let msg = match msg {
                         Message::Notice(notice) => match notice.decode() {
                             Ok(Some(Diagnostic::DerpRetry(retry))) => Message::DerpRetry(retry),
+                            Ok(Some(Diagnostic::ATrustTcp(reports))) => {
+                                if cfg.protocol != Protocol::ATrust || !*ready {
+                                    break Err(Fault::Protocol);
+                                }
+                                let batch = Arc::from(reports);
+                                if self.scoped(id, |slot| {
+                                    slot.status.atrust_tcp = Some(batch);
+                                    Ok(())
+                                }).is_ok() {
+                                    self.notify_change();
+                                }
+                                // Diagnostics never stand in for a Pong.
+                                continue;
+                            }
                             // Unknown diagnostics cannot count as a heartbeat.
                             Ok(None) => continue,
                             Err(error) => break Err(error),

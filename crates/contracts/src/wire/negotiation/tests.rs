@@ -1103,6 +1103,66 @@ fn one_flow_egress_requires_both_ipc32_clash_offers() {
 }
 
 #[tokio::test]
+async fn dns_exceptions_are_never_widened_for_an_older_or_unaware_host() {
+    use crate::{Channel, DnsExclusions, Pattern};
+    let ipc = |peer| IpcOffer::ATRUST.negotiate(peer).unwrap().session(session());
+    let excluded = DnsExclusions::parse(&["*.public.corp.test".into()]).unwrap();
+    let resources: Grants = ["*.corp.test", "service.other.test"]
+        .into_iter()
+        .map(|name| Resource {
+            pattern: excluded.restrict(Pattern::parse(name).unwrap()).unwrap(),
+            first: 1,
+            last: 65535,
+            channel: Channel::GatewayDns,
+        })
+        .collect();
+    let publish = |resources| {
+        Message::Publish(
+            Snapshot {
+                revision: 1,
+                refresh_epoch: 0,
+                resources,
+            },
+            None,
+            None,
+        )
+    };
+    let current = ipc(IpcOffer::ATRUST);
+    let mut buf = Vec::new();
+    current
+        .frame(publish(resources.clone()))
+        .unwrap()
+        .write(&mut buf)
+        .await
+        .unwrap();
+    let Message::Publish(snapshot, ..) = current.read(&mut buf.as_slice()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(snapshot.resources, resources);
+    assert!(snapshot.allows(&Target::new("db.corp.test", 443).unwrap()));
+    assert!(!snapshot.allows(&Target::new("db.public.corp.test", 443).unwrap()));
+    for peer in [
+        IpcOffer {
+            max: 33,
+            ..IpcOffer::ATRUST
+        },
+        IpcOffer::CURRENT,
+        IpcOffer::LEGACY,
+    ] {
+        let old = ipc(peer);
+        let mut limited = resources.clone();
+        assert!(old.frame(publish(limited.clone())).is_err());
+        old.prepare_dns_rules(&mut limited);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited[0].pattern,
+            Pattern::parse("service.other.test").unwrap()
+        );
+        assert!(old.frame(publish(limited)).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn udp_requires_both_offers_ipc31_and_an_exact_compatible_binding() {
     use crate::{Channel, Pattern, Transport};
     let offer = IpcOffer::CURRENT;
@@ -1328,6 +1388,137 @@ async fn negotiated_session_pins_version_generation_and_message_set() {
         panic!()
     };
     assert!(matches!(n.decode(), Ok(Some(Diagnostic::DerpRetry(None)))));
+}
+
+#[tokio::test]
+async fn atrust_tcp_notices_require_negotiation_and_a_complete_bounded_batch() {
+    let ipc = IpcOffer::ATRUST
+        .negotiate(IpcOffer::ATRUST)
+        .unwrap()
+        .session(session());
+    let report = ATrustTcpReport {
+        sequence: u32::MAX,
+        path: ATrustTcpPath::NativeName,
+        state: ATrustTcpState::PeerClosed,
+        elapsed_ms: u32::MAX,
+        opened_ms: Some(u32::MAX - 2),
+        reply: Some(ATrustTcpReply::Reusable),
+        first_reply_ms: Some(u32::MAX - 1),
+        uploaded: true,
+        upload_eof: false,
+        frames: Some(ATrustTcpFrames {
+            status_wait_started_ms: u32::MAX - 3,
+            sent_empty: false,
+            received_empty: true,
+            first_upload_ms: Some(u32::MAX - 2),
+            peer_close: Some(ATrustTcpClose::Frame),
+        }),
+    };
+    assert!(
+        IpcSession::legacy(session())
+            .atrust_tcp_notice(&[report])
+            .is_none()
+    );
+    let no_notices = IpcOffer {
+        supported: 0,
+        ..IpcOffer::CURRENT
+    };
+    let plain = IpcOffer::ATRUST
+        .negotiate(no_notices)
+        .unwrap()
+        .session(session());
+    assert!(plain.atrust_tcp_notice(&[report]).is_none());
+    assert!(ipc.atrust_tcp_notice(&[]).is_none());
+    assert!(
+        ipc.atrust_tcp_notice(&[report; ATrustTcpReport::LIMIT + 1])
+            .is_none()
+    );
+    let batch = [report; ATrustTcpReport::LIMIT];
+    let notice = ipc.atrust_tcp_notice(&batch).unwrap();
+    assert_eq!(notice.topic, ATRUST_TCP_V2);
+    assert!(notice.payload.len() <= MAX_NOTICE);
+    let mut bytes = vec![];
+    ipc.frame(Message::Notice(notice))
+        .unwrap()
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    let Message::Notice(received) = ipc.read(&mut bytes.as_slice()).await.unwrap() else {
+        panic!()
+    };
+    assert!(matches!(received.decode(), Ok(Some(Diagnostic::ATrustTcp(v))) if v == batch));
+    let v1 = ATrustTcpReport {
+        frames: None,
+        ..report
+    };
+    let legacy = Notice {
+        topic: ATRUST_TCP_V1,
+        payload: postcard::to_allocvec(&[v1, v1].as_slice()).unwrap(),
+    };
+    assert!(matches!(legacy.decode(), Ok(Some(Diagnostic::ATrustTcp(v))) if v == [v1, v1]));
+    let mut truncated = ipc.atrust_tcp_notice(&[report]).unwrap();
+    truncated.payload.pop();
+    let mut extra = ipc.atrust_tcp_notice(&[report]).unwrap();
+    extra.payload.push(0);
+    let mut invalid_time = report.frames.unwrap();
+    invalid_time.first_upload_ms = Some(0);
+    assert!(
+        ipc.atrust_tcp_notice(&[ATrustTcpReport {
+            frames: Some(invalid_time),
+            ..report
+        }])
+        .is_none()
+    );
+    for invalid in [
+        truncated,
+        extra,
+        Notice {
+            topic: ATRUST_TCP_V2,
+            payload: postcard::to_allocvec(&vec![(report, Some(invalid_time))]).unwrap(),
+        },
+    ] {
+        assert!(matches!(invalid.decode(), Err(Fault::Protocol)));
+    }
+    let mut trailing = postcard::to_allocvec(&vec![report]).unwrap();
+    trailing.push(0);
+    let invalid = ATrustTcpReport {
+        opened_ms: None,
+        ..report
+    };
+    for payload in [
+        vec![0],
+        vec![1],
+        vec![255; 15],
+        trailing,
+        postcard::to_allocvec(&vec![invalid]).unwrap(),
+        postcard::to_allocvec(&vec![report; ATrustTcpReport::LIMIT + 1]).unwrap(),
+    ] {
+        assert!(matches!(
+            Notice {
+                topic: ATRUST_TCP_V1,
+                payload
+            }
+            .decode(),
+            Err(Fault::Protocol)
+        ));
+    }
+}
+
+#[test]
+fn atrust_build_92_trace_does_not_imply_a_specific_peer_close_or_uplink_trigger() {
+    let legacy = Notice {
+        topic: 2,
+        // One fakeIP row, closed after upload, with the reusable bind flag.
+        payload: vec![1, 1, 2, 8, 90, 1, 44, 1, 2, 0, 1, 0],
+    };
+    let Some(Diagnostic::ATrustTcp(rows)) = legacy.decode().unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ATrustTcpState::PeerClosed);
+    assert_eq!(rows[0].reply, Some(ATrustTcpReply::Reusable));
+    assert!(rows[0].uploaded);
+    assert_eq!(rows[0].frames, None);
 }
 
 #[tokio::test]

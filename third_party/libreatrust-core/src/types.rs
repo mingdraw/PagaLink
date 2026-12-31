@@ -225,6 +225,11 @@ pub enum ProtocolKind {
 pub struct RouteHit {
     pub app_id: String,
     pub node_group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr_pretend: Option<bool>,
+    /// Internal policy evidence. Never serialize application addresses.
+    #[serde(skip)]
+    pub static_ip: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -58,6 +58,7 @@ pub fn empty_status(id: SessionId) -> ProfileStatus {
         login_path: None,
         opened: 0,
         last_tcp: None,
+        atrust_tcp: None,
         derp_retry: None,
         idle_check: None,
         idle_schedule: None,

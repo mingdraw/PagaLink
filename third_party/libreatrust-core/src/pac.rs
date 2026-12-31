@@ -130,6 +130,8 @@ mod tests {
 
     fn domain(protocol: &str) -> DomainResource {
         DomainResource {
+            addr_pretend: None,
+            static_ip: None,
             port_min: 1,
             port_max: 65535,
             protocol: protocol.into(),

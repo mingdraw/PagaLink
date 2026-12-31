@@ -43,7 +43,7 @@ mod io;
 mod nodes;
 mod stream;
 mod udp;
-pub use stream::TcpStreamReader;
+pub use stream::{TcpEvent, TcpObserver, TcpStreamReader};
 use udp::PacketSink;
 pub use udp::UdpTunnel;
 
@@ -182,7 +182,14 @@ impl TcpTunnel {
         Self::start(client, host, port, runtime).map(Self::into_split)
     }
 
-    fn handshake(client: &AtrClient, host: &str, port: u16) -> AtrResult<TlsStream> {
+    fn handshake(
+        client: &AtrClient,
+        host: &str,
+        port: u16,
+        resolved: Option<Ipv4Addr>,
+        failure: &mut TcpEvent,
+        observer: Option<&TcpObserver>,
+    ) -> AtrResult<TlsStream> {
         let hit = match client.route_tcp(host, port) {
             RouteDecision::Managed(hit) => hit,
             RouteDecision::Direct => {
@@ -191,15 +198,39 @@ impl TcpTunnel {
                 )));
             }
         };
+        // A VPN DNS result may select an address, never another application.
+        // Recheck the concrete TCP service here before opening any node.
+        let address = if let Some(ip) = resolved {
+            if hit.addr_pretend != Some(false)
+                || hit.static_ip.is_some_and(|expected| expected != ip)
+                || host.parse::<IpAddr>().is_ok()
+                || !client
+                    .ipv4_resource(ip, port, ProtocolKind::Tcp)
+                    .is_some_and(|r| r.node_group_id == hit.node_group_id)
+            {
+                return Err(AtrError::NotFound(
+                    "unmanaged TCP address for application".into(),
+                ));
+            }
+            Some(ip.to_string())
+        } else {
+            None
+        };
+        let destination = address.as_deref().unwrap_or(host);
         let session = client
             .session()
             .ok_or_else(|| AtrError::InvalidState("session not set".into()))?;
         let (mut stream, node) = nodes::connect(client, &hit.node_group_id)?;
         // One authenticated node only: a rejected application or destination
         // must never cause another credential-bearing request to a peer.
-        send_tcp_init(&mut stream, session, &hit.app_id, host, port)?;
-        send_tcp_dest(&mut stream, host, port)?;
-        wait_for_tcp_connect_status(&mut stream)?;
+        *failure = TcpEvent::InitFailed;
+        let mut request = tcp_init(session, &hit.app_id, host, port, resolved)?;
+        *failure = TcpEvent::AddressFailed;
+        let target = append_tcp_dest(&mut request, destination, port)?;
+        stream.write_all(&request).map_err(TcpFailure::exchange)?;
+        stream.flush().map_err(TcpFailure::exchange)?;
+        drop(request);
+        wait_for_tcp_connect_status(&mut stream, target, failure, observer)?;
         // Keep the socket's adaptive receive window. A fast handshake does
         // not predict the bandwidth available once other sessions are busy.
         stream.sock.set_read_timeout(None)?;
@@ -217,7 +248,7 @@ impl TcpTunnel {
         port: u16,
         runtime: &tokio::runtime::Handle,
     ) -> AtrResult<Self> {
-        let stream = Self::handshake(client, host, port)?;
+        let stream = Self::handshake(client, host, port, None, &mut TcpEvent::NodeFailed, None)?;
         let queued = Arc::new(AtomicUsize::new(0));
         let (incoming_tx, incoming_rx) = flume::bounded(TCP_WINDOW / MIN_CHARGE + 1);
         let (write_tx, write_rx) = flume::bounded(IO_BATCH);
@@ -389,7 +420,7 @@ async fn run_tcp_tunnel_worker(
     commands: flume::Receiver<TcpTunnelCommand>,
     closed: CancellationToken,
 ) -> AtrResult<()> {
-    let mut io = io::Session::new(stream, Wire::Tcp)?;
+    let mut io = io::Session::tcp(stream, inbox, None)?;
     let mut output = Vec::new();
     let stop = closed.cancelled();
     tokio::pin!(stop);
@@ -424,7 +455,7 @@ async fn run_tcp_tunnel_worker(
         }
         tokio::task::yield_now().await;
     }
-    io.send(&[1, 1, 0, 0]).await
+    io.close_tcp().await
 }
 
 #[derive(Debug, PartialEq)]
@@ -1167,13 +1198,13 @@ fn sockaddr_storage(addr: &SocketAddr) -> (libc::sockaddr_storage, usize) {
     }
 }
 
-fn send_tcp_init(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+fn tcp_init(
     session: &crate::types::SessionMaterial,
     app_id: &str,
     dest_addr: &str,
     port: u16,
-) -> AtrResult<()> {
+    resolved: Option<Ipv4Addr>,
+) -> AtrResult<Vec<u8>> {
     let proc_path = if cfg!(target_os = "windows") {
         if port == 22 {
             "ssh.exe"
@@ -1188,18 +1219,24 @@ fn send_tcp_init(
     let proc_name = if port == 22 { "ssh" } else { "libreatrust" };
     let platform = current_platform_name();
     let proc_hash = format!("{:X}", sha2::Sha256::digest(proc_path.as_bytes()));
+    // Keep the signed field order, but JSON-escape every variable string
+    // before signing. A domain-qualified user can contain a backslash.
+    let authority = format!("{dest_addr}:{port}");
+    // For an explicitly resolved domain the application still authenticates
+    // the original name. A fakeIP tunnel never supplies destIP.
+    let dest_ip = resolved
+        .map(|ip| format!(r#","destIP":"{ip}""#))
+        .unwrap_or_default();
     let msg = format!(
-        r#"{{"sid":"{}","appId":"{}","url":"tcp://{}:{}","deviceId":"{}","connectionId":"{}","procHash":"{}","userName":"{}","rcAppliedInfo":0,"lang":"en-US","destAddr":"{}:{}","env":{{"application":{{"runtime":{{"process":{{"name":"{}","digital_signature":"TrustAppClosed","platform":"{}","fingerprint":"{}","description":"TrustAppClosed","path":"{}","version":"TrustAppClosed","security_env":"normal"}},"process_trusted":"TRUSTED"}}}}}},"xRequestSig":""}}"#,
-        session.sid,
-        app_id,
-        dest_addr,
-        port,
-        session.device_id,
-        session.connection_id,
+        r#"{{"sid":{},"appId":{},"url":{},"deviceId":{},"connectionId":{},"procHash":"{}","userName":{},"rcAppliedInfo":0,"lang":"en-US","destAddr":{}{dest_ip},"env":{{"application":{{"runtime":{{"process":{{"name":"{}","digital_signature":"TrustAppClosed","platform":"{}","fingerprint":"{}","description":"TrustAppClosed","path":"{}","version":"TrustAppClosed","security_env":"normal"}},"process_trusted":"TRUSTED"}}}}}},"xRequestSig":""}}"#,
+        serde_json::to_string(&session.sid)?,
+        serde_json::to_string(app_id)?,
+        serde_json::to_string(&format!("tcp://{authority}"))?,
+        serde_json::to_string(&session.device_id)?,
+        serde_json::to_string(&session.connection_id)?,
         proc_hash,
-        session.username,
-        dest_addr,
-        port,
+        serde_json::to_string(&session.username)?,
+        serde_json::to_string(&authority)?,
         proc_name,
         platform,
         proc_hash,
@@ -1212,38 +1249,39 @@ fn send_tcp_init(
         r#""xRequestSig":"""#,
         &format!(r#""xRequestSig":"{}""#, sig),
     );
-    let mut frame = Vec::with_capacity(5 + 2 + final_msg.len());
+    let length = u16::try_from(final_msg.len())
+        .map_err(|_| AtrError::InvalidArgument("TCP initialization too long".into()))?;
+    let mut frame = Vec::with_capacity(7 + final_msg.len() + 7 + dest_addr.len().max(4));
     frame.extend_from_slice(&[0x05, 0x01, 0x81, 0x53, 0x03]);
-    frame.extend_from_slice(&(final_msg.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&length.to_be_bytes());
     frame.extend_from_slice(final_msg.as_bytes());
-    stream.write_all(&frame).map_err(TcpFailure::exchange)?;
-    stream.flush().map_err(TcpFailure::exchange)?;
-    Ok(())
+    Ok(frame)
 }
 
-fn send_tcp_dest(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
-    host: &str,
-    port: u16,
-) -> AtrResult<()> {
-    let mut frame = Vec::new();
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpDestination {
+    Ipv4,
+    Name,
+}
+
+fn append_tcp_dest(frame: &mut Vec<u8>, host: &str, port: u16) -> AtrResult<TcpDestination> {
+    let target = if let Ok(ip) = host.parse::<Ipv4Addr>() {
         frame.extend_from_slice(&[0x05, 0x01, 0x01, 0x01]);
         frame.extend_from_slice(&ip.octets());
+        TcpDestination::Ipv4
     } else {
         let bytes = host.as_bytes();
-        if bytes.len() > u8::MAX as usize {
-            return Err(AtrError::InvalidArgument(format!(
-                "domain too long: {host}"
-            )));
+        if bytes.is_empty() || bytes.len() > u8::MAX as usize {
+            return Err(AtrError::InvalidArgument(
+                "invalid TCP domain length".into(),
+            ));
         }
         frame.extend_from_slice(&[0x05, 0x01, 0x01, 0x03, bytes.len() as u8]);
         frame.extend_from_slice(bytes);
-    }
+        TcpDestination::Name
+    };
     frame.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&frame).map_err(TcpFailure::exchange)?;
-    stream.flush().map_err(TcpFailure::exchange)?;
-    Ok(())
+    Ok(target)
 }
 
 fn read_node_ack(stream: &mut impl Read) -> AtrResult<()> {
@@ -1279,7 +1317,9 @@ fn read_node_ack(stream: &mut impl Read) -> AtrResult<()> {
         .get("message")
         .or_else(|| value.get("msg"))
         .and_then(|v| v.as_str())
-        .is_some_and(|s| ok(s.trim()));
+        .is_some_and(|s| {
+            ok(s.trim()) || (code == Some(0) && s.trim().eq_ignore_ascii_case("successful"))
+        });
     if success
         && code.is_none_or(|n| n == 0)
         && value
@@ -1291,7 +1331,13 @@ fn read_node_ack(stream: &mut impl Read) -> AtrResult<()> {
     Err(TcpFailure::Rejected(code).into())
 }
 
-fn wait_for_tcp_connect_status<S: Read + Write>(stream: &mut S) -> AtrResult<()> {
+fn wait_for_tcp_connect_status<S: Read + Write>(
+    stream: &mut S,
+    target: TcpDestination,
+    failure: &mut TcpEvent,
+    observer: Option<&TcpObserver>,
+) -> AtrResult<()> {
+    *failure = TcpEvent::AuthorizationFailed;
     let mut header = [0; 2];
     stream
         .read_exact(&mut header)
@@ -1306,12 +1352,22 @@ fn wait_for_tcp_connect_status<S: Read + Write>(stream: &mut S) -> AtrResult<()>
     }
     read_node_ack(stream)?;
 
-    // A node authorization alone is not an open connection. Wait for the
-    // destination result before acknowledging OpenTcp to the parent.
-    stream
-        .write_all(&[1, 0, 0, 0])
-        .map_err(TcpFailure::exchange)?;
-    stream.flush().map_err(TcpFailure::exchange)?;
+    // A native name CONNECT is complete in the initial write. Some nodes
+    // treat the next data frame as the application's first packet. Do not
+    // inject a zero-length packet, even if the status is slow or split.
+    // Keep the existing trigger for IPv4, including VPN DNS connections.
+    *failure = TcpEvent::ConnectFailed;
+    let sent_empty = target == TcpDestination::Ipv4;
+    if sent_empty {
+        stream
+            .write_all(&[1, 0, 0, 0])
+            .map_err(TcpFailure::exchange)?;
+        stream.flush().map_err(TcpFailure::exchange)?;
+    }
+    if let Some(report) = observer {
+        report(TcpEvent::AwaitingStatus { sent_empty });
+    }
+    // Only a successful destination result can acknowledge OpenTcp.
     let mut status = [0; 2];
     stream
         .read_exact(&mut status)
@@ -1349,7 +1405,8 @@ fn tcp_payload(frame: &[u8]) -> AtrResult<Option<&[u8]>> {
             return Ok(Some(data));
         }
         [1, 0, ..] => return Err(TcpFailure::InvalidResponse.into()),
-        [1, 1, 0x30, 0x30] => return Err(TcpFailure::Closed.into()),
+        // Frames has already removed the optional reusable bind address.
+        [1, 1, 0x30, 0x30] | [1, 1, 0, 0] => return Err(TcpFailure::Closed.into()),
         [0x53, 0, ack @ ..] | [5, 0x81, 0x53, 0, ack @ ..] => {
             let mut input = ack;
             read_node_ack(&mut input)?;
@@ -3008,11 +3065,11 @@ impl fmt::Display for PacketMeta {
 mod tests {
     use super::{
         AtrClient, DataMode, L3_HEARTBEAT_REPLY_CMD, L3_LIVENESS_TIMEOUT, L3Liveness,
-        L3RemoteCommand, TcpTunnel, TcpTunnelCommand, cached_default_interface_index,
-        compute_default_interface_index, configure_connected_tcp, decode_l3_data_payload,
-        drain_l3_remote_commands, read_tcp_frame, refresh_default_interface_index,
-        store_default_interface_index, tls_server_name_for, wait_for_tcp_connect_status,
-        write_tcp_payload,
+        L3RemoteCommand, TcpDestination, TcpEvent, TcpTunnel, TcpTunnelCommand,
+        cached_default_interface_index, compute_default_interface_index, configure_connected_tcp,
+        decode_l3_data_payload, drain_l3_remote_commands, read_tcp_frame,
+        refresh_default_interface_index, store_default_interface_index, tls_server_name_for,
+        wait_for_tcp_connect_status, write_tcp_payload,
     };
     use crate::resource::{IpResource, ResourceSnapshot};
     use crate::types::{ClientConfig, SessionMaterial};
@@ -3091,6 +3148,60 @@ mod tests {
     }
 
     #[test]
+    fn tcp_init_signs_escaped_application_fields_and_uses_the_selected_address() {
+        let session = SessionMaterial {
+            username: r#"LAB\te"st"#.into(),
+            sid: "synthetic".into(),
+            device_id: "device".into(),
+            connection_id: "connection".into(),
+            sign_key_hex: hex::encode([11; 32]),
+            cookies: Vec::new(),
+        };
+        let app = "test\"app";
+        let name = "app.test";
+        let ip = std::net::Ipv4Addr::new(192, 0, 2, 7);
+        for resolved in [None, Some(ip)] {
+            let mut request = super::tcp_init(&session, app, name, 443, resolved).unwrap();
+            assert_eq!(&request[..5], [5, 1, 0x81, 0x53, 3]);
+            let size = usize::from(u16::from_be_bytes([request[5], request[6]]));
+            assert_eq!(size + 7, request.len());
+            let text = std::str::from_utf8(&request[7..]).unwrap();
+            let init: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(init["appId"], app);
+            assert_eq!(init["userName"], session.username);
+            assert_eq!(init["url"], "tcp://app.test:443");
+            assert_eq!(init["destAddr"], "app.test:443");
+            let sig = init["xRequestSig"].as_str().unwrap();
+            let unsigned = text.replace(sig, "");
+            assert_eq!(sig, super::calc_request_sig(&[11; 32], unsigned.as_bytes()));
+            if resolved.is_some() {
+                assert_eq!(init["destIP"], "192.0.2.7");
+                assert_eq!(
+                    super::append_tcp_dest(&mut request, "192.0.2.7", 443).unwrap(),
+                    TcpDestination::Ipv4
+                );
+                assert_eq!(&request[size + 7..], [5, 1, 1, 1, 192, 0, 2, 7, 1, 187]);
+            } else {
+                assert!(init.get("destIP").is_none());
+                assert_eq!(
+                    super::append_tcp_dest(&mut request, name, 443).unwrap(),
+                    TcpDestination::Name
+                );
+                assert_eq!(
+                    &request[size + 7..],
+                    b"\x05\x01\x01\x03\x08app.test\x01\xbb"
+                );
+            }
+        }
+        assert!(super::tcp_init(&session, &"x".repeat(65536), name, 443, None).is_err());
+        for invalid in ["", &"x".repeat(256)] {
+            let mut request = vec![7];
+            assert!(super::append_tcp_dest(&mut request, invalid, 443).is_err());
+            assert_eq!(request, [7]);
+        }
+    }
+
+    #[test]
     fn node_ack_requires_a_positive_reply_and_no_contradictory_error() {
         let ack = |text: &str| {
             let mut bytes = (text.len() as u16).to_be_bytes().to_vec();
@@ -3101,12 +3212,16 @@ mod tests {
             "OK",
             "Succeeded",
             r#"{"code":"0","message":"OK"}"#,
+            r#"{"code":0,"message":"Successful"}"#,
             r#"{"msg":"Succeeded"}"#,
         ] {
             assert!(ack(text).is_ok(), "{text}");
         }
         for text in [
             "NOT OK",
+            r#"{"message":"Successful"}"#,
+            r#"{"code":1,"message":"Successful"}"#,
+            r#"{"code":0,"message":"Successful","success":false}"#,
             r#"{"code":0,"message":"NOT OK"}"#,
             r#"{"code":0,"success":false,"message":"OK"}"#,
             r#"{"code":0,"error":"denied"}"#,
@@ -3118,33 +3233,81 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_tcp_connect_success() {
+    fn ipv4_still_triggers_tcp_connect_after_node_authorization() {
         let mut io = test_io(0x00);
-        assert!(wait_for_tcp_connect_status(&mut io).is_ok());
+        wait_for_tcp_connect_status(
+            &mut io,
+            TcpDestination::Ipv4,
+            &mut TcpEvent::NodeFailed,
+            None,
+        )
+        .unwrap();
         assert_eq!(io.output, [0x01, 0x00, 0x00, 0x00]);
     }
 
     #[test]
-    fn accepts_intermediate_auth_response() {
+    fn name_keeps_connect_and_first_business_frame_separate() {
         let mut io = TestIo {
             input: Cursor::new(vec![
-                0x05, 0x81, 0x53, 0x00, 0x00, 0x02, b'O', b'K', 0x05, 0x00,
+                0x05, 0x81, 0x53, 0x00, 0x00, 0x02, b'O', b'K', 0x05, 0x00, 1, 1, 0, 0, 0, 0, 0, 0,
+                1, 0, 0, 1, 7,
             ]),
             output: Vec::new(),
         };
-        assert!(wait_for_tcp_connect_status(&mut io).is_ok());
-        assert_eq!(io.output, [0x01, 0x00, 0x00, 0x00]);
+        wait_for_tcp_connect_status(
+            &mut io,
+            TcpDestination::Name,
+            &mut TcpEvent::NodeFailed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(io.input.position(), 10);
+        assert!(io.output.is_empty());
+        assert_eq!(write_tcp_payload(&mut io, &[]).unwrap(), 0);
+        assert_eq!(write_tcp_payload(&mut io, b"abc").unwrap(), 3);
+        assert_eq!(io.output, b"\x01\x00\x00\x03abc");
+    }
+
+    #[test]
+    fn a_name_never_sends_an_empty_frame_on_truncation_or_invalid_status() {
+        for len in 0..=8 {
+            let mut io = test_io(0);
+            io.input.get_mut()[6] = 4;
+            io.input.get_mut().truncate(len);
+            let mut failure = TcpEvent::NodeFailed;
+            assert!(
+                wait_for_tcp_connect_status(&mut io, TcpDestination::Name, &mut failure, None)
+                    .is_err()
+            );
+            assert_eq!(
+                failure,
+                if len < 6 {
+                    TcpEvent::AuthorizationFailed
+                } else {
+                    TcpEvent::ConnectFailed
+                }
+            );
+            assert!(io.output.is_empty());
+        }
     }
 
     #[test]
     fn maps_tcp_connect_statuses() {
-        for status in [1, 2, 3, 4, 5, 6, 7, 8, 0xff] {
-            let mut io = test_io(status);
-            let error = wait_for_tcp_connect_status(&mut io).unwrap_err();
-            assert!(
-                matches!(error, crate::AtrError::Tcp(crate::TcpFailure::Destination(s)) if s==status)
-            );
-            assert_eq!(io.output, [0x01, 0x00, 0x00, 0x00]);
+        for target in [TcpDestination::Name, TcpDestination::Ipv4] {
+            for status in [1, 2, 3, 4, 5, 6, 7, 8, 0xff] {
+                let mut io = test_io(status);
+                let mut failure = TcpEvent::NodeFailed;
+                let error =
+                    wait_for_tcp_connect_status(&mut io, target, &mut failure, None).unwrap_err();
+                assert_eq!(failure, TcpEvent::ConnectFailed);
+                assert!(
+                    matches!(error, crate::AtrError::Tcp(crate::TcpFailure::Destination(s)) if s==status)
+                );
+                match target {
+                    TcpDestination::Name => assert!(io.output.is_empty()),
+                    TcpDestination::Ipv4 => assert_eq!(io.output, [1, 0, 0, 0]),
+                }
+            }
         }
     }
 
@@ -3405,7 +3568,12 @@ mod tests {
         assert_eq!(next(), None);
         assert_eq!(next(), Some(vec![1, 2, 3]));
         assert!(read_tcp_frame(&[5, 0x81, 0x53, 0, 0, 2, b'N', b'O']).is_err());
-        assert!(read_tcp_frame(&[1, 1, 0x30, 0x30]).is_err());
+        for close in [[1, 1, 0x30, 0x30], [1, 1, 0, 0]] {
+            assert!(matches!(
+                read_tcp_frame(&close),
+                Err(crate::AtrError::Tcp(crate::TcpFailure::Closed))
+            ));
+        }
         assert!(read_tcp_frame(&[1, 0, 0, 2, 1]).is_err());
     }
 

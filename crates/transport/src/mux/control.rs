@@ -70,7 +70,16 @@ impl Sender {
     }
 
     pub fn try_send(&self, msg: Message) -> Result<()> {
+        self.enqueue(msg, false)
+    }
+    pub fn try_notice(&self, notice: Notice) -> Result<()> {
+        self.enqueue(Message::Notice(notice), true)
+    }
+    fn enqueue(&self, msg: Message, optional: bool) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
+        if optional && pending.queue.len() >= pending.watermark / 2 {
+            return Err(Fault::Busy);
+        }
         // Leave one full window of control traffic per admitted flow above
         // the watermark for completions, revocation and session commands.
         if self.wake.is_closed() || pending.queue.len() >= pending.watermark.saturating_mul(2) {

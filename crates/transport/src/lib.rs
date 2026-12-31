@@ -20,6 +20,8 @@ use tokio::{
 
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+type TcpPolicy = Box<dyn Fn(&Target, &[Target]) -> bool + Send + Sync>;
+
 pub struct Tcp {
     stream: Box<dyn Stream>,
     vectored: bool,
@@ -27,6 +29,7 @@ pub struct Tcp {
     /// Additional grants used to reach the peer, e.g. CNAMEs and the selected A record.
     /// These remain session-private, including during a policy update.
     required: Vec<Target>,
+    policy: Option<TcpPolicy>,
     driver: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 impl Tcp {
@@ -36,6 +39,7 @@ impl Tcp {
             vectored: false,
             drain_on_error: false,
             required,
+            policy: None,
             driver: None,
         }
     }
@@ -47,6 +51,16 @@ impl Tcp {
     /// Deliver earlier complete records before reporting a truncated stream.
     pub fn drain_on_read_error(mut self) -> Self {
         self.drain_on_error = true;
+        self
+    }
+    /// Recheck adapter-private facts (e.g. the original application and node
+    /// group) alongside the public grants. Called only on policy publication,
+    /// under the route lock, so this predicate must be local and synchronous.
+    pub fn with_revalidation(
+        mut self,
+        permits: impl Fn(&Target, &[Target]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.policy = Some(Box::new(permits));
         self
     }
     /// Drop the adapter task on cancellation, access revocation or idle check.
@@ -255,6 +269,11 @@ pub enum Dial {
 
 #[async_trait]
 pub trait Tunnel: Send + Sync {
+    /// Per-session DNS restrictions for rechecking an established flow's
+    /// private CNAME chain. Direct native connections have no DNS chain.
+    fn dns_exclusions(&self) -> Option<Arc<pagalink_contracts::DnsExclusions>> {
+        None
+    }
     /// Extra constraints for a previously authorized name's resolved IP.
     /// This must never be used to authorize a direct connection.
     fn permits_resolved_ip(
@@ -276,6 +295,9 @@ pub trait Tunnel: Send + Sync {
     /// Optional non-fatal telemetry sampled on the existing process heartbeat.
     fn derp_retry(&self) -> Option<DerpRetry> {
         None
+    }
+    fn take_atrust_tcp_reports(&self) -> Vec<ATrustTcpReport> {
+        Vec::new()
     }
     fn set_manual_routes(&self, _routes: Vec<Resource>) -> Result<()> {
         Err(Fault::Protocol)

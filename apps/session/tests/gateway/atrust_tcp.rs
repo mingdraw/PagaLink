@@ -179,6 +179,27 @@ async fn accept_target(
     host: &str,
     port: u16,
 ) -> (TlsStream<TcpStream>, Value) {
+    accept_application(gateway, tcp, "web", host, port).await
+}
+
+async fn accept_application(
+    gateway: &Gateway,
+    tcp: TcpStream,
+    app: &str,
+    host: &str,
+    port: u16,
+) -> (TlsStream<TcpStream>, Value) {
+    accept_addressed_application(gateway, tcp, app, host, port, None).await
+}
+
+async fn accept_addressed_application(
+    gateway: &Gateway,
+    tcp: TcpStream,
+    app: &str,
+    host: &str,
+    port: u16,
+    resolved: Option<&str>,
+) -> (TlsStream<TcpStream>, Value) {
     let mut tls = gateway.tls.accept(tcp).await.unwrap();
     let mut header = [0; 5];
     tls.read_exact(&mut header).await.unwrap();
@@ -186,17 +207,24 @@ async fn accept_target(
     let mut init = vec![0; tls.read_u16().await.unwrap() as usize];
     tls.read_exact(&mut init).await.unwrap();
     let data: Value = serde_json::from_slice(&init).unwrap();
-    assert_eq!(data["appId"], "web");
     assert_eq!(data["destAddr"], format!("{host}:{port}"));
+    assert_eq!(data["url"], format!("tcp://{host}:{port}"));
+    assert_eq!(data.get("destIP"), resolved.map(Value::from).as_ref());
+    assert_eq!(data["appId"], app);
     assert_eq!(data["userName"], "alex.z");
-    let mut dest = [0; 10];
+    let mut address = vec![5, 1, 1];
+    let host = resolved.unwrap_or(host);
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        address.push(1);
+        address.extend(ip.octets());
+    } else {
+        address.extend([3, host.len() as u8]);
+        address.extend(host.as_bytes());
+    }
+    address.extend(port.to_be_bytes());
+    let mut dest = vec![0; address.len()];
     tls.read_exact(&mut dest).await.unwrap();
-    assert_eq!(&dest[..4], &[5, 1, 1, 1]);
-    assert_eq!(
-        dest[4..8],
-        host.parse::<std::net::Ipv4Addr>().unwrap().octets()
-    );
-    assert_eq!(dest[8..], port.to_be_bytes());
+    assert_eq!(dest, address);
     (tls, data)
 }
 
@@ -249,9 +277,12 @@ async fn http(worker: &mut Worker, flow: u64, tls: &mut TlsStream<TcpStream>) {
         .await;
     // Keep the node alive until the worker has processed the reset. Dropping
     // TLS first races the next resource publication with an unsolicited EOF.
-    let mut close = [0; 4];
-    tls.read_exact(&mut close).await.unwrap();
-    assert_eq!(close, [1, 1, 0, 0]);
+    if flow == 2 {
+        // The full, non-reusable reply above calls for a TLS close_notify.
+        assert_eq!(tls.read(&mut [0; 1]).await.unwrap(), 0);
+    } else {
+        assert_eq!(tls.read_u32().await.unwrap(), 0x0101_0000);
+    }
 }
 
 async fn serve_http(tls: &mut TlsStream<TcpStream>) {
@@ -520,33 +551,7 @@ async fn managed_tcp_dns_reads_split_answers_and_rechecks_the_service_port() {
             nodes: None,
         };
         worker.send(open(1, PORT)).await;
-        let (tcp, peer) = gateway.socket.accept().await.unwrap();
-        assert!(peer.ip().is_loopback());
-        let (mut dns, _) = accept_target(&gateway, tcp, DNS, 53).await;
-        authorize(&mut dns, 0).await;
-        assert_eq!(dns.read_u16().await.unwrap(), 0x0100);
-        let frame = dns.read_u16().await.unwrap();
-        let len = dns.read_u16().await.unwrap();
-        assert_eq!(frame, len + 2);
-        let mut answer = vec![0; len as usize];
-        dns.read_exact(&mut answer).await.unwrap();
-        let (_, expected) = pagalink_transport::dns::packet::query(NAME).unwrap();
-        assert_eq!(answer[2..], expected[2..]);
-        answer[2..4].copy_from_slice(&[0x81, 0x80]);
-        answer[6..8].copy_from_slice(&1u16.to_be_bytes());
-        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 42, 7, 8]);
-        let size = (answer.len() as u16).to_be_bytes();
-        // Split the DNS length itself and the A record across native frames.
-        for part in [
-            &size[..1],
-            &size[1..],
-            &answer[..answer.len() - 2],
-            &answer[answer.len() - 2..],
-        ] {
-            dns.write_u16(0x0100).await.unwrap();
-            dns.write_u16(part.len() as u16).await.unwrap();
-            dns.write_all(part).await.unwrap();
-        }
+        answer_split_dns(&gateway, DNS, NAME).await;
         let (mut service, _) = node_init(&gateway).await;
         http(&mut worker, 1, &mut service).await;
         // Same cached answer, different port. No further dial is authorized.
@@ -559,6 +564,36 @@ async fn managed_tcp_dns_reads_split_answers_and_rechecks_the_service_port() {
     })
     .await
     .expect("tunneled TCP DNS deadline exceeded");
+}
+
+async fn answer_split_dns(gateway: &Gateway, server: &str, name: &str) {
+    let (tcp, peer) = gateway.socket.accept().await.unwrap();
+    assert!(peer.ip().is_loopback());
+    let (mut dns, _) = accept_target(gateway, tcp, server, 53).await;
+    authorize(&mut dns, 0).await;
+    assert_eq!(dns.read_u16().await.unwrap(), 0x0100);
+    let frame = dns.read_u16().await.unwrap();
+    let len = dns.read_u16().await.unwrap();
+    assert_eq!(frame, len + 2);
+    let mut answer = vec![0; len as usize];
+    dns.read_exact(&mut answer).await.unwrap();
+    let (_, expected) = pagalink_transport::dns::packet::query(name).unwrap();
+    assert_eq!(answer[2..], expected[2..]);
+    answer[2..4].copy_from_slice(&[0x81, 0x80]);
+    answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+    answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 42, 7, 8]);
+    let size = (answer.len() as u16).to_be_bytes();
+    // Split the DNS length itself and the A record across native frames.
+    for part in [
+        &size[..1],
+        &size[1..],
+        &answer[..answer.len() - 2],
+        &answer[answer.len() - 2..],
+    ] {
+        dns.write_u16(0x0100).await.unwrap();
+        dns.write_u16(part.len() as u16).await.unwrap();
+        dns.write_all(part).await.unwrap();
+    }
 }
 
 #[tokio::test]

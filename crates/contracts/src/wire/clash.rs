@@ -62,7 +62,10 @@ pub struct ClashBinding {
 impl ClashBinding {
     pub fn matches(&self, target: &Target) -> bool {
         self.port.is_none_or(|port| port == target.port)
-            && !matches!(self.pattern, crate::Pattern::Range(..))
+            && !matches!(
+                self.pattern,
+                crate::Pattern::Range(..) | crate::Pattern::SubdomainsExcept(..)
+            )
             && self.pattern.valid()
             && self.pattern.matches(&target.host)
     }

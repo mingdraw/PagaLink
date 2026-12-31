@@ -9,6 +9,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod negotiation;
 pub use negotiation::*;
+mod atrust_tcp;
+pub use atrust_tcp::*;
 mod clash;
 pub use clash::*;
 mod clash_cache;
@@ -17,7 +19,7 @@ pub use clash_cache::*;
 /// Frozen build-38 bootstrap and legacy session encoding.
 pub const BASELINE: u16 = 20;
 /// Highest implemented session protocol. Never used to guess a peer's version.
-pub const VERSION: u16 = 33;
+pub const VERSION: u16 = 34;
 /// Maximum unfragmented IPv4 UDP payload. Entrances also enforce their MTU.
 pub const MAX_DATAGRAM: usize = 65_507;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -241,6 +243,12 @@ impl Snapshot {
     pub fn validate(&self) -> Result<()> {
         if self.revision == 0
             || self.resources.len() > MAX_RESOURCES
+            || self
+                .resources
+                .iter()
+                .map(|r| r.pattern.dns_exclusion_count())
+                .sum::<usize>()
+                > MAX_RESOURCES
             || !self.resources.iter().all(Resource::valid)
         {
             return Err(Fault::Protocol);

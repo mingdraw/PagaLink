@@ -43,6 +43,22 @@ impl Session {
         })
     }
 
+    pub(super) fn tcp(
+        stream: TlsStream,
+        sink: &dyn TcpSink,
+        observer: Option<TcpObserver>,
+    ) -> AtrResult<Self> {
+        let mut io = Self::new(stream, Wire::Tcp)?;
+        io.frames.status_observer = observer;
+        // CONNECT may have left a full reply and payload in rustls. Process
+        // the suffix before cancellation can win the first select, including
+        // on a probe with no upload. Only read already decrypted plaintext.
+        if let Some(frame) = io.frames.next(&mut io.tls.reader())? {
+            sink.receive(frame)?;
+        }
+        Ok(io)
+    }
+
     async fn flush(&mut self, inbox: Option<&dyn TcpSink>) -> AtrResult<()> {
         while self.tls.wants_write() {
             match self.tls.write_tls(&mut Ready(&self.socket)) {
@@ -65,6 +81,18 @@ impl Session {
 
     pub(super) async fn send_tcp(&mut self, bytes: &[u8], inbox: &dyn TcpSink) -> AtrResult<()> {
         self.send_inner(bytes, Some(inbox)).await
+    }
+
+    // A full reply with RSV=0 ends at the TLS layer. RSV=1 ends the
+    // framed stream, as do legacy short replies. This never pools a socket.
+    // All calls are on local release, not on the upload pipe's half-close.
+    pub(super) async fn close_tcp(&mut self) -> AtrResult<()> {
+        if self.frames.tcp_reusable == Some(false) {
+            self.tls.send_close_notify();
+            self.send(&[]).await
+        } else {
+            self.send(&[1, 1, 0, 0]).await
+        }
     }
 
     async fn send_inner(&mut self, mut bytes: &[u8], inbox: Option<&dyn TcpSink>) -> AtrResult<()> {

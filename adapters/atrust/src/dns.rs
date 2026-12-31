@@ -1,14 +1,14 @@
-//! Imported and manual names are resolved only through this VPN's approved DNS
-//! service. A hostname grant with a native TCP node takes precedence.
+//! Native TCP fakeIP tunnels take the original name. Client-side resolution
+//! requires an explicit opt-out or a DNS-only name and a managed IPv4 service.
 use super::{AtrClient, RouteDecision};
-use libreatrust_core::TcpTunnel;
+use libreatrust_core::{ProtocolKind, RouteHit, TcpTunnel};
 use pagalink_contracts::{
-    wire::{MAX_RESOURCES, SessionId},
+    wire::{ATrustTcpPath, MAX_RESOURCES, SessionId},
     *,
 };
 use pagalink_transport::{
     blocking,
-    dns::{Answer, Cache, packet},
+    dns::{Answer, Cache, Resolved, packet},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -87,11 +87,38 @@ fn resolvers(client: &AtrClient) -> Vec<(String, bool, bool)> {
     result
 }
 
-pub fn selectors(client: &AtrClient, rules: &[Resource], grants: &mut Vec<Resource>) -> Result<()> {
+pub fn selectors(
+    client: &AtrClient,
+    rules: &[Resource],
+    grants: &mut Vec<Resource>,
+) -> Result<Arc<DnsExclusions>> {
     append_selectors(client, rules, grants)?;
+    let mut excluded = DnsExclusions::default();
+    if let Some(resource) = client.resource().filter(|r| !r.dns_exclusions.is_empty()) {
+        excluded = DnsExclusions::parse(&resource.dns_exclusions)?;
+        // Filter both gateway and manual DNS selectors. Native applications
+        // have independent service and port grants, not DNS permissions.
+        let mut total = 0;
+        grants.retain_mut(|grant| {
+            if !grant.dns_only() || total > MAX_RESOURCES {
+                return true;
+            }
+            let Some(pattern) = excluded.restrict(grant.pattern.clone()) else {
+                return false;
+            };
+            total += pattern.dns_exclusion_count();
+            grant.pattern = pattern;
+            true
+        });
+        if total > MAX_RESOURCES {
+            return Err(Fault::Protocol);
+        }
+    }
     // Also stabilize snapshots without IP grants, where there is no DNS work.
     grants.sort_by_cached_key(|r| (r.pattern.to_string(), r.first, r.last));
-    Ok(())
+    // Keep the complete set inside the session, including aliases outside
+    // published suffixes that also have a native application grant.
+    Ok(Arc::new(excluded))
 }
 
 fn append_selectors(
@@ -188,21 +215,8 @@ fn append_gateway_names(
             }
         }
     }
-    // Preserve the limit above, then remove already-covered names in place.
-    // A large list of native IP ranges need not be indexed a second time.
-    for grant in grants.iter() {
-        if names.is_empty() {
-            break;
-        }
-        if grant.first == 1
-            && grant.last == u16::MAX
-            && grant.channel.supports(Transport::Tcp)
-            && grant.channel.supports(Transport::Udp)
-            && matches!(grant.pattern, Pattern::Exact(_) | Pattern::Subdomains(_))
-        {
-            names.remove(&grant.pattern);
-        }
-    }
+    // A DNS selector can also cover other names, ports and transports.
+    // Decide which service owns a TCP dial only after the port is known.
     for pattern in names {
         if grants.len() >= MAX_RESOURCES {
             return Err(Fault::Protocol);
@@ -217,17 +231,41 @@ fn append_gateway_names(
     Ok(())
 }
 
-async fn lookup(client: &AtrClient, host: &str) -> Result<Answer> {
-    if let Some(ip) = client.static_dns_ip(host) {
+async fn resolve(
+    client: &AtrClient,
+    cache: &Mutex<Cache>,
+    revision: u64,
+    target: &Target,
+    static_ip: Option<Ipv4Addr>,
+    allowed: impl Fn(&Target) -> bool,
+) -> Result<Resolved> {
+    // Static entries can be port-specific. They must never join a pending
+    // host-wide lookup, use a cached A reply or populate the shared cache.
+    if let Some(ip) = static_ip {
         if !packet::usable(ip) {
             return Err(Fault::AccessDenied);
         }
-        return Ok(Answer {
+        let answer = Answer {
             addresses: vec![ip],
             cnames: vec![],
             ttl: Duration::ZERO,
-        });
+        };
+        return cache
+            .lock()
+            .unwrap()
+            .insert(revision, target, answer, allowed);
     }
+    Cache::resolve(
+        cache,
+        revision,
+        target,
+        allowed,
+        lookup(client, &target.host),
+    )
+    .await
+}
+
+async fn lookup(client: &AtrClient, host: &str) -> Result<Answer> {
     for (server, udp, tcp) in resolvers(client) {
         match lookup_at(client, host, server, udp, tcp).await {
             Err(Fault::Dns) => continue,
@@ -308,37 +346,167 @@ async fn lookup_at(
         .map_err(|_| Fault::Dns)?
 }
 
-pub async fn destination(
+fn native_tcp(grants: &Grants, target: &Target) -> bool {
+    grants.allows_if(target, |g| {
+        matches!(g.channel, Channel::NativeTcp | Channel::NativeBoth)
+    })
+}
+
+fn gateway_dns(grants: &Grants, target: &Target) -> bool {
+    grants.allows_if(target, |g| g.channel == Channel::GatewayDns)
+}
+
+fn same_group(client: &AtrClient, hit: &RouteHit, ip: Ipv4Addr, port: u16) -> bool {
+    client
+        .ipv4_resource(ip, port, ProtocolKind::Tcp)
+        .is_some_and(|r| r.node_group_id == hit.node_group_id)
+}
+
+fn named_route(client: &AtrClient, target: &Target) -> Option<RouteHit> {
+    let RouteDecision::Managed(hit) = client.route_tcp(&target.host, target.port) else {
+        return None;
+    };
+    client
+        .resource()?
+        .best_nodes
+        .contains_key(&hit.node_group_id)
+        .then_some(hit)
+}
+
+pub(super) fn permits_tcp(
     client: &AtrClient,
     grants: &Grants,
+    excluded: &DnsExclusions,
+    named: Option<&RouteHit>,
+    target: &Target,
+    required: &[Target],
+) -> bool {
+    if let Some(hit) = named {
+        if !native_tcp(grants, target) || named_route(client, target).as_ref() != Some(hit) {
+            return false;
+        }
+        if hit.addr_pretend != Some(false) {
+            return required.is_empty();
+        }
+    }
+    let Some((address, aliases)) = required.split_last() else {
+        return false;
+    };
+    if excluded.matches(&target.host)
+        || !native_tcp(grants, address)
+        || !aliases
+            .iter()
+            .all(|t| !excluded.matches(&t.host) && grants.allows_if(t, Resource::dns_only))
+    {
+        return false;
+    }
+    if let Some(hit) = named {
+        return address.host.parse().is_ok_and(|ip| {
+            same_group(client, hit, ip, target.port)
+                && match hit.static_ip {
+                    Some(current) => current == ip,
+                    None => gateway_dns(grants, target),
+                }
+        });
+    }
+    !native_tcp(grants, target) && grants.allows_if(target, Resource::dns_only)
+}
+
+pub(super) struct TcpDestination {
+    /// The name or IP whose application the data node must authorize.
+    pub service: Target,
+    pub named: Option<RouteHit>,
+    pub resolved: Option<Ipv4Addr>,
+    pub path: Option<ATrustTcpPath>,
+    pub required: Vec<Target>,
+}
+
+pub(super) async fn destination(
+    client: &AtrClient,
+    grants: &Grants,
+    excluded: &DnsExclusions,
     cache: &Mutex<Cache>,
     revision: u64,
     target: Target,
-) -> Result<(Target, Vec<Target>)> {
-    let native = |t: &Target| {
-        grants.allows_if(t, |g| {
-            matches!(g.channel, Channel::NativeTcp | Channel::NativeBoth)
-        })
+) -> Result<TcpDestination> {
+    let named = if native_tcp(grants, &target) {
+        if target.host.parse::<Ipv4Addr>().is_ok() {
+            return Ok(TcpDestination {
+                service: target,
+                named: None,
+                resolved: None,
+                path: None,
+                required: vec![],
+            });
+        }
+        let hit = named_route(client, &target).ok_or(Fault::AccessDenied)?;
+        // Address pretending is selected by the matched application and port.
+        // Never consult DNS, including static or cached records, on this path.
+        if hit.addr_pretend != Some(false) {
+            let path = if hit.addr_pretend == Some(true) {
+                ATrustTcpPath::FakeIpName
+            } else {
+                ATrustTcpPath::NativeName
+            };
+            return Ok(TcpDestination {
+                service: target,
+                named: Some(hit),
+                resolved: None,
+                path: Some(path),
+                required: vec![],
+            });
+        }
+        Some(hit)
+    } else {
+        None
     };
-    if native(&target) {
-        return Ok((target, vec![]));
-    }
-    if !grants.allows_if(&target, Resource::dns_only) {
+    let static_ip = match &named {
+        Some(hit) => hit.static_ip,
+        None => client
+            .static_dns_ip(&target.host)
+            .filter(|_| !client.is_managed_domain(&target.host, ProtocolKind::Tcp)),
+    };
+    // A manual DNS assignment cannot supply a native application's peer.
+    let allowed = if named.is_some() {
+        static_ip.is_some() || gateway_dns(grants, &target)
+    } else {
+        grants.allows_if(&target, Resource::dns_only)
+    };
+    if !allowed || excluded.matches(&target.host) {
         return Err(Fault::AccessDenied);
     }
-    let result = Cache::resolve(
-        cache,
-        revision,
-        &target,
-        |t| grants.allows(t),
-        lookup(client, &target.host),
-    )
+    let result = resolve(client, cache, revision, &target, static_ip, |t| {
+        if excluded.matches(&t.host) {
+            return false;
+        }
+        if let Ok(ip) = t.host.parse::<Ipv4Addr>() {
+            return packet::usable(ip)
+                && native_tcp(grants, t)
+                && named
+                    .as_ref()
+                    .is_none_or(|hit| same_group(client, hit, ip, t.port));
+        }
+        t == &target || grants.allows_if(t, Resource::dns_only)
+    })
     .await?;
-    let ip = Target::new(&result.ip.to_string(), target.port)?;
-    if !native(&ip) {
-        return Err(Fault::AccessDenied);
-    }
-    Ok((ip, result.required))
+    let path = match (named.is_some(), static_ip.is_some()) {
+        (true, true) => ATrustTcpPath::NativeStatic,
+        (true, false) => ATrustTcpPath::NativeDns,
+        (false, true) => ATrustTcpPath::StaticDns,
+        (false, false) => ATrustTcpPath::TunnelDns,
+    };
+    let (service, resolved) = if named.is_some() {
+        (target, Some(result.ip))
+    } else {
+        (Target::new(&result.ip.to_string(), target.port)?, None)
+    };
+    Ok(TcpDestination {
+        service,
+        named,
+        resolved,
+        path: Some(path),
+        required: result.required,
+    })
 }
 
 /// The native L3 UDP path needs an IPv4 peer. Never hand a business name to
@@ -347,6 +515,7 @@ pub async fn destination(
 pub async fn udp_destination(
     client: &AtrClient,
     grants: &Grants,
+    excluded: &DnsExclusions,
     cache: &Mutex<Cache>,
     revision: u64,
     target: Target,
@@ -372,20 +541,24 @@ pub async fn udp_destination(
         }
         return Ok((target, vec![]));
     }
-    if group.is_none() && !grants.allows_if(&target, Resource::dns_only) {
+    if excluded.matches(&target.host)
+        || (group.is_none() && !grants.allows_if(&target, Resource::dns_only))
+    {
         return Err(Fault::AccessDenied);
     }
-    let result = Cache::resolve(
+    let result = resolve(
+        client,
         cache,
         revision,
         &target,
+        client.static_dns_ip(&target.host),
         |t| {
-            allowed(t)
+            !excluded.matches(&t.host)
+                && allowed(t)
                 && (t.host.parse::<Ipv4Addr>().is_err()
                     || route(t)
                         .is_some_and(|g| group.as_ref().is_none_or(|expected| expected == &g)))
         },
-        lookup(client, &target.host),
     )
     .await?;
     let ip = Target::new(&result.ip.to_string(), target.port)?;

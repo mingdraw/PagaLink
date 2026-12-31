@@ -199,7 +199,10 @@ impl Router {
             if rule.id.is_nil() || !ids.insert(rule.id) {
                 return Err(Fault::InvalidProfile);
             }
-            if !rule.pattern.valid() || rule.port == Some(0) {
+            if !rule.pattern.valid()
+                || matches!(rule.pattern, Pattern::SubdomainsExcept(..))
+                || rule.port == Some(0)
+            {
                 return Err(Fault::InvalidTarget);
             }
             if matches!(rule.pattern, Pattern::Network6(_)) {

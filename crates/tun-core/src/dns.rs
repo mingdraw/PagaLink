@@ -8,7 +8,7 @@ use pagalink_contracts::{
 use pagalink_core::{LocalNetworks, ProfileStatus};
 pub use pagalink_transport::egress::{Resolver, resolvers, virtual_ip};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr},
     sync::{
         Mutex,
@@ -27,6 +27,8 @@ pub struct Policy {
     pub(crate) check_tcp_drop: bool,
     exact: BTreeSet<String>,
     suffix: BTreeSet<String>,
+    // Independent selectors can cover the same parent with different exceptions.
+    filtered: BTreeMap<String, Vec<Pattern>>,
     gateways: BTreeSet<String>,
     pub endpoints: BTreeSet<(String, u16)>,
     pub controls: BTreeSet<(String, u16)>,
@@ -146,16 +148,31 @@ impl Policy {
             Pattern::Subdomains(name) => {
                 self.suffix.insert(name.clone());
             }
+            Pattern::SubdomainsExcept(name, _) => {
+                self.filtered
+                    .entry(name.clone())
+                    .or_default()
+                    .push(rule.clone());
+            }
             _ => {}
         }
     }
+    fn suffixes(&self) -> impl Iterator<Item = &String> {
+        self.suffix.iter().chain(self.filtered.keys())
+    }
     pub fn domains(&self) -> String {
         self.exact
-            .union(&self.suffix)
+            .iter()
+            .chain(self.suffixes())
             .filter(|s| {
-                !self.suffix_match(s) && (!self.gateways.contains(*s) || self.suffix.contains(*s))
+                !self.suffix_match(s)
+                    && (!self.gateways.contains(*s)
+                        || self.suffix.contains(*s)
+                        || self.filtered.contains_key(*s))
             })
             .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -172,7 +189,7 @@ impl Policy {
                 names.insert(host.clone());
             }
         }
-        for suffix in &self.suffix {
+        for suffix in self.suffixes() {
             if !self.suffix_match(suffix) {
                 names.insert(format!(".{suffix}"));
             }
@@ -190,8 +207,14 @@ impl Policy {
         domains
     }
     fn suffix_match(&self, name: &str) -> bool {
-        name.match_indices('.')
-            .any(|(n, _)| self.suffix.contains(&name[n + 1..]))
+        name.match_indices('.').any(|(n, _)| {
+            let base = &name[n + 1..];
+            self.suffix.contains(base)
+                || self
+                    .filtered
+                    .get(base)
+                    .is_some_and(|rules| rules.iter().any(|rule| rule.matches(name)))
+        })
     }
     pub fn matches(&self, name: &str) -> bool {
         !self.gateways.contains(name) && (self.exact.contains(name) || self.suffix_match(name))
@@ -595,6 +618,7 @@ mod tests {
             last_grants: 3,
             opened: 0,
             last_tcp: None,
+            atrust_tcp: None,
             derp_retry: None,
             idle_check: None,
             idle_schedule: None,
@@ -690,6 +714,40 @@ mod tests {
         assert!(!p.collision);
         p.add(&Pattern::parse("198.19.1.252").unwrap());
         assert!(p.collision);
+    }
+    #[test]
+    fn split_dns_checks_exceptions_per_selector_and_rechecks_after_refresh() {
+        let names = Names::default();
+        let mut p = Policy::default();
+        let filter = |exceptions: &str| {
+            pagalink_contracts::DnsExclusions::parse(&[exceptions.into()])
+                .unwrap()
+                .restrict(Pattern::parse("*.corp.test").unwrap())
+                .unwrap()
+        };
+        p.add(&filter("*.outside.corp.test;public.corp.test"));
+        assert_eq!(p.domains(), "corp.test");
+        assert_eq!(p.nrpt_domains(false), ".corp.test");
+        let public = query("public.corp.test", 1);
+        assert!(names.answer(&p, &public).is_none());
+        assert!(
+            names
+                .answer(&p, &query("a.b.outside.corp.test", 1))
+                .is_none()
+        );
+        assert!(names.answer(&p, &query("outside.corp.test", 1)).is_some());
+        let mut other = p.clone();
+        other.add(&filter("public.corp.test"));
+        assert!(
+            names
+                .answer(&other, &query("db.outside.corp.test", 1))
+                .is_some()
+        );
+        assert!(names.answer(&other, &public).is_none());
+        other.add(&Pattern::parse("public.corp.test").unwrap());
+        assert!(names.answer(&other, &public).is_some());
+        assert!(!names.managed(&p, "public.corp.test"));
+        assert!(names.answer(&p, &public).is_none());
     }
     #[test]
     fn split_dns_preserves_original_names_and_reserved_addresses() {

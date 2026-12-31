@@ -1,6 +1,8 @@
 //! Both ends of a session use the same flow control. The reader never waits on a
 //! slow flow. A credit is returned only after the local destination consumed data.
-use pagalink_contracts::{Fault, NodeCertificate, Result, Target, Transport, wire::*};
+use pagalink_contracts::{
+    DnsExclusions, Fault, NodeCertificate, Result, Target, Transport, wire::*,
+};
 mod control;
 mod udp;
 use std::{
@@ -98,6 +100,10 @@ impl Outbox {
             Fault::ProcessLost
         })
     }
+    /// Optional diagnostics must never cancel an otherwise healthy session.
+    pub fn try_notice(&self, notice: Notice) {
+        let _ = self.control.try_notice(notice);
+    }
     pub async fn failed(&self) {
         self.failed.cancelled().await;
     }
@@ -146,6 +152,7 @@ struct Route {
     udp_incoming: usize,
     failure: Option<Fault>,
     required: Option<Vec<Target>>,
+    policy: Option<crate::TcpPolicy>,
     remote_fin: bool,
     incoming: mpsc::Sender<Option<Block>>,
     credits: Arc<Semaphore>,
@@ -220,6 +227,7 @@ impl Mux {
                 udp_incoming: 0,
                 failure: None,
                 required: None,
+                policy: None,
                 remote_fin: false,
                 incoming: tx,
                 credits: credits.clone(),
@@ -344,7 +352,7 @@ impl Mux {
         self.retain_for(|t, _| keep(t));
     }
     pub fn retain_for(&self, keep: impl Fn(&Target, Transport) -> bool) {
-        self.recheck(keep, false, |_, _| false);
+        self.recheck(keep, false, None, |_, _| false);
     }
     /// Atomically invalidate any outstanding dial from the previous policy and
     /// recheck the complete DNS chain of each accepted session-side stream.
@@ -352,19 +360,34 @@ impl Mux {
         self.revalidate_with(snapshot, |_, _| false);
     }
     pub fn revalidate_with(&self, snapshot: &Snapshot, bound: impl Fn(&Target, Transport) -> bool) {
+        self.revalidate_with_dns(snapshot, None, bound);
+    }
+    pub fn revalidate_with_dns(
+        &self,
+        snapshot: &Snapshot,
+        excluded: Option<&DnsExclusions>,
+        bound: impl Fn(&Target, Transport) -> bool,
+    ) {
         self.recheck(
             |t, kind| snapshot.resources.allows_for(t, kind),
             true,
+            excluded,
             bound,
         );
     }
     pub fn revalidate_clash(&self, changed: bool) {
-        self.recheck(|t, _| !changed && t.clash_destination(), true, |_, _| false);
+        self.recheck(
+            |t, _| !changed && t.clash_destination(),
+            true,
+            None,
+            |_, _| false,
+        );
     }
     fn recheck(
         &self,
         keep: impl Fn(&Target, Transport) -> bool,
         invalidate_dials: bool,
+        excluded: Option<&DnsExclusions>,
         bound: impl Fn(&Target, Transport) -> bool,
     ) {
         let mut routes = self.routes.lock().unwrap();
@@ -372,9 +395,23 @@ impl Mux {
             let pending = invalidate_dials && route.required.is_none();
             let allowed = keep(&route.target, route.transport)
                 && route.required.as_ref().is_none_or(|items| {
-                    items
-                        .iter()
-                        .all(|t| keep(t, route.transport) || bound(t, route.transport))
+                    if invalidate_dials
+                        && route
+                            .policy
+                            .as_ref()
+                            .is_some_and(|p| !p(&route.target, items))
+                    {
+                        return false;
+                    }
+                    // A native grant for a CNAME is not permission to use it
+                    // in another service's DNS chain. Native-only dials have
+                    // no required items and retain their independent grant.
+                    items.is_empty()
+                        || (!excluded.is_some_and(|e| e.matches(&route.target.host))
+                            && items.iter().all(|t| {
+                                !excluded.is_some_and(|e| e.matches(&t.host))
+                                    && (keep(t, route.transport) || bound(t, route.transport))
+                            }))
                 });
             if (pending || !allowed) && !route.cancel.is_cancelled() {
                 let reason = if allowed {
@@ -507,12 +544,20 @@ impl Flow {
         self.finished = true;
     }
     fn accept(&mut self, required: Vec<Target>) -> Result<()> {
+        self.accept_with_policy(required, None)
+    }
+    fn accept_with_policy(
+        &mut self,
+        required: Vec<Target>,
+        policy: Option<crate::TcpPolicy>,
+    ) -> Result<()> {
         let mut routes = self.mux.routes.lock().unwrap();
         let route = routes.entries.get_mut(&self.id).ok_or(Fault::Stale)?;
         if route.cancel.is_cancelled() || route.required.is_some() {
             return Err(Fault::Stale);
         }
         route.required = Some(required);
+        route.policy = policy;
         // Locally accepted flows never expect another open acknowledgement.
         route.ready = None;
         let signal = self
@@ -537,7 +582,7 @@ impl Flow {
             self.finished = true;
             return Ok(());
         }
-        self.accept(required)?;
+        self.accept_with_policy(required, socket.policy.take())?;
         let drain = socket.drain_on_error;
         let vectored = socket.vectored;
         let halves = tokio::io::split(socket.stream());

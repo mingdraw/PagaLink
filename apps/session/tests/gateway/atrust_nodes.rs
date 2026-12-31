@@ -3,6 +3,9 @@ use super::*;
 use pagalink_core::{Engine, NodeQuestion};
 use pagalink_transport::mux::Flow;
 
+#[path = "atrust_names.rs"]
+mod native_name;
+
 #[cfg(all(target_os = "macos", feature = "demo"))]
 #[path = "atrust_download.rs"]
 mod download;
@@ -83,6 +86,90 @@ async fn serve_target(
     while engine.status(id.profile).unwrap().phase != Phase::Ready {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[tokio::test]
+async fn nested_dns_wildcard_is_routed_and_a_refreshed_exception_revokes_the_flow() {
+    const DNS: &str = "10.0.0.53";
+    const NAME: &str = "registry.dev.corp.test";
+    LazyLock::force(&LOGIN_CONFIG);
+    timeout(WAIT, async {
+        let gateway = Gateway::new().await;
+        let cfg = config(&gateway);
+        let engine = Engine::new(&cfg)
+            .unwrap()
+            .with_test_plugins(support::plugin_dir());
+        let id = engine
+            .connect(cfg.profiles[0].id, Secret::new(SYNTHETIC_PASSWORD))
+            .unwrap();
+        serve_control(&gateway).await;
+        let node_addr = gateway.socket.local_addr().unwrap().to_string();
+        let mut resources = json!({"data":{
+            "appList":{"data":{
+                "appInfo":[{"apps":[{"id":"web","nodeGroupId":"n","addressList":[
+                    {"protocol":"tcp","port":"53","host":DNS},
+                    {"protocol":"tcp","port":PORT.to_string(),"host":BUSINESS}
+                ]}]}],
+                "config":{"nodeGroupConf":{"majorNodeGroup":{"id":"n"},
+                    "nodeGroupList":[{"id":"n","addressInfo":[{"type":"wan","address":node_addr}]}]
+                }}
+            }},
+            "sdpPolicy":{"data":{"clientOption":{"dnsOptionV2":{
+                "enable":1,"firstDNS":DNS,
+                "autoGenerateTunnelApp":{"enable":1,"dnsFilterConf":{
+                    "enable":1,"whiteList":["*.corp.test"],
+                    "blackList":["*.outside.corp.test","public.corp.test"]
+                }}
+            }}}}
+        }});
+        let publish = async |body: &Value, revision: u64| {
+            gateway.exchange(RESOURCE_PATH, "200 OK", &body.to_string()).await;
+            loop {
+                let status = engine.status(id.profile).unwrap();
+                if status.phase == Phase::Ready
+                    && status.snapshot.as_ref().is_some_and(|s| s.revision >= revision)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        publish(&resources, 1).await;
+        let target = |name| Target::new(name, PORT).unwrap();
+        let owner = |name| engine.diagnose(None, &target(name)).decision.owner();
+        assert_eq!(owner(NAME), Ok(id.profile));
+        for excluded in [
+            "corp.test", "badcorp.test", "public.corp.test", "db.outside.corp.test",
+        ] {
+            assert_eq!(owner(excluded), Err(Fault::NoRoute), "{excluded}");
+            assert!(engine.open(Some(id.profile), target(excluded)).await.is_err());
+        }
+        let (flow, mut node) = tokio::join!(engine.open(None, target(NAME)), async {
+            answer_split_dns(&gateway, DNS, NAME).await;
+            let (mut node, _) = node_init(&gateway).await;
+            authorize(&mut node, 0).await;
+            node
+        });
+        let (mut app, socket) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(flow.unwrap().relay(socket));
+        app.write_all(REQUEST).await.unwrap();
+        serve_http(&mut node).await;
+        let mut reply = vec![0; REPLY.len()];
+        app.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, REPLY);
+        engine.refresh(id).unwrap();
+        let mut resumed: Value = serde_json::from_str(&LOGIN_CONFIG).unwrap();
+        resumed["data"]["isLogin"] = 1.into();
+        gateway.exchange(CONFIG_PATH, "200 OK", &resumed.to_string()).await;
+        resources["data"]["sdpPolicy"]["data"]["clientOption"]["dnsOptionV2"]
+            ["autoGenerateTunnelApp"]["dnsFilterConf"]["blackList"] = json!(["*.dev.corp.test"]);
+        publish(&resources, 2).await;
+        assert_eq!(owner(NAME), Err(Fault::NoRoute));
+        assert_eq!(owner("public.corp.test"), Ok(id.profile));
+        let _ = relay.await.unwrap();
+        assert_eq!(app.read(&mut reply).await.unwrap(), 0);
+        engine.shutdown().await;
+    }).await.expect("aTrust DNS exclusion refresh timed out");
 }
 
 #[tokio::test]
