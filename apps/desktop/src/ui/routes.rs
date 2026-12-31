@@ -1228,7 +1228,7 @@ impl Dashboard {
                 Some(Source::Explicit) => "显式绑定",
                 Some(Source::Confirmed) => "已确认归属",
                 Some(Source::Automatic) if d.egress_match.is_some() => "流量出口",
-                Some(Source::Automatic) => "企业 VPN 路由",
+                Some(Source::Automatic) => "VPN 路由",
                 Some(Source::Preferred) => "首选 VPN",
                 Some(Source::LocalNetwork) => "局域网直连",
                 None => "无匹配规则",
@@ -1244,7 +1244,7 @@ impl Dashboard {
                 owners(&d.decision.owners)
             };
             let policy = match d.authorization {
-                Ok(_) if mihomo => format!("未命中企业 VPN → 流量出口（{owner}） · {}",transport.label()),
+                Ok(_) if mihomo => format!("未命中 VPN → 流量出口（{owner}） · {}", transport.label()),
                 Ok(rev) if !ip => {
                     format!("{owner}  ·  资源版本 {rev} 匹配域名，连接时校验解析结果和端口。")
                 }
@@ -1327,7 +1327,7 @@ impl Dashboard {
                 let label = if mihomo {
                     format!("流量出口 · {alias}")
                 } else {
-                    format!("未命中企业 VPN → {alias}（出口未启用，仅预览）")
+                    format!("未命中 VPN → {alias}（出口未启用，仅预览）")
                 };
                 let (action,color)=match &exit.rule {
                     Some(rule)=>{
@@ -1374,7 +1374,7 @@ impl Dashboard {
             for (name, value, accent) in [
                 ("01 选路依据", kind.to_string(), c.cyan),
                 ("02 目标归属", owner, c.blue),
-                ("03 企业 VPN 匹配", owners(&d.advertised_by), c.violet),
+                ("03 VPN 匹配", owners(&d.advertised_by), c.violet),
                 (
                     "04 域名解析",
                     if ip {

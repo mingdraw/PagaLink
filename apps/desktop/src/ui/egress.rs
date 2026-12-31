@@ -350,7 +350,7 @@ impl Dashboard {
                 .justify_between()
                 .child(head)
                 .child(text(
-                    "添加 Clash 订阅后，未命中企业 VPN 的剩余流量可经由出口规则与策略组分流。",
+                    "添加 Clash 订阅后，未命中 VPN 的剩余流量可经由出口规则与策略组分流。",
                     11.5,
                     c.sub,
                 ))

@@ -277,7 +277,7 @@ impl MenuState {
             &MenuItem::new(&self.entrance, false, None),
             &MenuItem::new(self.summary(), false, None),
             &PredefinedMenuItem::separator(),
-            &item("断开全部企业 VPN", Command::StopMatrix, can_stop),
+            &item("断开全部 VPN", Command::StopMatrix, can_stop),
         ])
         .ok()?;
         if self.show_egress {

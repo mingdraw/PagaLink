@@ -32,7 +32,7 @@ pub enum AuthProblem {
     Locked,
     #[error("aTrust 在提交密码时返回 HTTP 422，请核对认证域和网关支持的登录方式")]
     Password,
-    #[error("网关要求绑定授信终端。请复制终端标识，按企业流程完成绑定后再连接")]
+    #[error("网关要求绑定授信终端。请复制终端标识，按网关要求完成绑定后再连接")]
     TerminalRequired,
     #[error("网关显示该终端正在等待管理员审批")]
     TerminalPending,
@@ -278,7 +278,7 @@ pub enum Fault {
     AuthParameters,
     #[error("已通过认证，但无法解析网关下发的资源")]
     ResourceResponse,
-    #[error("网关证书链不受信任，请向管理员核对证书链和企业根证书")]
+    #[error("网关证书链不受信任，请向管理员核对证书链和根证书")]
     CertificateIssuer,
     #[error("网关证书与填写的 IP 或域名不匹配，请向管理员确认与证书匹配的网关域名和端口")]
     CertificateName,
@@ -339,7 +339,7 @@ pub enum Fault {
     NodeTls,
     #[error("aTrust 接入节点的证书校验失败")]
     NodeCertificate,
-    #[error("aTrust 接入节点的证书链不受信任，请核对节点的企业根证书")]
+    #[error("aTrust 接入节点的证书链不受信任，请核对节点的根证书")]
     NodeIssuer,
     #[error("aTrust 接入节点的证书名称不匹配，请核对网关下发的节点地址")]
     NodeName,

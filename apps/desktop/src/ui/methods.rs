@@ -199,7 +199,7 @@ impl Dashboard {
             );
         }
         let note = if methods.passwords.is_empty() {
-            "未识别到可用的密码入口。若需跳转到企业登录页，请使用官方客户端。"
+            "未识别到可用的密码入口。若需跳转到浏览器登录页，请使用官方客户端。"
         } else if methods.passwords.len() == 1 {
             "登录时自动选中这个密码入口，提交前会重新核对。"
         } else {

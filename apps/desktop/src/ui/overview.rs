@@ -894,7 +894,7 @@ impl Dashboard {
                                             .child(
                                                 badge(
                                                     format!(
-                                                        "{} 种企业 VPN",
+                                                        "{} 种 VPN",
                                                         Protocol::MATRIX_SUPPORTED.len()
                                                     ),
                                                     c.muted,
@@ -933,7 +933,7 @@ impl Dashboard {
         };
         let online_tile = components::metric_tile(
             "shield-check",
-            "在线企业 VPN",
+            "在线 VPN",
             format!("{online} / {count}"),
             if online > 0 { c.good } else { c.muted },
             components::GaugeBar::single(online as f32 / count.max(1) as f32, c.good),
@@ -941,7 +941,7 @@ impl Dashboard {
         );
         let routes_tile = components::metric_tile(
             "route",
-            "企业路由",
+            "在线路由",
             live_routes.to_string(),
             c.cyan,
             components::GaugeBar::single(if live_routes > 0 { 1.0 } else { 0.0 }, c.cyan),
@@ -1537,12 +1537,12 @@ impl Dashboard {
             )
             .child(line(c))
             .child(
-                option("企业 VPN 并发上限", limit_hint)
+                option("VPN 并发上限", limit_hint)
                     .child(
                         div().flex_none().w(px(100.)).child(
                             Input::new(&self.fields[0])
                                 .id("vpn-flow-limit")
-                                .aria_label("企业 VPN 并发上限"),
+                                .aria_label("VPN 并发上限"),
                         ),
                     )
                     .child(btn(

@@ -208,7 +208,7 @@ impl ksni::Tray for Indicator {
                 .iter()
                 .any(|vpn| vpn.phase.active() && vpn.phase != Phase::Stopping);
             items.push(Self::item(
-                "断开全部企业 VPN",
+                "断开全部 VPN",
                 can_stop.then_some(Command::StopMatrix),
             ));
         }
