@@ -20,7 +20,7 @@ TOP = ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitign
        "docs/images/overview.png", "docs/images/tray-popover.png",
        "docs/images/routes.png", "docs/images/command-palette.png",
        "docs/images/mihomo.png", "docs/images/diagnosis.png",
-       "docs/images/welcome.png", "docs/images/egress-rules.png")
+       "docs/images/plugins.png", "docs/images/egress-rules.png")
 TREES = ("apps", "adapters", "crates", "third_party/ec-compat", "third_party/libreatrust-core",
          "third_party/tailscale-rs", "third_party/netstack-smoltcp", "third_party/hyper-util", "third_party/notices",
          "tests", "docs", "packaging", "scripts", ".github/workflows")

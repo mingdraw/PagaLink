@@ -66,7 +66,7 @@
 
 | 支持六种 VPN | 命令面板（⌘K / Ctrl+K） | 托盘控制面板（macOS / Windows） |
 | :---: | :---: | :---: |
-| ![支持六种 VPN](docs/images/welcome.png) | ![命令面板](docs/images/command-palette.png) | <img src="docs/images/tray-popover.png" alt="托盘控制面板" width="160" /> |
+| ![支持六种 VPN](docs/images/plugins.png) | ![命令面板](docs/images/command-palette.png) | <img src="docs/images/tray-popover.png" alt="托盘控制面板" width="160" /> |
 
 ## 下载与安装
 
