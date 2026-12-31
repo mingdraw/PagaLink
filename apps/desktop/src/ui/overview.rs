@@ -1444,7 +1444,7 @@ impl Dashboard {
             row()
                 .justify_between()
                 .child(header(
-                    "设置与日志",
+                    "设置",
                     "管理应用更新、本机访问、登录凭据和诊断日志",
                     c,
                 ))
@@ -1511,7 +1511,7 @@ impl Dashboard {
             .child(
                 option(
                     "显示流量出口",
-                    subtitle("开启后在连接概览顶部展示流量出口卡片。关闭仅隐藏概览卡片，不影响已启用的出口。", c),
+                    subtitle("开启后在连接概览顶部和托盘展示流量出口。关闭仅隐藏入口，不影响已启用的出口。", c),
                 )
                 .child(btn(
                     cx,
@@ -1586,15 +1586,6 @@ impl Dashboard {
                     },
                 )),
             );
-        if v.capabilities.supports_socks && v.capabilities.supports_tunnel {
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .h(px(156.))
-                    .flex_none()
-                    .child(self.socks_card(v, c, cx)),
-            );
-        }
         panel = panel.child(self.update_card(v, c, cx)).child(prefs);
         const AUTO_COLLAPSE_THRESHOLD: usize = 3;
         let saved_profiles: Vec<_> = v

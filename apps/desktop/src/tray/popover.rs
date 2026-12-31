@@ -84,8 +84,18 @@ fn desired_height(view: &View, visible_profiles: &[&Profile], search_open: bool)
             expanded_count as f32 * ROW_ACTIVE_H + (shown - expanded_count) as f32 * ROW_COMPACT_H;
         rows_h + shown.saturating_sub(1) as f32 + 10.
     };
-    // Both the local entrance and the independent egress have a fixed strip.
-    (2. + header_h + 1. + 2. * STRIP_H + alert_h + section_h + search_h + list_h + 10. + FOOTER_H)
+    // Reserve a strip for the local entrance, plus the egress strip when shown.
+    let egress_h = if view.config.show_egress { STRIP_H } else { 0. };
+    (2. + header_h
+        + 1.
+        + STRIP_H
+        + egress_h
+        + alert_h
+        + section_h
+        + search_h
+        + list_h
+        + 10.
+        + FOOTER_H)
         .min(540.)
 }
 
@@ -1192,7 +1202,9 @@ impl TrayPopover {
             .child(header)
             .child(line(c))
             .child(global_strip)
-            .child(egress_strip(v, c, Some(cx)))
+            .when(v.config.show_egress, |d| {
+                d.child(egress_strip(v, c, Some(cx)))
+            })
             .when(has_alert, |d| d.child(alerts.mb(px(8.))))
             .when_some(section_bar, |d, bar| d.child(bar))
             .when_some(search_bar, |d, bar| d.child(bar))
@@ -1874,7 +1886,9 @@ pub(crate) fn preview_card(view: &View, telemetry: &Telemetry, dark: bool, cx: &
         .child(header)
         .child(line(c))
         .child(global_strip)
-        .child(egress_strip(view, c, None))
+        .when(view.config.show_egress, |d| {
+            d.child(egress_strip(view, c, None))
+        })
         .when(has_alert, |d| d.child(alerts.mb(px(8.))))
         .when_some(section_bar, |d, bar| d.child(bar))
         .child(grouped_list)
@@ -1901,7 +1915,7 @@ mod tests {
     fn popover_toggles_vpns_jumps_to_conflicts_and_closes_on_escape(cx: &mut TestAppContext) {
         let mut cfg = Settings::default();
         let [a, b] = crate::desktop::demo(&mut cfg);
-        cfg.tunnel_enabled = cfg!(target_os = "macos");
+        cfg.tunnel_enabled = true;
         let (client, rx) = Client::for_test(cfg);
         client.test_status(ready_status(a, 1, vec![]));
         client.test_resumable(b, true);
@@ -2395,5 +2409,71 @@ mod tests {
         assert_eq!(win10.outer_radius(), None);
         assert_eq!(win10.footer_bottom_radius(), None);
         assert!(win10.draw_border());
+    }
+
+    #[gpui_kit::test]
+    fn popover_hides_egress_strip_and_shrinks_when_show_egress_disabled(cx: &mut TestAppContext) {
+        let mut cfg = Settings::default();
+        let _ = crate::desktop::demo(&mut cfg);
+        cfg.tunnel_enabled = true;
+        let (client, _rx) = Client::for_test(cfg);
+        let shown_h = popover_height(&client.view());
+
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(POPOVER_WIDTH), px(shown_h)), |w, cx| {
+            let view = cx.new(|cx| {
+                TrayPopover::new(
+                    client.clone(),
+                    Telemetry::shared(),
+                    Rc::new(|_, _| {}),
+                    Rc::new(|_, _| {}),
+                    w,
+                    cx,
+                )
+            });
+            Root::new(view, w, cx)
+        });
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("tray-egress-manage").visible());
+            assert_eq!(w.bounds().size.height, px(shown_h));
+        })
+        .unwrap();
+
+        let view = client.view();
+        let mut hidden_cfg = view.copy_config();
+        hidden_cfg.show_egress = false;
+        client.apply_test_save(view.version, hidden_cfg);
+        let hidden_h = popover_height(&client.view());
+        assert_eq!(hidden_h, shown_h - super::STRIP_H);
+
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+            assert!(w.try_find("tray-egress-manage").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert_eq!(w.bounds().size.height, px(hidden_h));
+        })
+        .unwrap();
+
+        let view = client.view();
+        let mut restored_cfg = view.copy_config();
+        restored_cfg.show_egress = true;
+        client.apply_test_save(view.version, restored_cfg);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.refresh();
+            w.render_frame(cx);
+            assert!(w.find("tray-egress-manage").visible());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert_eq!(w.bounds().size.height, px(shown_h));
+        })
+        .unwrap();
     }
 }

@@ -850,7 +850,7 @@ fn render_demo(
         cfg.tunnel_all = matches!(status, pagalink_tun::Status::Fallback(_));
         let client = detached(cfg);
         client.test_capabilities(pagalink_app_core::Capabilities {
-            supports_socks: true,
+            supports_socks: false,
             supports_tunnel: true,
             supports_service_install: true,
             supports_plugin_upgrade: true,
@@ -866,7 +866,6 @@ fn render_demo(
             Page::Home,
             Some(portable(false, ServiceState::Missing, Status::Off)),
         );
-        capture("portable-socks", Page::Preferences, None);
         capture(
             "portable-ready",
             Page::Home,
@@ -884,7 +883,6 @@ fn render_demo(
         );
         let active = portable(true, ServiceState::Ready, Status::Running);
         capture("portable-tunnel", Page::Home, Some(active));
-        capture("portable-proxy", Page::Preferences, None);
         capture(
             "portable-fallback",
             Page::Home,
@@ -1113,15 +1111,13 @@ fn render_demo(
         }
         let cfg = Settings {
             appearance: Appearance::Dark,
-            tunnel_enabled: cfg!(target_os = "macos"),
+            tunnel_enabled: true,
             profiles,
             ..Default::default()
         };
         let client = detached(cfg);
         client.test_plugins(view.plugins.clone());
-        if cfg!(target_os = "macos") {
-            client.test_tunnel(pagalink_tun::Status::Running);
-        }
+        client.test_tunnel(pagalink_tun::Status::Running);
         let route = |addr: &str| Resource {
             pattern: Pattern::parse(addr).unwrap(),
             first: 443,
@@ -1258,7 +1254,7 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
 
     let cfg = Settings {
         profiles: profiles.clone(),
-        tunnel_enabled: cfg!(target_os = "macos"),
+        tunnel_enabled: true,
         ..Default::default()
     };
     let client = Client::for_test(cfg).0;
@@ -1279,9 +1275,7 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
         resources: Default::default(),
     }));
     client.test_status(status);
-    if cfg!(target_os = "macos") {
-        client.test_tunnel(pagalink_tun::Status::Full);
-    }
+    client.test_tunnel(pagalink_tun::Status::Full);
     let route = |addr: &str| Resource {
         pattern: Pattern::parse(addr).unwrap(),
         first: 443,
@@ -1313,9 +1307,7 @@ fn render_popover_previews(cx: &mut App, base_view: &crate::backend::View, quit_
         ..Default::default()
     };
     let offline_client = Client::for_test(offline_cfg).0;
-    if cfg!(target_os = "macos") {
-        offline_client.test_service(pagalink_tun::ServiceState::Missing);
-    }
+    offline_client.test_service(pagalink_tun::ServiceState::Missing);
     let offline_view = (*offline_client.view()).clone();
     let offline_telemetry = Telemetry::shared();
 

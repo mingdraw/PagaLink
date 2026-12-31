@@ -198,6 +198,7 @@ struct MenuState {
     #[cfg(target_os = "linux")]
     tunnel: Option<bool>,
     vpns: Vec<Vpn>,
+    show_egress: bool,
     egress: Option<Vpn>,
 }
 
@@ -238,6 +239,7 @@ impl MenuState {
                     || view.config.tunnel_enabled))
                 .then_some(view.config.tunnel_enabled),
             vpns: view.matrix_profiles().map(entry).collect(),
+            show_egress: view.config.show_egress,
             egress: view.selected_egress().map(entry),
         }
     }
@@ -276,10 +278,16 @@ impl MenuState {
             &MenuItem::new(self.summary(), false, None),
             &PredefinedMenuItem::separator(),
             &item("断开全部企业 VPN", Command::StopMatrix, can_stop),
-            &item(&self.egress_title(), page(Page::Egress), true),
+        ])
+        .ok()?;
+        if self.show_egress {
+            menu.append_items(&[&item(&self.egress_title(), page(Page::Egress), true)])
+                .ok()?;
+        }
+        menu.append_items(&[
             &item("统一路由", page(Page::Rules), true),
             &item("路由诊断", page(Page::Diagnose), true),
-            &item("设置与日志", page(Page::Preferences), true),
+            &item("设置", page(Page::Preferences), true),
             &PredefinedMenuItem::separator(),
             &item("退出 PagaLink", Command::Exit, true),
         ])
@@ -633,13 +641,14 @@ mod tests {
 
         let six = MenuState::read(&client.view());
         assert_eq!(six.conflicts, 1);
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(six.socks, Some((socks_id, 28080, false)));
+        assert!(six.socks.is_none());
+        assert!(six.show_egress);
         let (top, offline) = partition_linux_vpns(&six.vpns);
         assert_eq!(top.len(), 6);
         assert!(offline.is_empty());
 
         let mut cfg = client.view().copy_config();
+        cfg.show_egress = false;
         for i in 6..8 {
             let mut p = Profile::demo(i % 2 == 1);
             p.alias = format!("extra_{i}");
@@ -647,6 +656,7 @@ mod tests {
         }
         client.apply_test_save(0, cfg);
         let eight = MenuState::read(&client.view());
+        assert!(!eight.show_egress);
         let (top, offline) = partition_linux_vpns(&eight.vpns);
         assert_eq!(top.len(), 2);
         assert_eq!(offline.len(), 6);

@@ -26,12 +26,12 @@
 - **多 VPN 并发与同址隔离**：六种 VPN 独立配置与连接，每个活动会话独占一个普通权限进程（`pagalink-session-<类型>`），单条会话断开、失效或崩溃不影响其他长连接；不依赖原厂客户端、后台服务、上游 CLI 或虚拟机。
 - **先选 VPN，再解析与连接**：基于全局实时路由索引按域名、IP、端口和传输协议选路；同址重叠路由在「统一路由 → 路由冲突」一键指定首选，或使用回环固定 TCP 映射分别访问。
 - **独立的[流量出口](docs/mihomo.md)（Clash / Mihomo）**：与 VPN 矩阵完全分离，支持保存多份 HTTPS 订阅并单活切换，启用和重连直接使用本地加密缓存；VPN 优先处理匹配流量，剩余流量在规则模式下依次匹配跨订阅自定义出口规则与订阅内置规则。
-- **三端统一虚拟网卡与本机入口**：macOS `utun`、Windows Wintun 与 Linux TUN 共用转发与分域内核，统一在「连接概览」手动安装和启停；默认「仅 VPN 流量」，出口就绪后已启用的网卡临时请求「全部流量」并在停用出口后恢复偏好；外层连接始终绑定物理出口防回环；Windows / Linux 在「设置」中独立保留默认关闭的回环 SOCKS5h 入口。
+- **三端统一虚拟网卡与本机入口**：macOS `utun`、Windows Wintun 与 Linux TUN 共用转发与分域内核，统一在「连接概览」手动安装和启停；默认「仅 VPN 流量」，出口就绪后已启用的网卡临时请求「全部流量」并在停用出口后恢复偏好；外层连接始终绑定物理出口防回环；三端桌面均不再启用统一 SOCKS5h 代理，保留固定 TCP 映射。
 - **[跨 VPN 快速文件传输](docs/cross-vpn-transfer.md)（PagaShell 联动）**：桌面端通过当前用户私有本地 IPC（Unix 域套接字 / Windows 命名管道）自动识别并承接配套 PagaShell 的两路 SSH/SFTP 文件流，本机内存分块中转，无需开启虚拟网卡、配置端口映射或打通网段。
 - **全新盾牌图标、仪表盘与托盘控制**：曲线盾牌应用与托盘图标、顶部居中胶囊导航（连接概览 / 统一路由 / 路由诊断 / 日志 / 插件管理 / 设置）、三卡控制区（实时吞吐、虚拟网卡、流量出口；在设置中隐藏出口后前两卡按 2:1 展示）、四项关键指标与固定 3 列 VPN 矩阵、七种协议专属双色矢量图标、`⌘K / Ctrl+K` 命令面板，以及 macOS / Windows GPU 托盘控制面板（含虚拟网卡与流量出口双控；Linux 提供精简 D-Bus 菜单）。
-- **分项凭据、发布证明与组件增量更新**：通过 macOS 钥匙串、Windows 凭据库或 Linux Secret Service 保护敏感材料；Windows / Linux 官方包通过内置 Sigstore 离线校验发布证明授权安装网卡服务；主程序支持 IPC 20–33（本地出口规则需 Mihomo 0.2.0+ 与 IPC 32+ 的 `CLASH_EGRESS`，业务 UDP 与 Windows / Linux 透明接管需 IPC 31+ 的 `DATAGRAMS` / `PHYSICAL_EGRESS`）；自 `v0.2.0` 起支持组件独立版本、按文件增量更新与安全 Markdown 更新说明弹窗。
+- **分项凭据、发布证明与组件增量更新**：通过 macOS 钥匙串、Windows 凭据库或 Linux Secret Service 保护敏感材料；Windows / Linux 官方包通过内置 Sigstore 离线校验发布证明授权安装网卡服务；主程序支持 IPC 20–34（本地出口规则需 Mihomo 0.2.0+ 与 IPC 32+ 的 `CLASH_EGRESS`，业务 UDP 与 Windows / Linux 透明接管需 IPC 31+ 的 `DATAGRAMS` / `PHYSICAL_EGRESS`）；自 `v0.2.0` 起支持组件独立版本、按文件增量更新与安全 Markdown 更新说明弹窗。
 
-> 桌面虚拟网卡支持七种插件转发 IPv4 与域名的 TCP 和 UDP（UDP 需协商 `DATAGRAMS` 并经网关或节点授权，Clash 策略组和所选节点也需支持 UDP）。仅 Mihomo 另支持 IPv6 单播地址和网段绑定。固定 TCP 映射和 Windows / Linux 的回环 SOCKS5 入口仍只转发 TCP，暂不支持 ICMP。Windows / Linux 网卡组件与移动端 SDK 的验收边界见[无头内核与虚拟网卡](docs/headless-and-tun.md)。
+> 桌面虚拟网卡支持七种插件转发 IPv4 与域名的 TCP 和 UDP（UDP 需协商 `DATAGRAMS` 并经网关或节点授权，Clash 策略组和所选节点也需支持 UDP）。仅 Mihomo 另支持 IPv6 单播地址和网段绑定。固定 TCP 映射仍只转发 TCP，暂不支持 ICMP。Windows / Linux 网卡组件与移动端 SDK 的验收边界见[无头内核与虚拟网卡](docs/headless-and-tun.md)。
 
 在「设置」中可统一设置每个 VPN 的并发上限，范围为 1–65535，默认 64。每个 VPN 独立统计 TCP 连接和 UDP 关联的总数。保存后新连接立即按新值判断，调低上限不会断开已有连接。Clash 流量出口不设固定并发上限。该功能需要主程序与插件协商 IPC 33 的 `HOST_FLOW_LIMITS`，旧插件仍最多支持 64 条。
 
@@ -40,7 +40,7 @@
 ```text
 入口层
   虚拟网卡（macOS utun / Windows Wintun / Linux TUN）
-  回环 SOCKS5h 与固定 TCP 映射（Windows / Linux / VPN）
+  固定 TCP 映射（指定 VPN）
   PagaShell 本机文件 IPC（私有 Unix 套接字 / Windows 命名管道）
                          │
                          ▼
@@ -52,7 +52,7 @@
 ```
 
 - **无头共享控制面**：桌面 UI 与移动端 UniFFI SDK 共用 [app-core](crates/app-core/src) 与 [tun-core](crates/tun-core/src)，界面通过有界命令队列提交操作并订阅不可变视图；移动端构建与宿主接入见[无头内核与虚拟网卡](docs/headless-and-tun.md)。
-- **进程隔离与独立插件**：桌面每种 VPN 单独构建为 `pagalink-session-<类型>`，主程序与会话通过版本化标准输入输出管道协商 IPC 20–33，旧会话或单条插件故障不影响其他通道；详见[插件架构与接入](docs/plugins.md)。
+- **进程隔离与独立插件**：桌面每种 VPN 单独构建为 `pagalink-session-<类型>`，主程序与会话通过版本化标准输入输出管道协商 IPC 20–34，旧会话或单条插件故障不影响其他通道；详见[插件架构与接入](docs/plugins.md)。
 - **最小权限网卡服务**：`pagalink-network-service` 只执行受限的路由、DNS 与网卡操作，不接触登录凭据或决定业务归属；Windows / Linux 通过离线校验的官方发布证明绑定主程序与服务摘要，详见[实现说明](docs/architecture.md)。
 - **流量出口内核边界**：Clash(Mihomo) 通过统一的 `ClashCore` 抽象调用静态链接的 Go Mihomo 内核，保持物理出口防回环与离线缓存回放；Rust 候选内核评估结果见[验证记录](docs/rust-clash-poc.md)。
 
@@ -105,7 +105,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 3. **启用网络入口与联动传输**：
    - **虚拟网卡**：在 macOS、Windows 和 Linux 上均位于「连接概览」。首次使用时点击「安装组件」并完成授权，按需点击「启用」。默认「仅 VPN 流量」，出口就绪后已启用的网卡临时请求「全部流量」，关闭出口后恢复原偏好；若网卡回退到仅 VPN，请查看提示并手动重试。
    - **安装条件与发布证明**：详见[组件安装与验证](docs/headless-and-tun.md)。请完整解压带发布证明的官方 Windows / Linux 包，保留程序同目录下的网卡组件和 `Resources`。Windows 通过 UAC 授权，首次安装或本地驱动校验失败时需联网下载并校验 Wintun；Linux 通过 polkit 授权，需要 systemd、TUN 和支持分域 DNS 的 systemd-resolved。旧包没有该证明时请更新完整应用。
-   - **本机代理（Windows / Linux）**：在「设置」中独立启停。回环 SOCKS5 默认关闭，从 `28080` 起避让占用，用户名为 `pagalink`，每次重建监听时更换随机密码；按域名分流请使用 SOCKS5h。macOS 不监听 SOCKS5 端口，请取消指向旧端口的系统或浏览器代理。
+   - **统一入口与兼容说明**：三端桌面均不再启动统一 SOCKS5 监听，请取消指向旧端口的系统或浏览器代理；设置中关闭「显示流量出口」会同时隐藏连接概览顶部和托盘中的流量出口入口（不影响已启用的出口）。
    - **固定 TCP 映射**：适用于不支持代理的数据库或 SSH 工具（仅监听 `127.0.0.1`，无额外认证，注意保留服务端证书/主机密钥校验）。
    - **[跨 VPN 复制文件](docs/cross-vpn-transfer.md)**：连接两条 VPN 后，在配套 PagaShell 的「新建文件传输」中直接选择两台原有 SSH 服务。两端均命中时自动显示「PagaLink 快速」，无需配对、配置映射或启用虚拟网卡，分别核对 SSH 指纹后即可双向拖放。
 
@@ -180,7 +180,7 @@ cargo fmt --all -- --check
 | [docs/headless-and-tun.md](docs/headless-and-tun.md) | 无头控制面、五端网卡与出口、组件安装回退、移动端 SDK 和实机验收 |
 | [docs/protocols.md](docs/protocols.md) | 七种 VPN 协议配置、认证域、终端授信、证书例外、空闲保活与排查 |
 | [docs/mihomo.md](docs/mihomo.md) | 订阅链接、规则顺序、策略组、平台接管范围和多 VPN 分流 |
-| [docs/plugins.md](docs/plugins.md) | 插件注册表、IPC 20–33 兼容性、单插件构建与新增协议步骤 |
+| [docs/plugins.md](docs/plugins.md) | 插件注册表、IPC 20–34 兼容性、单插件构建与新增协议步骤 |
 | [docs/rust-clash-poc.md](docs/rust-clash-poc.md) | Rust 内核评估、实测边界和继续使用 Go Mihomo 的原因 |
 | [docs/releases.md](docs/releases.md) | 自动更新校验、资源清单、提交约定、升级日志检索与六平台发布 |
 | [docs/gateway-checklist.md](docs/gateway-checklist.md) | 真实网关验收步骤与可重复本机回环联调 |

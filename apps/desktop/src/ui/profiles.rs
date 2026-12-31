@@ -741,7 +741,7 @@ impl Dashboard {
                     ))
                 })
                 .when(node && !v.temporary, |form| {
-                    form.child(subtitle("登录成功后自动加密保存设备身份，下次连接时直接复用。可在「设置与日志」移除。", c))
+                    form.child(subtitle("登录成功后自动加密保存设备身份，下次连接时直接复用。可在「设置」移除。", c))
                 })
                 .when(!v.temporary && !node, |form| {
                     form.child(row().child(btn(

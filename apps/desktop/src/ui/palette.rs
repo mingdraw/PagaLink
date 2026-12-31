@@ -409,7 +409,7 @@ impl Dashboard {
             (
                 "palette-prefs",
                 "settings",
-                "设置与日志",
+                "设置",
                 "外观、凭据、更新与诊断报告",
                 Page::Preferences,
             ),

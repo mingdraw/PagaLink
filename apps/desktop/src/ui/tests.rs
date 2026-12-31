@@ -1893,10 +1893,7 @@ fn add_chinese_profile_and_login_requires_explicit_secret(cx: &mut TestAppContex
         assert!(!p.skip_node_certificate_check && p.device_id.is_none());
         assert_eq!(p.gateway, "https://vpn.example:8443");
         assert!(w.try_find("本机入口").is_none());
-        assert_eq!(
-            view.config.entries.len(),
-            usize::from(!cfg!(target_os = "macos"))
-        );
+        assert_eq!(view.config.entries.len(), 0);
         assert!(
             view.config
                 .entries
@@ -2747,15 +2744,8 @@ fn service_management_is_explicit_and_separate_from_toggling(cx: &mut TestAppCon
     }
 }
 
-const DESKTOP_WITH_PROXY: pagalink_app_core::Capabilities = pagalink_app_core::Capabilities {
-    supports_socks: true,
-    supports_tunnel: true,
-    supports_service_install: true,
-    supports_plugin_upgrade: true,
-};
-
 #[gpui_kit::test]
-fn overview_keeps_tunnel_controls_and_settings_keeps_proxy_controls(cx: &mut TestAppContext) {
+fn overview_keeps_tunnel_controls_and_settings_hides_proxy_controls(cx: &mut TestAppContext) {
     use pagalink_tun::{ServiceState, Status};
     for (width, height) in [(860., 600.), (1080., 725.)] {
         mount(
@@ -2764,27 +2754,33 @@ fn overview_keeps_tunnel_controls_and_settings_keeps_proxy_controls(cx: &mut Tes
             height,
             Settings {
                 profiles: vec![Profile::demo(false)],
+                entries: vec![Entry::socks(None, 28080)],
                 ..Default::default()
             },
             |w, client, rx, cx| {
-                client.test_capabilities(DESKTOP_WITH_PROXY);
+                let legacy = client.view().config.entries.first().map(|e| e.id);
+                client.test_capabilities(pagalink_app_core::Capabilities::native());
                 client.test_service(ServiceState::Missing);
                 w.render_frame(cx);
-                let entry = client
-                    .view()
-                    .config
-                    .entries
-                    .iter()
-                    .find(|e| e.kind.profile().is_none())
-                    .unwrap()
-                    .id;
-                let toggle = SharedString::from(format!("switch-{entry}"));
-                assert!(w.try_find(toggle.clone()).is_none());
+                assert!(client.view().config.entries.is_empty());
                 assert!(w.find("install-service").visible());
                 assert!(w.try_find("toggle-tunnel").is_none());
+                assert!(w.try_find("本机代理").is_none());
+                if let Some(id) = legacy {
+                    assert!(
+                        w.try_find(SharedString::from(format!("switch-{id}")))
+                            .is_none()
+                    );
+                }
                 w.click("prefs", cx);
-                assert_eq!(w.find(toggle.clone()).label(), Some("启用"));
                 assert!(w.try_find("install-service").is_none());
+                assert!(w.try_find("本机代理").is_none());
+                if let Some(id) = legacy {
+                    assert!(
+                        w.try_find(SharedString::from(format!("switch-{id}")))
+                            .is_none()
+                    );
+                }
                 w.click("layout-dashboard", cx);
                 client.test_service(ServiceState::Ready);
                 w.render_frame(cx);
@@ -2798,40 +2794,27 @@ fn overview_keeps_tunnel_controls_and_settings_keeps_proxy_controls(cx: &mut Tes
                 w.click("toggle-tunnel", cx);
                 apply(client, &rx, w, cx);
                 assert!(client.view().config.tunnel_enabled);
-                assert!(!client.view().config.entries[0].enabled);
+                assert!(client.view().config.entries.is_empty());
                 client.test_tunnel(Status::Running);
                 w.render_frame(cx);
                 assert_eq!(w.find("toggle-tunnel").label(), Some("停用"));
                 w.click("prefs", cx);
                 assert!(w.try_find("toggle-tunnel").is_none());
-                assert!(w.find(toggle.clone()).visible());
-                w.click(toggle.clone(), cx);
-                apply(client, &rx, w, cx);
-                assert_eq!(w.find(toggle.clone()).label(), Some("停用"));
-                assert!(
-                    client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
-                );
+                assert!(w.try_find("本机代理").is_none());
                 w.click("layout-dashboard", cx);
                 w.click("toggle-tunnel", cx);
                 apply(client, &rx, w, cx);
                 client.test_tunnel(Status::Off);
                 w.render_frame(cx);
                 assert_eq!(w.find("toggle-tunnel").label(), Some("启用"));
-                assert!(w.try_find(toggle.clone()).is_none());
-                w.click("prefs", cx);
-                assert_eq!(w.find(toggle).label(), Some("停用"));
-                assert!(
-                    !client.view().config.tunnel_enabled && client.view().config.entries[0].enabled
-                );
                 assert!(rx.try_recv().is_err());
             },
         );
     }
 }
 
-#[cfg(target_os = "macos")]
 #[gpui_kit::test]
-fn mac_tunnel_controls_do_not_need_or_restore_a_socks_listener(cx: &mut TestAppContext) {
+fn desktop_tunnel_controls_do_not_need_or_restore_a_socks_listener(cx: &mut TestAppContext) {
     let p = Profile::demo(false);
     let cfg = Settings {
         entries: vec![Entry::socks(None, 28080), Entry::socks(Some(p.id), 11080)],
@@ -2867,7 +2850,6 @@ fn mac_tunnel_controls_do_not_need_or_restore_a_socks_listener(cx: &mut TestAppC
     });
 }
 
-#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn retry_full_capture_without_restarting_the_tunnel(cx: &mut TestAppContext) {
     let cfg = Settings {
@@ -2904,8 +2886,13 @@ fn unified_port_is_prefilled_and_rechecked_on_save(cx: &mut TestAppContext) {
         ..Default::default()
     };
     mount(cx, 1080., 725., cfg, |w, client, rx, cx| {
-        client.test_capabilities(DESKTOP_WITH_PROXY);
-        w.click("prefs", cx);
+        client.test_capabilities(pagalink_app_core::Capabilities {
+            supports_socks: true,
+            supports_tunnel: false,
+            supports_service_install: false,
+            supports_plugin_upgrade: true,
+        });
+        w.render_frame(cx);
         let id = client.view().config.entries[1].id;
         let button = |name: &str| SharedString::from(format!("{name}-{id}"));
         assert!(w.try_find("global").is_none() && w.try_find(button("del")).is_none());
@@ -3035,10 +3022,7 @@ fn fixed_mapping_requires_separate_opt_in_and_global_block_is_sticky(cx: &mut Te
         assert!(rx.is_empty());
         w.click(SharedString::from(format!("del-{}", entry.id)), cx);
         apply(client, &rx, w, cx);
-        assert_eq!(
-            client.view().config.entries.len(),
-            usize::from(!cfg!(target_os = "macos"))
-        );
+        assert_eq!(client.view().config.entries.len(), 0);
     });
 }
 

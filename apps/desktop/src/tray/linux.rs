@@ -142,18 +142,20 @@ impl ksni::Tray for Indicator {
                 Some(Command::ToggleSocks(id, self.state.version)),
             ));
         }
-        items.push(Self::item(&self.state.egress_title(), page(Page::Egress)));
-        if let Some(exit) = &self.state.egress
-            && let Some((_, action)) = exit.action(self.state.version)
-        {
-            items.push(Self::item(
-                if exit.phase.active() {
-                    "停用出口"
-                } else {
-                    "启用出口"
-                },
-                Some(action),
-            ));
+        if self.state.show_egress {
+            items.push(Self::item(&self.state.egress_title(), page(Page::Egress)));
+            if let Some(exit) = &self.state.egress
+                && let Some((_, action)) = exit.action(self.state.version)
+            {
+                items.push(Self::item(
+                    if exit.phase.active() {
+                        "停用出口"
+                    } else {
+                        "启用出口"
+                    },
+                    Some(action),
+                ));
+            }
         }
         if self.state.conflicts > 0 {
             items.push(Self::item(
@@ -214,7 +216,7 @@ impl ksni::Tray for Indicator {
             MenuItem::Separator,
             Self::item("统一路由", page(Page::Rules)),
             Self::item("路由诊断", page(Page::Diagnose)),
-            Self::item("设置与日志", page(Page::Preferences)),
+            Self::item("设置", page(Page::Preferences)),
             MenuItem::Separator,
             Self::item("退出 PagaLink", Some(Command::Exit)),
         ]);

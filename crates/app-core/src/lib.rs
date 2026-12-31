@@ -40,7 +40,7 @@ impl Capabilities {
         Self {
             supports_tunnel: desktop || cfg!(any(target_os = "android", target_os = "ios")),
             supports_service_install: desktop,
-            supports_socks: cfg!(any(target_os = "windows", target_os = "linux")),
+            supports_socks: false,
             supports_plugin_upgrade: desktop,
         }
     }

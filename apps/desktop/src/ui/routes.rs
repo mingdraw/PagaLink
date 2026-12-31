@@ -15,12 +15,8 @@ impl PathCheck {
     }
 }
 
-fn mapping_parent(v: &View, profile: Option<Uuid>) -> Page {
-    match profile {
-        Some(id) => Page::Details(id),
-        None if v.capabilities.supports_tunnel => Page::Preferences,
-        None => Page::Home,
-    }
+fn mapping_parent(profile: Option<Uuid>) -> Page {
+    profile.map_or(Page::Home, Page::Details)
 }
 
 impl Dashboard {
@@ -104,7 +100,7 @@ impl Dashboard {
         let id = e.id;
         let address = format!("127.0.0.1:{}", e.port);
         let binding = e.kind.profile();
-        let page = mapping_parent(v, binding);
+        let page = mapping_parent(binding);
         let socks = matches!(e.kind, EntryKind::Socks { .. });
         let label = match &e.kind {
             EntryKind::Socks { .. } => format!("SOCKS5   ·   {address}"),
@@ -287,7 +283,7 @@ impl Dashboard {
             return;
         };
         let view = self.client.view();
-        let back = mapping_parent(&view, profile);
+        let back = mapping_parent(profile);
         let mut cfg = view.copy_config();
         let mut entry = if let Some(profile) = profile {
             let ipv6 = cfg
@@ -456,7 +452,7 @@ impl Dashboard {
         c: Colors,
         cx: &mut Ui,
     ) -> Div {
-        let back = mapping_parent(v, profile);
+        let back = mapping_parent(profile);
         let mut content = col().child(self.input("本机监听端口", &self.fields[0], c));
         if let Some(id) = profile {
             content = content
@@ -599,11 +595,11 @@ impl Dashboard {
             ServiceState::Ready => ("仅接管 VPN 路由和域名，普通外网沿用原网络。", c.sub),
             ServiceState::Unavailable => ("组件不可用，请检查安装包和系统网络服务。", c.warn),
             ServiceState::UntrustedPackage => (
-                "无法验证组件来源，请重新解压官方完整包。可在「设置」启用本机代理。",
+                "无法验证组件来源，请重新解压官方完整包。组件不可用时仍可使用固定 TCP 映射。",
                 c.warn,
             ),
             ServiceState::UnsupportedDns => (
-                "请检查 systemd-resolved，或在「设置」启用本机代理。",
+                "请检查 systemd-resolved，组件不可用时仍可使用固定 TCP 映射。",
                 c.warn,
             ),
         };

@@ -918,8 +918,8 @@ fn keep_entry(e: &Entry, needs_unified: &mut bool) -> bool {
     }
 }
 
-/// The macOS desktop uses utun directly. Strip even enabled legacy SOCKS
-/// entries before synchronization; do not probe or reserve a fallback port.
+/// Desktop platforms use the virtual NIC directly. Strip even enabled legacy
+/// SOCKS entries before synchronization; do not probe or reserve a fallback port.
 pub fn prepare_entries(config: &mut Settings) {
     prepare_for(config, Capabilities::native());
 }
@@ -2839,11 +2839,7 @@ mod tests {
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].gateway, "https://vpn.example");
         assert!(real.same_identity(&next.profiles[0]));
-        if cfg!(target_os = "macos") {
-            assert!(next.entries.is_empty() && !next.tunnel_enabled);
-        } else {
-            assert_eq!(next.entries, [shared]);
-        }
+        assert!(next.entries.is_empty() && !next.tunnel_enabled);
         assert_eq!(next.rules, [retained]);
         Router::compile(&next).unwrap();
         let unchanged = Arc::downgrade(&next);
@@ -2865,36 +2861,50 @@ mod tests {
         let mut cfg = Arc::unwrap_or_clone(
             live_settings(before.into(), false, Capabilities::native()).unwrap(),
         );
-        if cfg!(target_os = "macos") {
-            assert_eq!(cfg.entries.as_slice(), std::slice::from_ref(&map));
-            cfg.tunnel_enabled = true;
-            cfg.entries.push(Entry::socks(None, 31118));
-            prepare_entries(&mut cfg);
-            assert_eq!(cfg.entries, [map]);
-            let mut view = View {
-                config: cfg.into(),
-                ..Default::default()
-            };
-            view.tun = pagalink_tun::Status::Full;
-            assert!(view.unified_status().contains("全部流量"));
-            assert!(!view.unified_status().contains("127.0.0.1"));
-            return;
-        }
-        assert_eq!(cfg.entries.len(), 2);
-        assert_eq!(cfg.entries[0], map);
-        assert!(cfg.entries[1].kind.profile().is_none());
-        assert!(!cfg.entries[1].enabled && cfg.entries[1].port > 28080);
-        cfg.entries[1].port = 31117;
-        let old = cfg.clone();
+        assert_eq!(cfg.entries.as_slice(), std::slice::from_ref(&map));
+        cfg.tunnel_enabled = true;
         cfg.entries.push(Entry::socks(None, 31118));
         prepare_entries(&mut cfg);
-        assert_eq!(old, cfg);
-        assert!(cfg.profiles.contains(&profile));
-        let view = View {
+        assert_eq!(cfg.entries.as_slice(), std::slice::from_ref(&map));
+        let mut view = View {
             config: cfg.into(),
             ..Default::default()
         };
-        assert!(view.unified_status().contains("未启用  ·  127.0.0.1:31117"));
+        view.tun = pagalink_tun::Status::Full;
+        assert!(view.unified_status().contains("全部流量"));
+        assert!(!view.unified_status().contains("127.0.0.1"));
+
+        // Synthetic hosts with `supports_socks: true` still prepare one unified port.
+        let synthetic_caps = Capabilities {
+            supports_socks: true,
+            ..Capabilities::native()
+        };
+        let mut synthetic = Settings {
+            profiles: vec![profile.clone()],
+            entries: vec![Entry::socks(Some(profile.id), 11080), map.clone()],
+            ..Default::default()
+        };
+        prepare_for(&mut synthetic, synthetic_caps);
+        assert_eq!(synthetic.entries.len(), 2);
+        assert_eq!(synthetic.entries[0], map);
+        assert!(synthetic.entries[1].kind.profile().is_none());
+        assert!(!synthetic.entries[1].enabled && synthetic.entries[1].port > 28080);
+        synthetic.entries[1].port = 31117;
+        let old = synthetic.clone();
+        synthetic.entries.push(Entry::socks(None, 31118));
+        prepare_for(&mut synthetic, synthetic_caps);
+        assert_eq!(old, synthetic);
+        assert!(synthetic.profiles.contains(&profile));
+        let synthetic_view = View {
+            capabilities: synthetic_caps,
+            config: synthetic.into(),
+            ..Default::default()
+        };
+        assert!(
+            synthetic_view
+                .unified_status()
+                .contains("未启用  ·  127.0.0.1:31117")
+        );
     }
 
     #[test]
