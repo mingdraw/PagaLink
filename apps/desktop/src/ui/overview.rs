@@ -1420,6 +1420,25 @@ impl Dashboard {
         order::card_source(card_node, v, index, preview_info, c, cx)
     }
 
+    fn edited_vpn_flow_limit(&self, cx: &App) -> Option<std::num::NonZeroU16> {
+        let input = self.fields[0].read(cx).value();
+        let value = input.trim();
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+
+    pub(super) fn save_vpn_flow_limit(&mut self, _: &mut Window, cx: &mut Ui) {
+        if let Some(limit) = self.edited_vpn_flow_limit(cx)
+            && limit != self.client.view().config.vpn_flow_limit
+        {
+            let mut cfg = self.client.view().copy_config();
+            cfg.vpn_flow_limit = limit;
+            self.save(cfg, Page::Preferences);
+        }
+    }
+
     pub(super) fn preferences(&self, v: &View, c: Colors, cx: &mut Ui) -> Div {
         let mut panel = col().child(
             row()
@@ -1458,24 +1477,41 @@ impl Dashboard {
         )
         .flex_none();
         let enabled = v.config.forbid_forward;
-        let option = |name: &'static str, hint: &'static str| {
+        let option = |name: &'static str, hint: Div| {
             row().justify_between().child(
                 col()
                     .flex_1()
                     .min_w_0()
                     .gap_0()
                     .child(title(name, 15., c.ink))
-                    .child(subtitle(hint, c)),
+                    .child(hint),
             )
         };
         let show_egress = v.config.show_egress;
+        let limit = self.edited_vpn_flow_limit(cx);
+        let can_save_limit =
+            limit.is_some_and(|n| n != v.config.vpn_flow_limit) && self.pending.is_none();
+        let limit_hint = if limit.is_none() {
+            let message = "请输入 1–65535 之间的正整数";
+            div().child(
+                text(message, 13., c.bad)
+                    .id("vpn-flow-limit-error")
+                    .role(Role::Alert)
+                    .aria_label(message),
+            )
+        } else {
+            subtitle(
+                "每个 VPN 的 TCP 和 UDP 合计，默认 64 条。流量出口不受此限制。",
+                c,
+            )
+        };
         let prefs = card(c)
-            .child(option("外观", "自动跟随系统，或固定为浅色、深色模式。").child(modes))
+            .child(option("外观", subtitle("自动跟随系统，或固定为浅色、深色模式。", c)).child(modes))
             .child(line(c))
             .child(
                 option(
                     "显示流量出口",
-                    "开启后在连接概览顶部展示流量出口卡片。关闭仅隐藏概览卡片，不影响已启用的出口。",
+                    subtitle("开启后在连接概览顶部展示流量出口卡片。关闭仅隐藏概览卡片，不影响已启用的出口。", c),
                 )
                 .child(btn(
                     cx,
@@ -1501,9 +1537,29 @@ impl Dashboard {
             )
             .child(line(c))
             .child(
+                option("企业 VPN 并发上限", limit_hint)
+                    .child(
+                        div().flex_none().w(px(100.)).child(
+                            Input::new(&self.fields[0])
+                                .id("vpn-flow-limit")
+                                .aria_label("企业 VPN 并发上限"),
+                        ),
+                    )
+                    .child(btn(
+                        cx,
+                        c,
+                        "save-vpn-flow-limit",
+                        "check",
+                        "保存",
+                        if can_save_limit { Style::Primary } else { Style::Disabled },
+                        Self::save_vpn_flow_limit,
+                    )),
+            )
+            .child(line(c))
+            .child(
                 option(
                     "禁用无认证的 TCP 转发",
-                    "开启后关闭所有固定映射，重新允许后仍需逐项启用。",
+                    subtitle("开启后关闭所有固定映射，重新允许后仍需逐项启用。", c),
                 )
                 .child(btn(
                     cx,

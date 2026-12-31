@@ -1576,6 +1576,52 @@ async fn t11_concurrent_limit_and_slow_handshake_do_not_block_another_project() 
     closed(&mut stall).await;
 }
 
+#[tokio::test]
+async fn vpn_flow_limit_changes_live_per_session_without_closing_existing_connections() {
+    let mut lab = Lab::new(false).await;
+    lab.both().await;
+    let session = lab.engine.status(lab.a).unwrap().id;
+    // Exceed both the old session limit (64) and the listener's pending
+    // handshake budget (96) through the same fixed mapping.
+    lab.cfg.vpn_flow_limit = 100.try_into().unwrap();
+    lab.engine.configure(&lab.cfg).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..100 {
+        let mut s = lab.socket(0).await;
+        greeting(&mut s, "A 10.0.0.8:5432\n").await;
+        held.push(s);
+    }
+    let db = Target::new(DB, 5432).unwrap();
+    assert!(matches!(
+        lab.engine.open(Some(lab.a), db.clone()).await,
+        Err(Fault::Busy)
+    ));
+    lab.cfg.vpn_flow_limit = 2.try_into().unwrap();
+    lab.engine.configure(&lab.cfg).unwrap();
+    assert_eq!(lab.engine.status(lab.a).unwrap().flows, 100);
+    echo(&mut held[99], "still open after lowering").await;
+    assert!(matches!(
+        lab.engine.open(Some(lab.a), db.clone()).await,
+        Err(Fault::Busy)
+    ));
+    let mut b = lab.socket(1).await;
+    greeting(&mut b, "B 10.0.0.8:5432\n").await;
+    held.truncate(1);
+    lab.wait(lab.a, |s| s.flows == 1).await;
+    let mut a = lab.socket(0).await;
+    greeting(&mut a, "A 10.0.0.8:5432\n").await;
+    assert!(matches!(
+        lab.engine.open(Some(lab.a), db).await,
+        Err(Fault::Busy)
+    ));
+    assert_eq!(lab.engine.status(lab.a).unwrap().id, session);
+    echo(&mut held[0], "original").await;
+    echo(&mut a, "reused capacity").await;
+    echo(&mut b, "independent budget").await;
+    drop((a, b, held));
+    lab.finish().await;
+}
+
 // Local first-byte and interactive latency. Keep correctness assertions
 // deterministic, and report timings separately from the bulk/slow-peer case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -23,6 +23,9 @@ const DATAGRAMS: u64 = 1 << 5;
 // must not infer physical egress support from the plugin's version string.
 const PHYSICAL_EGRESS: u64 = 1 << 6;
 const CLASH_EGRESS: u64 = 1 << 7;
+// The host admits new flows using the current settings. No setting is sent
+// to the plugin and lowering a limit never tears down existing flows.
+const HOST_FLOW_LIMITS: u64 = 1 << 8;
 const MAX_NOTICE: usize = 1024;
 const DERP_RETRY_V1: u16 = 1;
 
@@ -46,7 +49,7 @@ impl IpcOffer {
     pub const CURRENT: Self = Self {
         min: BASELINE,
         max: VERSION,
-        supported: NOTICES | DATAGRAMS | PHYSICAL_EGRESS,
+        supported: NOTICES | DATAGRAMS | PHYSICAL_EGRESS | HOST_FLOW_LIMITS,
         required: 0,
     };
     pub const ATRUST: Self = Self {
@@ -61,7 +64,8 @@ impl IpcOffer {
             | CLASH_CONFIG
             | DATAGRAMS
             | PHYSICAL_EGRESS
-            | CLASH_EGRESS,
+            | CLASH_EGRESS
+            | HOST_FLOW_LIMITS,
         required: CLASH,
     };
 
@@ -88,6 +92,7 @@ impl IpcOffer {
                     | DATAGRAMS
                     | PHYSICAL_EGRESS
                     | if version >= 32 { CLASH_EGRESS } else { 0 }
+                    | if version >= 33 { HOST_FLOW_LIMITS } else { 0 }
             }
             27.. => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS | CLASH_CONFIG,
             26 => NOTICES | ATRUST_INITIAL_MAC | CLASH | CLASH_DETAILS,
@@ -156,6 +161,10 @@ impl IpcSession {
 
     pub fn physical_egress(self) -> bool {
         self.agreement.enabled & PHYSICAL_EGRESS != 0
+    }
+
+    pub fn host_flow_limits(self) -> bool {
+        self.agreement.enabled & HOST_FLOW_LIMITS != 0
     }
 
     pub fn supports_terminal_selection(self) -> bool {

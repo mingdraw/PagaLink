@@ -1480,6 +1480,43 @@ fn egress_only_shows_welcome_and_hiding_egress_uses_two_to_one_hero(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn preferences_validate_and_save_per_vpn_concurrency(cx: &mut TestAppContext) {
+    const FIELD: &str = "vpn-flow-limit";
+    let (client, rx, window) = open_dashboard(cx, 860., 690., Settings::default());
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("prefs", cx);
+        assert_eq!(w.find(FIELD).value(), Some("64"));
+        for value in ["0", "+2", "1.5", "65536", "abc"] {
+            w.click(FIELD, cx);
+            select_all(w, cx);
+            w.input(value, cx);
+            w.click("save-vpn-flow-limit", cx);
+            assert!(rx.is_empty());
+        }
+        w.click(FIELD, cx);
+        select_all(w, cx);
+        w.input("128", cx);
+        w.click("save-vpn-flow-limit", cx);
+        apply(&client, &rx, w, cx);
+        assert_eq!(client.view().config.vpn_flow_limit.get(), 128);
+        w.click("layout-dashboard", cx);
+        w.click("prefs", cx);
+        assert_eq!(w.find(FIELD).value(), Some("128"));
+        w.click(FIELD, cx);
+        select_all(w, cx);
+        w.input("1", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        apply(&client, &rx, w, cx);
+        assert_eq!(client.view().config.vpn_flow_limit.get(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn matrix_skips_missing_subscription_and_exit_starts_only_after_its_own_save(
     cx: &mut TestAppContext,
 ) {

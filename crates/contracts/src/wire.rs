@@ -17,10 +17,11 @@ pub use clash_cache::*;
 /// Frozen build-38 bootstrap and legacy session encoding.
 pub const BASELINE: u16 = 20;
 /// Highest implemented session protocol. Never used to guess a peer's version.
-pub const VERSION: u16 = 32;
+pub const VERSION: u16 = 33;
 /// Maximum unfragmented IPv4 UDP payload. Entrances also enforce their MTU.
 pub const MAX_DATAGRAM: usize = 65_507;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+/// Fixed admission limit of peers without host-managed flow limits.
 pub const MAX_FLOWS: usize = 64;
 pub const MAX_RESOURCES: usize = 8192;
 pub const CHUNK: usize = 16 * 1024;

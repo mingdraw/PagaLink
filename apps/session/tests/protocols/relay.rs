@@ -105,7 +105,27 @@ async fn relay_udp_is_authorized_separately_and_preserves_frames_in_both_directi
             .unwrap()
             .is_none()
     );
-    let mut peer = engine.transparent_udp(target).await.unwrap().unwrap();
+    let mut peer = engine
+        .transparent_udp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    // This live UDP association occupies the same enterprise budget as TCP.
+    engine
+        .configure(&Settings {
+            profiles: vec![p.clone()],
+            vpn_flow_limit: 1.try_into().unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.transparent(target.clone()).await,
+        Err(Fault::Busy)
+    ));
+    assert!(matches!(
+        engine.transparent_udp(target).await,
+        Err(Fault::Busy)
+    ));
     let (tx, mut rx) = peer.split();
     for n in [0, 3, 1200, 65507] {
         tx.send(vec![7; n]).await.unwrap();

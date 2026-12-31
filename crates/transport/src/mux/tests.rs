@@ -22,6 +22,162 @@ fn packet(id: SessionId, signal: Signal) -> Frame {
 }
 
 #[tokio::test]
+async fn legacy_mux_limits_mixed_flows_until_both_peers_delegate_admission() {
+    let old = IpcOffer {
+        max: 32,
+        ..IpcOffer::CURRENT
+    };
+    for (host, plugin) in [(old, IpcOffer::CURRENT), (IpcOffer::CURRENT, old)] {
+        let ipc = host.negotiate(plugin).unwrap().session(session());
+        let mux = Mux::new(Outbox::start(ipc, tokio::io::sink()));
+        let target = Target::new("echo.test", 443).unwrap();
+        let mut held = Vec::new();
+        for id in 1..=MAX_FLOWS as u64 {
+            let transport = if id % 2 == 0 {
+                Transport::Tcp
+            } else {
+                Transport::Udp
+            };
+            held.push(mux.register_for(id, target.clone(), transport).unwrap());
+        }
+        let next = MAX_FLOWS as u64 + 1;
+        assert!(matches!(
+            mux.register(next, target.clone()),
+            Err(Fault::Busy)
+        ));
+        assert!(matches!(
+            mux.register_for(next, target.clone(), Transport::Udp),
+            Err(Fault::Busy)
+        ));
+        held.pop();
+        assert!(mux.register(next, target).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn revoking_many_flows_preserves_all_resets_and_session_control() {
+    let ipc = IpcOffer::MIHOMO
+        .negotiate(IpcOffer::MIHOMO)
+        .unwrap()
+        .session(session());
+    let (writer, reader) = duplex(1024);
+    let mux = Mux::new(Outbox::start(ipc, writer));
+    let target = Target::new("echo.test", 443).unwrap();
+    let mut expected = (1..=1_025u64).collect::<std::collections::HashSet<_>>();
+    let flows: Vec<_> = expected
+        .iter()
+        .map(|&id| mux.register(id, target.clone()).unwrap())
+        .collect();
+    // No await before close: all resets are queued before the pipe can drain.
+    mux.close();
+    drop(flows);
+    assert_eq!(mux.count(), 0);
+    mux.out.send(Message::Ping).unwrap();
+    assert!(!mux.out.failed.is_cancelled());
+    let mut frames = FrameReader::new(ipc, reader);
+    timeout(Duration::from_secs(5), async {
+        while !expected.is_empty() {
+            let Message::Stream {
+                flow,
+                signal: Signal::Reset(Fault::AccessDenied),
+            } = frames.recv().await.unwrap()
+            else {
+                panic!("missing reset before ping");
+            };
+            assert!(expected.remove(&flow));
+        }
+        assert!(matches!(frames.recv().await, Ok(Message::Ping)));
+        mux.out.send(Message::Ping).unwrap();
+        assert!(matches!(frames.recv().await, Ok(Message::Ping)));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn control_budget_rejects_overflow_and_closed_consumers() {
+    let (tx, mut rx) = control::channel();
+    for _ in 0..CONTROL_QUEUE * 2 {
+        tx.try_send(Message::Ping).unwrap();
+    }
+    assert_eq!(tx.try_send(Message::Ping), Err(Fault::ProcessLost));
+    assert!(matches!(rx.try_recv(), Some(Message::Ping)));
+    tx.try_send(Message::Ping).unwrap();
+    drop(rx);
+    assert_eq!(tx.try_send(Message::Ping), Err(Fault::ProcessLost));
+}
+
+#[tokio::test]
+async fn stalled_writer_backpressures_new_opens_without_losing_the_session() {
+    let (mux, mut signals, _writes) = capture_local_writes();
+    let target = Target::new("churn.test", 443).unwrap();
+    // The receiver does not drain anything as successive batches retire.
+    // Each batch alone is small enough to fit the original control queue.
+    let mut accepted = 0;
+    let mut blocked = false;
+    for _ in 0..20 {
+        let mut held = Vec::new();
+        for _ in 0..65 {
+            match mux.register(accepted + 1, target.clone()) {
+                Err(Fault::Busy) => {
+                    blocked = true;
+                    break;
+                }
+                flow => {
+                    let mut flow = flow.unwrap();
+                    flow.request(1, target.clone(), None, TcpPurpose::Relay)
+                        .unwrap();
+                    held.push(flow);
+                    accepted += 1;
+                }
+            }
+        }
+        mux.close();
+        drop(held);
+        if blocked {
+            break;
+        }
+    }
+    assert!(blocked && accepted > 65);
+    assert_eq!(mux.count(), 0);
+    mux.out.send(Message::Ping).unwrap();
+    // A peer's refusal must wait without taking the last slots from resets.
+    let mut refusal = std::pin::pin!(mux.reject_open(accepted + 1, Fault::Busy));
+    tokio::select! {
+        biased;
+        _ = &mut refusal => panic!("an unregistered open consumed the closing reserve"),
+        _ = std::future::ready(()) => {}
+    }
+    let mut live = std::collections::HashSet::new();
+    let mut closed = 0;
+    loop {
+        match signals.try_recv().unwrap() {
+            Message::OpenTcp { flow, .. } => assert!(live.insert(flow)),
+            Message::Stream {
+                flow,
+                signal: Signal::Reset(Fault::AccessDenied),
+            } => {
+                assert!(live.remove(&flow));
+                closed += 1;
+            }
+            Message::Ping => break,
+            _ => panic!("unexpected control message"),
+        }
+    }
+    assert!(live.is_empty());
+    assert_eq!(closed, accepted);
+    timeout(Duration::from_secs(1), refusal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(signals.try_recv(), Some(Message::Stream {
+        flow, signal: Signal::Reset(Fault::Busy)
+    }) if flow == accepted + 1));
+    assert!(mux.register(accepted + 2, target).is_ok());
+    assert!(!mux.out.failed.is_cancelled());
+}
+
+#[tokio::test]
 async fn datagrams_preserve_boundaries_and_backpressure_in_both_directions() {
     let ipc = IpcOffer::CURRENT
         .negotiate(IpcOffer::CURRENT)
@@ -180,7 +336,7 @@ async fn full_data_queue_keeps_control_priority_and_ordered_fin() {
             let (writer, reader) = duplex(17);
             let out = Outbox::start(ipc, writer);
             // Fill synchronously, before the writer can take its first batch.
-            for i in 1..MAX_FLOWS {
+            for i in 1..DATA_QUEUE {
                 out.data
                     .try_send(StreamWrite {
                         flow: i as u64,
@@ -198,7 +354,7 @@ async fn full_data_queue_keeps_control_priority_and_ordered_fin() {
             out.send(Message::Ping).unwrap();
             let mut frames = FrameReader::new(ipc, reader);
             assert!(matches!(frames.recv().await, Ok(Message::Ping)));
-            for i in 1..MAX_FLOWS {
+            for i in 1..DATA_QUEUE {
                 assert!(matches!(
                     frames.recv().await,
                     Ok(Message::Stream { flow, signal: Signal::Data(bytes) })
@@ -448,13 +604,14 @@ async fn local_tcp_returns_all_credits_and_can_still_send_after_fin() {
     .unwrap();
 }
 
-fn capture_local_writes() -> (Mux, mpsc::Receiver<Message>, mpsc::Receiver<StreamWrite>) {
-    let (control, signals) = mpsc::channel(WINDOW);
+fn capture_local_writes() -> (Mux, control::Receiver, mpsc::Receiver<StreamWrite>) {
+    let (control, signals) = control::channel();
     let (data, writes) = mpsc::channel(WINDOW);
     let mux = Mux::new(Outbox {
         control,
         data,
         failed: CancellationToken::new(),
+        host_flow_limits: true,
     });
     (mux, signals, writes)
 }
@@ -486,7 +643,7 @@ async fn local_vectored_short_writes_keep_the_original_credit_boundaries() {
                 let mut bytes = [0; 5];
                 peer.read_exact(&mut bytes[..1]).await.unwrap();
                 // At least one byte of this block is still blocked on the peer.
-                assert!(signals.try_recv().is_err());
+                assert!(signals.try_recv().is_none());
                 assert_eq!(mux.stats.received.load(Ordering::Relaxed), credited * 5);
                 peer.read_exact(&mut bytes[1..]).await.unwrap();
                 assert_eq!(bytes, [i as u8; 5]);
@@ -506,7 +663,7 @@ async fn local_vectored_short_writes_keep_the_original_credit_boundaries() {
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
             peer.shutdown().await.unwrap();
             relay.await.unwrap().unwrap();
-            assert!(signals.try_recv().is_err());
+            assert!(signals.try_recv().is_none());
             let fin = writes.try_recv().unwrap();
             assert_eq!(fin.flow, 1);
             assert!(fin.bytes.is_none());
@@ -551,13 +708,13 @@ async fn interrupted_local_batch_never_credits_partially_delivered_data() {
             if !cancel {
                 assert!(matches!(
                     signals.try_recv(),
-                    Ok(Message::Stream {
+                    Some(Message::Stream {
                         flow: 1,
                         signal: Signal::Reset(_)
                     })
                 ));
             }
-            assert!(signals.try_recv().is_err());
+            assert!(signals.try_recv().is_none());
         }
     })
     .await

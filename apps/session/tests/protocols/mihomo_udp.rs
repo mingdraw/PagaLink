@@ -82,8 +82,7 @@ rules:
     )
 }
 
-#[tokio::test]
-async fn diagnostic_isolates_tcp_and_udp_and_uses_the_current_group_without_rewriting_history() {
+async fn split_proxy() -> (Profile, Target, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let server = Endpoint::new().await;
     let p = subscription(&server);
     let target = Target::new("fd37:1234::9", 443).unwrap();
@@ -109,6 +108,84 @@ rules:
 "#
         ),
     );
+    (p, target, opened, switched)
+}
+
+#[tokio::test]
+async fn egress_tcp_and_udp_exceed_the_legacy_limit_while_enterprise_is_full() {
+    let (p, target, opened, _) = split_proxy().await;
+    let office = Profile::demo(false);
+    let cfg = Settings {
+        profiles: vec![p.clone(), office.clone()],
+        vpn_flow_limit: 1.try_into().unwrap(),
+        ..Default::default()
+    };
+    let engine = Engine::new(&cfg)
+        .unwrap()
+        .with_test_plugins(support::plugin_dir());
+    let id = connect(&engine, &p);
+    ready(&engine, id).await;
+    let login = engine.connect(office.id, Secret::new("")).unwrap();
+    ready(&engine, login).await;
+    let db = Target::new("db.corp.test", 5432).unwrap();
+    let office_flow = engine.transparent(db.clone()).await.unwrap().unwrap();
+    assert!(matches!(engine.transparent(db).await, Err(Fault::Busy)));
+    assert_eq!(engine.status(p.id).unwrap().flows, 0);
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_FLOWS / 2 {
+        held.push((
+            engine.transparent(target.clone()).await.unwrap().unwrap(),
+            engine
+                .transparent_udp(target.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        ));
+    }
+    assert_eq!(engine.status(p.id).unwrap().flows, MAX_FLOWS);
+    engine.connections().clear();
+    let tcp = engine.transparent(target.clone()).await.unwrap().unwrap();
+    let (mut stream, peer) = tokio::io::duplex(8192);
+    tokio::spawn(tcp.relay(peer));
+    assert_eq!(
+        timeout(WAIT, stream.read_u8()).await.unwrap().unwrap(),
+        b'T'
+    );
+    echo(&mut stream, b"past the old TCP limit").await;
+    let mut udp = engine
+        .transparent_udp(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, mut rx) = udp.split();
+    tx.send(vec![42]).await.unwrap();
+    assert_eq!(
+        &*timeout(WAIT, rx.recv()).await.unwrap().unwrap(),
+        &[42 ^ 0x55]
+    );
+    assert_eq!(opened.load(SeqCst), MAX_FLOWS / 2 + 1);
+    assert_eq!(engine.status(p.id).unwrap().flows, MAX_FLOWS + 2);
+    assert_eq!(engine.status(office.id).unwrap().flows, 1);
+    let entries = engine.connections().snapshot();
+    assert_eq!(entries.len(), 2);
+    for entry in entries.iter() {
+        assert!(entry.result.is_ok());
+        let trace = entry.path.clash.as_ref().unwrap();
+        let (rule, node) = match entry.transport {
+            Transport::Tcp => ("NETWORK,TCP,Web", "Stream"),
+            Transport::Udp => ("NETWORK,UDP,Quic", "One"),
+        };
+        assert_eq!(trace.rule.as_ref().unwrap().text, rule);
+        assert!(trace.exit == ClashExit::Node(node.into()));
+    }
+    drop((stream, udp, held, office_flow));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn diagnostic_isolates_tcp_and_udp_and_uses_the_current_group_without_rewriting_history() {
+    let (p, target, opened, switched) = split_proxy().await;
     let engine = engine(vec![p.clone()], vec![]);
     let id = connect(&engine, &p);
     let before = ready(&engine, id).await.snapshot.unwrap().revision;
@@ -357,6 +434,18 @@ async fn udp_direct_is_a_clash_decision_and_echoes_whole_packets() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn virtual_domain_udp_443_uses_one_association_and_returns_from_the_fake_address() {
+    virtual_domain_udp(1).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires over 1024 file descriptors per process for the loopback SOCKS5 fixture"]
+async fn desktop_tun_hands_established_udp_associations_to_the_exit() {
+    virtual_domain_udp(513).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn virtual_domain_udp(associations: u16) {
     use etherparse::{PacketBuilder, SlicedPacket, TransportSlice};
     const SOURCE: [u8; 4] = [198, 19, 0, 1];
     let server = Endpoint::new().await;
@@ -405,10 +494,13 @@ async fn virtual_domain_udp_443_uses_one_association_and_returns_from_the_fake_a
         let answer = udp.payload();
         let addr: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
         assert_eq!(&addr[..2], &[198, 19]);
-        for mut packet in [vec![6; 1200], vec![3, 2, 1], vec![], vec![8; 1372]] {
+        let packets = [vec![6; 1200], vec![3, 2, 1], vec![], vec![8; 1372]];
+        let first = packets.into_iter().map(|packet| (33212, packet));
+        let others = (1..associations).map(|i| (33212 + i, i.to_be_bytes().to_vec()));
+        for (src, mut packet) in first.chain(others) {
             let mut frame = vec![0, 0, 0, 2];
             PacketBuilder::ipv4(SOURCE, addr, 64)
-                .udp(33212, 443)
+                .udp(src, 443)
                 .write(&mut frame, &packet)
                 .unwrap();
             host.send(&frame).await.unwrap();
@@ -431,20 +523,25 @@ async fn virtual_domain_udp_443_uses_one_association_and_returns_from_the_fake_a
             };
             assert_eq!(&reply[16..20], &addr);
             assert_eq!(&reply[20..24], &SOURCE);
-            assert_eq!((udp.source_port(), udp.destination_port()), (443, 33212));
+            assert_eq!((udp.source_port(), udp.destination_port()), (443, src));
             if !packet.is_empty() {
                 packet[0] ^= 0x55;
             }
             assert_eq!(udp.payload(), packet);
         }
+        assert_eq!(
+            engine.status(p.id).unwrap().flows,
+            usize::from(associations)
+        );
     };
     tokio::select! {
         r=pagalink_tun::test_packets(device, engine.clone(), &settings)=>panic!("packet pump exited: {r:?}"),
         result=timeout(WAIT,client)=>result.expect("DNS/UDP reply timed out"),
     }
-    assert_eq!(opened.load(SeqCst), 1);
+    let expected = usize::from(associations);
+    assert_eq!(opened.load(SeqCst), expected);
     let log = engine.connections().snapshot();
-    assert_eq!(log.len(), 1);
+    assert_eq!(log.len(), expected);
     assert_eq!(log[0].target, "localhost:443");
     assert_eq!(log[0].transport, Transport::Udp);
     let trace = log[0].path.clash.as_ref().unwrap();

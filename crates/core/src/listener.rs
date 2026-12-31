@@ -168,7 +168,8 @@ async fn start(entry: &Entry, settings: &Settings, engine: Engine) -> Result<Lis
     let password = auth.clone();
     let kind = config.kind.clone();
     let task = tokio::spawn(async move {
-        let limit = Arc::new(Semaphore::new(96));
+        // Limit clients awaiting a handshake or dial, not established relays.
+        let pending = Arc::new(Semaphore::new(96));
         let mut clients = JoinSet::new();
         loop {
             tokio::select! {
@@ -178,11 +179,10 @@ async fn start(entry: &Entry, settings: &Settings, engine: Engine) -> Result<Lis
                 incoming=listener.accept()=>{
                     let Ok((socket,peer))=incoming else {sleep(Duration::from_millis(100)).await;continue;};
                     if !peer.ip().is_loopback() {continue;}
-                    let Ok(permit)=limit.clone().try_acquire_owned() else {continue;};
+                    let Ok(permit)=pending.clone().try_acquire_owned() else {continue;};
                     let (engine,kind,password)=(engine.clone(),kind.clone(),password.clone());
                     clients.spawn(async move {
-                        let _permit=permit;
-                        let _=handle(socket,kind,password,engine).await;
+                        let _=handle(socket,kind,password,engine,permit).await;
                     });
                 }
             }
@@ -203,6 +203,7 @@ async fn handle(
     kind: EntryKind,
     auth: Option<Arc<LocalAuth>>,
     engine: Engine,
+    pending: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let bound = kind.profile();
@@ -221,6 +222,7 @@ async fn handle(
     };
     match engine.open(bound, target).await {
         Ok(flow) => {
+            drop(pending);
             if socks {
                 reply(&mut socket, 0).await?;
             }

@@ -306,17 +306,18 @@ impl Store {
         }
         let entries = rows(db, "SELECT value FROM entries ORDER BY rowid")?;
         let rules = rows(db, "SELECT value FROM rules ORDER BY rowid")?;
-        let (appearance, forbid_forward, tunnel_enabled, tunnel_all, show_egress): (
+        let (appearance, forbid_forward, tunnel_enabled, tunnel_all, show_egress, limit): (
             String,
             bool,
             bool,
             bool,
             bool,
+            u16,
         ) = db
             .query_row(
-                "SELECT appearance,forbid_forward,tunnel_enabled,tunnel_all,show_egress FROM preferences WHERE id=1",
+                "SELECT appearance,forbid_forward,tunnel_enabled,tunnel_all,show_egress,vpn_flow_limit FROM preferences WHERE id=1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .map_err(store_error)?;
         let appearance = Appearance::parse(&appearance).ok_or(Fault::Storage)?;
@@ -334,6 +335,7 @@ impl Store {
             tunnel_enabled,
             tunnel_all,
             show_egress,
+            vpn_flow_limit: std::num::NonZeroU16::new(limit).ok_or(Fault::Storage)?,
         })
     }
     /// End a desktop tunnel lease without touching routing mode, saved
@@ -662,14 +664,15 @@ impl Store {
             }
         }
         tx.execute(
-            "UPDATE preferences SET dark=?1,forbid_forward=?2,tunnel_enabled=?3,tunnel_all=?4,appearance=?5,show_egress=?6 WHERE id=1",
+            "UPDATE preferences SET dark=?1,forbid_forward=?2,tunnel_enabled=?3,tunnel_all=?4,appearance=?5,show_egress=?6,vpn_flow_limit=?7 WHERE id=1",
             params![
                 next.appearance == Appearance::Dark,
                 next.forbid_forward,
                 next.tunnel_enabled,
                 next.tunnel_all,
                 next.appearance.as_str(),
-                next.show_egress
+                next.show_egress,
+                next.vpn_flow_limit.get()
             ],
         )
         .map_err(store_error)?;
@@ -947,6 +950,13 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 "ALTER TABLE preferences ADD COLUMN show_egress INTEGER NOT NULL DEFAULT 1 CHECK(show_egress IN (0,1));"
             ).map_err(store_error)?;
         }
+        if missing("vpn_flow_limit") {
+            db.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN vpn_flow_limit INTEGER NOT NULL DEFAULT 64
+                 CHECK(typeof(vpn_flow_limit)='integer' AND vpn_flow_limit BETWEEN 1 AND 65535);",
+            )
+            .map_err(store_error)?;
+        }
         if version < BINDINGS_VERSION {
             // Keep IDs, port limits and row order. Imported bindings continue
             // to supply missing routes without winning cross-VPN conflicts.
@@ -976,8 +986,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
             tunnel_enabled INTEGER NOT NULL DEFAULT 0,tunnel_all INTEGER NOT NULL DEFAULT 0,
             appearance TEXT NOT NULL DEFAULT 'auto' CHECK(appearance IN ('auto','light','dark')),
             check_updates INTEGER NOT NULL DEFAULT 1 CHECK(check_updates IN (0,1)),
-            show_egress INTEGER NOT NULL DEFAULT 1 CHECK(show_egress IN (0,1)));
-        INSERT INTO preferences VALUES(1,0,0,0,0,'auto',1,1);").map_err(store_error)?;
+            show_egress INTEGER NOT NULL DEFAULT 1 CHECK(show_egress IN (0,1)),
+            vpn_flow_limit INTEGER NOT NULL DEFAULT 64 CHECK(typeof(vpn_flow_limit)='integer' AND vpn_flow_limit BETWEEN 1 AND 65535));
+        INSERT INTO preferences(id,dark,forbid_forward) VALUES(1,0,0);").map_err(store_error)?;
     tx.pragma_update(None, "user_version", BASE_VERSION)
         .map_err(store_error)?;
     tx.commit().map_err(store_error)
@@ -1200,6 +1211,45 @@ mod tests {
         assert!(loaded.show_egress);
         db.save(&Settings::default()).unwrap();
         assert!(db.check_updates_on_startup().unwrap());
+    }
+    #[test]
+    fn vpn_flow_limit_migrates_and_round_trips_without_changing_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::with_vault(dir.path(), Arc::new(Memory::default())).unwrap();
+        let mut db = open();
+        assert_eq!(db.load().unwrap().vpn_flow_limit.get(), 64);
+        let mut cfg = Settings {
+            show_egress: false,
+            ..Settings::default()
+        };
+        db.save(&cfg).unwrap();
+        db.db
+            .execute_batch("ALTER TABLE preferences DROP COLUMN vpn_flow_limit;")
+            .unwrap();
+        drop(db);
+        let mut db = open();
+        assert_eq!(db.load().unwrap(), cfg);
+        for n in [1_u16, 128, u16::MAX] {
+            cfg.vpn_flow_limit = n.try_into().unwrap();
+            db.save(&cfg).unwrap();
+            drop(db);
+            db = open();
+            assert_eq!(db.load().unwrap(), cfg);
+        }
+        for invalid in [0., -1., 1.5, 65536.] {
+            assert!(
+                db.db
+                    .execute("UPDATE preferences SET vpn_flow_limit=?1", [invalid])
+                    .is_err()
+            );
+        }
+        assert_eq!(db.load().unwrap(), cfg);
+        assert_eq!(
+            db.db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            BASE_VERSION
+        );
     }
     #[test]
     fn show_egress_preference_migrates_and_round_trips() {

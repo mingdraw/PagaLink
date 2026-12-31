@@ -448,6 +448,7 @@ struct State {
     sessions: HashMap<Uuid, Slot>,
     index: index::Cache,
     router: Arc<Router>,
+    vpn_flow_limit: Option<std::num::NonZeroU16>,
     local: LocalNetworks,
     profiles: HashMap<Uuid, Profile>,
     idle_targets: HashMap<Uuid, IdleTarget>,
@@ -881,6 +882,7 @@ impl Engine {
         clash_defaults.clone_from(&config.clash_defaults);
         *previous = profiles;
         let previous_router = std::mem::replace(old_router, router.clone());
+        state.vpn_flow_limit = Some(config.vpn_flow_limit);
         drop(state);
         drop(previous_router);
         self.notify_change();
@@ -1814,6 +1816,7 @@ impl Engine {
                 profiles,
                 sessions,
                 router,
+                vpn_flow_limit,
                 ..
             } = &mut *state;
             let profile = profiles.get(&id).ok_or(Fault::ProfileOffline)?;
@@ -1837,6 +1840,17 @@ impl Engine {
             } else {
                 None
             };
+            // All host opens register under this state lock. Apply a changed
+            // limit only to new flows, after ownership has been decided. A
+            // busy enterprise VPN must never fall through to the exit.
+            let limit = vpn_flow_limit.unwrap_or_else(Settings::default_vpn_flow_limit);
+            if !profile.protocol.is_egress()
+                && s.mux
+                    .as_ref()
+                    .is_some_and(|mux| mux.count() >= usize::from(limit.get()))
+            {
+                return Err(Fault::Busy);
+            }
             let flow = if transport == Transport::Udp {
                 s.register_udp(target, rev, binding)?
             } else {

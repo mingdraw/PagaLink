@@ -20,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpSocket, UdpSocket},
-    sync::{mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -33,7 +33,8 @@ type Reply = (UdpKey, tokio::task::Id, Vec<u8>);
 type FlowKey = (SocketAddr, SocketAddr);
 type UdpKey = (SocketAddr, SocketAddr, Option<Upstream>);
 
-async fn relay_vpn((flow, protocol): (Flow, Protocol), local: TcpStream) {
+async fn relay_vpn((flow, protocol): (Flow, Protocol), local: TcpStream, flows: &TcpFlows) {
+    flows.managed((*local.local_addr(), *local.remote_addr()));
     if protocol == Protocol::ATrust {
         local.disable_delayed_ack();
     }
@@ -45,10 +46,16 @@ struct UdpPeer {
     task: tokio::task::AbortHandle,
 }
 
-// Reserve before allocating either window. Keep the slot during the final
-// FIN exchange even if the router already finished the relay.
+// Reserve before allocating either window. On desktop a successful VPN open
+// transfers admission to the session. Keep its tuple through the final FIN
+// so a duplicate SYN still cannot allocate a second socket.
 #[derive(Default)]
-struct TcpFlows(Mutex<HashSet<FlowKey>>, MemoryProfile);
+struct TcpKeys {
+    reserved: HashSet<FlowKey>,
+    managed: HashSet<FlowKey>,
+}
+#[derive(Default)]
+struct TcpFlows(Mutex<TcpKeys>, MemoryProfile);
 struct TcpSlot {
     flows: Arc<TcpFlows>,
     key: FlowKey,
@@ -57,7 +64,10 @@ struct TcpSlot {
 impl TcpFlows {
     fn admit(self: &Arc<Self>, key: FlowKey) -> Option<TcpSlot> {
         let mut flows = self.0.lock().unwrap();
-        if flows.len() >= self.1.limits().max_tcp_flows || !flows.insert(key) {
+        if flows.reserved.len() >= self.1.limits().max_tcp_flows
+            || flows.managed.contains(&key)
+            || !flows.reserved.insert(key)
+        {
             return None;
         }
         Some(TcpSlot {
@@ -65,10 +75,22 @@ impl TcpFlows {
             key,
         })
     }
+
+    fn managed(&self, key: FlowKey) {
+        if self.1 == MemoryProfile::Desktop {
+            let mut flows = self.0.lock().unwrap();
+            if flows.reserved.remove(&key) {
+                flows.managed.insert(key);
+            }
+        }
+    }
 }
 impl Drop for TcpSlot {
     fn drop(&mut self) {
-        self.flows.0.lock().unwrap().remove(&self.key);
+        let mut flows = self.flows.0.lock().unwrap();
+        if !flows.reserved.remove(&self.key) {
+            flows.managed.remove(&self.key);
+        }
     }
 }
 
@@ -381,7 +403,12 @@ impl Router {
         }
     }
 
-    async fn connect(&self, mut local: TcpStream, dst: SocketAddr) -> io::Result<()> {
+    async fn connect(
+        &self,
+        mut local: TcpStream,
+        dst: SocketAddr,
+        flows: &TcpFlows,
+    ) -> io::Result<()> {
         let link = self.link.borrow().clone();
         let start = self.engine.connections().begin();
         let record = |route, result| self.record_local(start, dst, Transport::Tcp, route, result);
@@ -410,7 +437,7 @@ impl Router {
             // Flow::opened already enforces the VPN dial deadline. A shorter
             // direct-connect timer would mask node errors and discard slow opens.
             if let Ok(flow) = self.engine.open_with_protocol(None, t).await {
-                relay_vpn(flow, local).await;
+                relay_vpn(flow, local, flows).await;
             }
             return Ok(());
         }
@@ -419,7 +446,7 @@ impl Router {
         {
             match self.engine.transparent_with_protocol(t).await {
                 Ok(Some(flow)) => {
-                    relay_vpn(flow, local).await;
+                    relay_vpn(flow, local, flows).await;
                     return Ok(());
                 }
                 Ok(None) => (),
@@ -524,7 +551,7 @@ impl Router {
         }
     }
 
-    async fn tcp_loop(&self, mut listener: TcpListener) -> io::Result<()> {
+    async fn tcp_loop(&self, mut listener: TcpListener, flows: Arc<TcpFlows>) -> io::Result<()> {
         let mut running = JoinSet::new();
         loop {
             tokio::select! {
@@ -533,8 +560,9 @@ impl Router {
                 item=listener.next()=>{
                     let Some((conn,_,dst)) = item else {return Err(io::ErrorKind::BrokenPipe.into())};
                     let router=self.clone();
+                    let flows=flows.clone();
                     running.spawn(async move {
-                        let _ = router.connect(conn,dst).await;
+                        let _ = router.connect(conn,dst,&flows).await;
                     });
                 },
             }
@@ -590,6 +618,7 @@ impl Router {
         start: Recording,
         mut incoming: mpsc::Receiver<Vec<u8>>,
         replies: mpsc::Sender<Reply>,
+        admission: OwnedSemaphorePermit,
     ) -> bool {
         let record = |route, result| self.record_local(start, dst, Transport::Udp, route, result);
         let id = tokio::task::id();
@@ -645,6 +674,9 @@ impl Router {
                 }
                 Err(_) => return false, // the engine recorded the exact refusal
             };
+            if self.names.profile == MemoryProfile::Desktop {
+                drop(admission);
+            }
             let (send, mut receive) = flow.split();
             // A full upload window must not block consuming replies (and
             // vice versa). Activity in either direction keeps the peer alive.
@@ -677,6 +709,9 @@ impl Router {
         let (mut input, mut output) = socket.split();
         let limits = self.names.profile.limits();
         let (reply, mut rx) = mpsc::channel::<Reply>(limits.packets / 4);
+        // Count pending opens and physical sockets. Managed desktop flows
+        // release the permit only once the owning session has accepted them.
+        let admissions = Arc::new(Semaphore::new(limits.max_udp_flows));
         let mut tasks = JoinSet::new();
         let mut peers = HashMap::<UdpKey, UdpPeer>::new();
         // QUIC retries may send many datagrams for one refused association.
@@ -729,16 +764,16 @@ impl Router {
                         *period == start && at.elapsed() < Duration::from_secs(2)) {
                         continue;
                     }
-                    if tasks.len() >= limits.max_udp_flows {
+                    let Ok(admission) = admissions.clone().try_acquire_owned() else {
                         self.record_local(start, dst, Transport::Udp, ConnectionRoute::Blocked, Err(Fault::Busy));
                         continue;
-                    }
+                    };
                     let (tx,incoming)=mpsc::channel(limits.udp_queue);
                     let _=tx.try_send(buf);
                     let replies=reply.clone();
                     let router = self.clone();
                     let task = tasks.spawn(async move {
-                        let opened = router.udp_peer(key, start, incoming, replies).await;
+                        let opened = router.udp_peer(key, start, incoming, replies, admission).await;
                         (key, start, opened)
                     });
                     peers.insert(key, UdpPeer { queue: tx, task });
@@ -841,7 +876,14 @@ fn admit_tcp_once_per_flow_before_stack_allocation() {
         }
         let more = (SocketAddr::new(key.0.ip(), 60000), key.1);
         assert!(flows.admit(more).is_none());
+        flows.managed(key);
+        assert!(flows.admit(key).is_none());
+        assert_eq!(
+            flows.admit(more).is_some(),
+            profile == MemoryProfile::Desktop
+        );
         drop(first);
+        assert!(flows.admit(key).is_some());
         assert!(flows.admit(more).is_some());
     }
     assert_eq!(udp_payload_limit(key.0), 1372);
@@ -991,6 +1033,7 @@ pub async fn run(
         reports,
     };
     let admission = router.clone();
+    let pending = flows.clone();
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .mtu(MTU)
         .stack_buffer_size(limits.packets)
@@ -1000,7 +1043,7 @@ pub async fn run(
         .tcp_send_buffer_size(limits.tcp_window)
         .tcp_stream_buffer_size(limits.tcp_staging)
         .tcp_admission(move |src, dst| {
-            let permit = flows.admit((src, dst))?;
+            let permit = pending.admit((src, dst))?;
             (!admission.discard_syn(dst)).then_some(permit)
         })
         .enable_udp(true)
@@ -1036,7 +1079,7 @@ pub async fn run(
         result=runner=>result,
         result=inbound=>result,
         result=outbound=>result,
-        result=router.tcp_loop(tcp)=>result,
+        result=router.tcp_loop(tcp,flows)=>result,
         result=router.udp_loop(udp)=>result,
     }
 }

@@ -1315,6 +1315,9 @@ pub struct Settings {
     pub tunnel_all: bool,
     #[serde(default = "Settings::default_show_egress")]
     pub show_egress: bool,
+    /// Per enterprise session, shared by its TCP streams and UDP associations.
+    #[serde(default = "Settings::default_vpn_flow_limit")]
+    pub vpn_flow_limit: NonZeroU16,
 }
 
 impl Default for Settings {
@@ -1331,11 +1334,16 @@ impl Default for Settings {
             tunnel_enabled: false,
             tunnel_all: false,
             show_egress: Self::default_show_egress(),
+            vpn_flow_limit: Self::default_vpn_flow_limit(),
         }
     }
 }
 
 impl Settings {
+    pub const fn default_vpn_flow_limit() -> NonZeroU16 {
+        NonZeroU16::new(64).unwrap()
+    }
+
     const fn default_show_egress() -> bool {
         true
     }

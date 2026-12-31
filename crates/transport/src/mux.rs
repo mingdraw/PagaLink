@@ -1,6 +1,7 @@
 //! Both ends of a session use the same flow control. The reader never waits on a
 //! slow flow. A credit is returned only after the local destination consumed data.
 use pagalink_contracts::{Fault, NodeCertificate, Result, Target, Transport, wire::*};
+mod control;
 mod udp;
 use std::{
     collections::HashMap,
@@ -23,7 +24,9 @@ mod tests;
 
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const CONTROL_QUEUE: usize = MAX_FLOWS * (WINDOW + 4);
+// Data buffering stays fixed even when many sockets are open.
+const DATA_QUEUE: usize = 64;
+const CONTROL_QUEUE: usize = DATA_QUEUE * (WINDOW + 4);
 const RELAY_BATCH: usize = WINDOW / 2;
 
 // Only payloads and FIN must use the ordered queue. Keep the much larger
@@ -44,14 +47,15 @@ impl StreamWrite {
 
 #[derive(Clone)]
 pub struct Outbox {
-    control: mpsc::Sender<Message>,
+    control: control::Sender,
     data: mpsc::Sender<StreamWrite>,
     failed: CancellationToken,
+    host_flow_limits: bool,
 }
 impl Outbox {
     pub fn start(ipc: IpcSession, mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        let (control, mut high) = mpsc::channel(CONTROL_QUEUE);
-        let (data, mut normal) = mpsc::channel::<StreamWrite>(MAX_FLOWS);
+        let (control, mut high) = control::channel();
+        let (data, mut normal) = mpsc::channel::<StreamWrite>(DATA_QUEUE);
         let failed = CancellationToken::new();
         let ended = failed.clone();
         tokio::spawn(async move {
@@ -67,8 +71,7 @@ impl Outbox {
                     ipc.frame(msg)?
                         .write_batch(&mut writer, &mut scratch, || {
                             high.try_recv()
-                                .or_else(|_| normal.try_recv().map(StreamWrite::message))
-                                .ok()
+                                .or_else(|| normal.try_recv().ok().map(StreamWrite::message))
                                 .map(|msg| ipc.frame(msg))
                                 .transpose()
                         })
@@ -86,6 +89,7 @@ impl Outbox {
             control,
             data,
             failed,
+            host_flow_limits: ipc.host_flow_limits(),
         }
     }
     pub fn send(&self, msg: Message) -> Result<()> {
@@ -198,9 +202,12 @@ impl Mux {
         if id == 0 || routes.entries.contains_key(&id) {
             return Err(Fault::Protocol);
         }
-        if routes.entries.len() >= MAX_FLOWS {
+        // A current peer delegates admission to the host. Keep the same
+        // ceiling on both ends when either binary predates this capability.
+        if !self.out.host_flow_limits && routes.entries.len() >= MAX_FLOWS {
             return Err(Fault::Busy);
         }
+        self.out.control.admit(routes.entries.len() + 1)?;
         let (tx, rx) = mpsc::channel(WINDOW + 1);
         let (ready, opened) = oneshot::channel();
         let cancel = CancellationToken::new();
@@ -237,6 +244,12 @@ impl Mux {
     }
     pub fn reject(&self, id: u64, err: Fault) -> Result<()> {
         self.out.signal(id, Signal::Reset(err))
+    }
+    /// Only for the plugin's ordered reader, before it owns a flow. Existing
+    /// flows can still return credits, close and report errors immediately.
+    pub async fn reject_open(&self, id: u64, err: Fault) -> Result<()> {
+        self.out.control.wait_for_reply_space().await?;
+        self.reject(id, err)
     }
     pub fn dispatch(&self, id: u64, signal: Signal) -> Result<()> {
         let mut routes = self.routes.lock().unwrap();

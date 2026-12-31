@@ -671,17 +671,17 @@ async fn work(
                             (flow,revision,target,None,purpose,Transport::Tcp,Some(ClashRequest::Legacy(binding))),
                         _ => return Err(Fault::Protocol),
                     };
-                    if flow<=last_flow {mux.reject(flow,Fault::Stale)?; continue;}
+                    if flow<=last_flow {mux.reject_open(flow,Fault::Stale).await?; continue;}
                     last_flow=flow;
-                    let Some(snapshot)=current.as_ref() else{mux.reject(flow,Fault::ProfileOffline)?;continue};
+                    let Some(snapshot)=current.as_ref() else{mux.reject_open(flow,Fault::ProfileOffline).await?;continue};
                     if refresh_requested || !jobs.is_empty() || snapshot.revision!=revision {
-                        mux.reject(flow,Fault::Stale)?;
+                        mux.reject_open(flow,Fault::Stale).await?;
                     } else if !(if protocol == Protocol::Mihomo { target.clash_destination() } else { snapshot.resources.allows_for(&target, transport) }) {
-                        mux.reject(flow,Fault::AccessDenied)?;
+                        mux.reject_open(flow,Fault::AccessDenied).await?;
                     } else {
                         let mut peer=match mux.register_for(flow,target.clone(),transport){
                             Ok(peer)=>peer,
-                            Err(e)=>{mux.reject(flow,e)?;continue}
+                            Err(e)=>{mux.reject_open(flow,e).await?;continue}
                         };
                         let tunnel=tunnel.clone();
                         dials.spawn(async move {

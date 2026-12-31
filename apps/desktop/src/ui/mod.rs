@@ -1297,6 +1297,17 @@ impl Dashboard {
                     .push(field(window, cx, "留空匹配所有已授权端口", "", false));
                 self.bind_form(window, cx, move |s, w, cx| s.submit_rule(id, w, cx));
             }
+            Page::Preferences => {
+                self.fields.push(field(
+                    window,
+                    cx,
+                    "1–65535",
+                    &config.vpn_flow_limit.to_string(),
+                    false,
+                ));
+                self.bind_change(0, cx);
+                self.bind_enter(0, window, cx, Self::save_vpn_flow_limit);
+            }
             Page::Rules | Page::Diagnose | Page::Connections | Page::Details(_) => {
                 let (hint, value) = match page {
                     Page::Rules => ("搜索 VPN、域名、IP 或端口", self.catalog.query.as_str()),

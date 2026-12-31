@@ -428,6 +428,33 @@ fn terminal_binding_and_end_reasons_require_current_peers() {
 }
 
 #[test]
+fn host_flow_limits_require_both_peers_and_ipc_33() {
+    for offer in [IpcOffer::CURRENT, IpcOffer::ATRUST, IpcOffer::MIHOMO] {
+        assert!(
+            offer
+                .negotiate(offer)
+                .unwrap()
+                .session(session())
+                .host_flow_limits()
+        );
+        for older in [
+            IpcOffer { max: 32, ..offer },
+            IpcOffer {
+                supported: offer.supported & !HOST_FLOW_LIMITS,
+                ..offer
+            },
+        ] {
+            for (host, plugin) in [(offer, older), (older, offer)] {
+                let ipc = host.negotiate(plugin).unwrap().session(session());
+                assert!(!ipc.host_flow_limits());
+                assert!(ipc.datagrams());
+                assert_eq!(ipc.clash_egress(), offer == IpcOffer::MIHOMO);
+            }
+        }
+    }
+}
+
+#[test]
 fn egress_is_optional_and_requires_both_peers_even_at_the_same_version() {
     for current in [IpcOffer::CURRENT, IpcOffer::MIHOMO, IpcOffer::ATRUST] {
         let prior = IpcOffer {
