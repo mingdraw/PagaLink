@@ -1316,7 +1316,8 @@ fn mihomo_editor_separates_secrets_and_scopes_policy_changes_to_the_snapshot(
             assert!(w.find("field-error").visible());
             assert!(rx.is_empty());
             assert!(w.try_find("aTrust").is_none());
-            w.click("new", cx);
+            w.click("layout-dashboard", cx);
+            w.click("first", cx);
             assert_eq!(w.find("网关地址").value(), Some(""));
             w.click("layout-dashboard", cx);
             w.click("exit-add", cx);
@@ -3110,7 +3111,8 @@ fn per_vpn_idle_check_requires_explicit_target_and_can_be_disabled(cx: &mut Test
             ("EasyConnect", "192.0.2.22:443", "2"),
         ] {
             if protocol == "EasyConnect" {
-                w.click("new", cx);
+                w.click("layout-dashboard", cx);
+                w.click("add", cx);
                 w.click(protocol, cx);
             }
             w.click("VPN 名称", cx);
@@ -4631,6 +4633,7 @@ fn topbar_nav_stays_centered_across_asymmetric_platform_chrome(cx: &mut TestAppC
             let brand = w.find("brand-home").bounds();
             let nav = w.find("topbar-nav").bounds();
             let palette = w.find("open-palette").bounds();
+            assert!(w.try_find("new").is_none());
             assert!(
                 brand.right() < nav.left(),
                 "width {width}: brand {:?} overlaps nav {:?}",

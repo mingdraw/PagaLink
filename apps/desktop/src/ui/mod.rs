@@ -1623,28 +1623,6 @@ impl Dashboard {
                     }),
             );
 
-        let add_node = row().id("new");
-        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
-        let add_node = gpui_kit::test::TestSupportExt::test_support(add_node);
-        let add_btn = add_node
-            .flex_none()
-            .h(px(30.))
-            .px(px(9.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .bg(rgb(c.surface_alt))
-            .border_1()
-            .border_color(rgb(c.line))
-            .hover(move |s| s.bg(rgb(c.elevated)).border_color(rgb(c.border_glow)))
-            .role(Role::Button)
-            .aria_label("添加连接")
-            .child(icon("plus", 14., c.cyan))
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.error = None;
-                s.go(Page::Edit(None), w, cx);
-                cx.notify();
-            }));
-
         let show_search_label = viewport_w
             >= if cfg!(target_os = "windows") || linux_csd {
                 1260.
@@ -1678,8 +1656,7 @@ impl Dashboard {
                     })
                     .child(components::kbd_chip(kbd, c))
                     .on_click(cx.listener(|s, _, w, cx| s.toggle_palette(w, cx))),
-            )
-            .child(add_btn);
+            );
 
         let right = row().flex_none().h_full().gap_0().child(utilities);
         #[cfg(target_os = "windows")]
