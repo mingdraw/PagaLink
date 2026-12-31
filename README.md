@@ -23,9 +23,9 @@
 
 ## 核心特性
 
-- **多 VPN 并发与同址隔离**：六种企业 VPN 独立配置与连接，每个活动会话独占一个普通权限进程（`pagalink-session-<类型>`），单条会话断开、失效或崩溃不影响其他长连接；不依赖原厂客户端、后台服务、上游 CLI 或虚拟机。
+- **多 VPN 并发与同址隔离**：六种 VPN 独立配置与连接，每个活动会话独占一个普通权限进程（`pagalink-session-<类型>`），单条会话断开、失效或崩溃不影响其他长连接；不依赖原厂客户端、后台服务、上游 CLI 或虚拟机。
 - **先选 VPN，再解析与连接**：基于全局实时路由索引按域名、IP、端口和传输协议选路；同址重叠路由在「统一路由 → 路由冲突」一键指定首选，或使用回环固定 TCP 映射分别访问。
-- **独立的[流量出口](docs/mihomo.md)（Clash / Mihomo）**：与企业 VPN 矩阵完全分离，支持保存多份 HTTPS 订阅并单活切换，启用和重连直接使用本地加密缓存；企业 VPN 优先处理匹配流量，剩余流量在规则模式下依次匹配跨订阅自定义出口规则与订阅内置规则。
+- **独立的[流量出口](docs/mihomo.md)（Clash / Mihomo）**：与 VPN 矩阵完全分离，支持保存多份 HTTPS 订阅并单活切换，启用和重连直接使用本地加密缓存；VPN 优先处理匹配流量，剩余流量在规则模式下依次匹配跨订阅自定义出口规则与订阅内置规则。
 - **三端统一虚拟网卡与本机入口**：macOS `utun`、Windows Wintun 与 Linux TUN 共用转发与分域内核，统一在「连接概览」手动安装和启停；默认「仅 VPN 流量」，出口就绪后已启用的网卡临时请求「全部流量」并在停用出口后恢复偏好；外层连接始终绑定物理出口防回环；Windows / Linux 在「设置」中独立保留默认关闭的回环 SOCKS5h 入口。
 - **[跨 VPN 快速文件传输](docs/cross-vpn-transfer.md)（PagaShell 联动）**：桌面端通过当前用户私有本地 IPC（Unix 域套接字 / Windows 命名管道）自动识别并承接配套 PagaShell 的两路 SSH/SFTP 文件流，本机内存分块中转，无需开启虚拟网卡、配置端口映射或打通网段。
 - **全新盾牌图标、仪表盘与托盘控制**：曲线盾牌应用与托盘图标、顶部居中胶囊导航（连接概览 / 统一路由 / 路由诊断 / 日志 / 插件管理 / 设置）、三卡控制区（实时吞吐、虚拟网卡、流量出口；在设置中隐藏出口后前两卡按 2:1 展示）、四项关键指标与固定 3 列 VPN 矩阵、七种协议专属双色矢量图标、`⌘K / Ctrl+K` 命令面板，以及 macOS / Windows GPU 托盘控制面板（含虚拟网卡与流量出口双控；Linux 提供精简 D-Bus 菜单）。
@@ -38,13 +38,13 @@
 ```text
 入口层
   虚拟网卡（macOS utun / Windows Wintun / Linux TUN）
-  回环 SOCKS5h 与固定 TCP 映射（Windows / Linux / 企业 VPN）
+  回环 SOCKS5h 与固定 TCP 映射（Windows / Linux / VPN）
   PagaShell 本机文件 IPC（私有 Unix 套接字 / Windows 命名管道）
                          │
                          ▼
 无头控制面与全局实时路由索引（app-core + core）
-  ├─ ① 优先匹配在线企业 VPN（6 种协议 · 独立会话进程隔离 · 同址按首选或固定映射分流）
-  ├─ ② 未命中企业 VPN 的剩余流量 → 单活「流量出口」（Clash / Mihomo）
+  ├─ ① 优先匹配在线 VPN（6 种协议 · 独立会话进程隔离 · 同址按首选或固定映射分流）
+  ├─ ② 未命中 VPN 的剩余流量 → 单活「流量出口」（Clash / Mihomo）
   │      └─ 规则模式：跨订阅自定义出口规则 → 订阅内置规则
   └─ ③ 普通流量或 DIRECT → underlay / egress 绑定物理出口直连（防回环）
 ```
@@ -62,9 +62,9 @@
 | **统一路由与同址冲突** | **TCP / UDP 路由诊断** |
 | ![统一路由与同址冲突](docs/images/routes.png) | ![TCP / UDP 路由诊断](docs/images/diagnosis.png) |
 
-| 六种企业 VPN 独立图标 | 命令面板（⌘K / Ctrl+K） | 托盘控制面板（macOS / Windows） |
+| 支持六种 VPN | 命令面板（⌘K / Ctrl+K） | 托盘控制面板（macOS / Windows） |
 | :---: | :---: | :---: |
-| ![六种企业 VPN 独立图标](docs/images/add-vpn.png) | ![命令面板](docs/images/command-palette.png) | <img src="docs/images/tray-popover.png" alt="托盘控制面板" width="160" /> |
+| ![支持六种 VPN](docs/images/welcome.png) | ![命令面板](docs/images/command-palette.png) | <img src="docs/images/tray-popover.png" alt="托盘控制面板" width="160" /> |
 
 ## 下载与安装
 
@@ -88,17 +88,17 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 | 协议 | 角色 | 已接入路径 | 主要限制 |
 | --- | --- | --- | --- |
-| [aTrust](docs/protocols.md#atrust) | 企业 VPN | 密码、短信确认、图形点选/文字码、会话恢复、直接上线、自动申请终端授信、授权 TCP、UDP 与网关 DNS | UDP 需要可用的托管节点和目标 IPv4 授权。无浏览器 SSO、设备合规或 L3-only 资源 |
-| [EasyConnect](docs/protocols.md#easyconnect) | 企业 VPN | 密码与交互挑战、HTTPS 状态检查、用户态 L3、隧道 IPv4 DNS、TCP 和 UDP、注销、有界断线重连 | 未启用旧式 TIMQ 续期，数据通道含旧协议兼容风险 |
-| [FortiClient](docs/protocols.md#forticlient) | 企业 VPN | SSL VPN、Realm、密码、动态码、PPP 与隧道 DNS（直接填主机或 `主机:端口`） | 不支持 IPsec、浏览器 SSO、客户端证书 |
-| [AnyConnect](docs/protocols.md#anyconnect) | 企业 VPN | 用户组、XML 表单、密码、动态码、TLS CSTP 与分域 DNS | 不支持浏览器 SSO、客户端证书、DTLS 或强制终端检查 |
-| [Tailscale / Headscale](docs/protocols.md#tailscale-和-headscale) | 企业 VPN | 官方与自建、自动加密保存设备身份、节点 IPv4、MagicDNS、可选子网与局域网重叠直连保护 | 实验性；使用预授权密钥注册，无浏览器登录、出口节点和入站服务 |
-| [PagaGateway](docs/protocols.md#pagagateway) | 企业 VPN | TLS 1.3 中转、指定 Client ID、访问令牌、远端域名解析、TCP 和 UDP | 需指定 TCP 验证目标，UDP 需远端单独允许 |
-| [Clash(Mihomo)](docs/mihomo.md) | 流量出口 | HTTPS 订阅预览、分组映射、跨订阅出口规则、IPv6 地址及网段、TCP 和 UDP 分流 | 独立于企业 VPN 矩阵。接管系统剩余流量需手动启用虚拟网卡并成功切到全部流量 |
+| [aTrust](docs/protocols.md#atrust) | VPN | 密码、短信确认、图形点选/文字码、会话恢复、直接上线、自动申请终端授信、授权 TCP、UDP 与网关 DNS | UDP 需要可用的托管节点和目标 IPv4 授权。无浏览器 SSO、设备合规或 L3-only 资源 |
+| [EasyConnect](docs/protocols.md#easyconnect) | VPN | 密码与交互挑战、HTTPS 状态检查、用户态 L3、隧道 IPv4 DNS、TCP 和 UDP、注销、有界断线重连 | 未启用旧式 TIMQ 续期，数据通道含旧协议兼容风险 |
+| [FortiClient](docs/protocols.md#forticlient) | VPN | SSL VPN、Realm、密码、动态码、PPP 与隧道 DNS（直接填主机或 `主机:端口`） | 不支持 IPsec、浏览器 SSO、客户端证书 |
+| [AnyConnect](docs/protocols.md#anyconnect) | VPN | 用户组、XML 表单、密码、动态码、TLS CSTP 与分域 DNS | 不支持浏览器 SSO、客户端证书、DTLS 或强制终端检查 |
+| [Tailscale / Headscale](docs/protocols.md#tailscale-和-headscale) | VPN | 官方与自建、自动加密保存设备身份、节点 IPv4、MagicDNS、可选子网与局域网重叠直连保护 | 实验性；使用预授权密钥注册，无浏览器登录、出口节点和入站服务 |
+| [PagaGateway](docs/protocols.md#pagagateway) | VPN | TLS 1.3 中转、指定 Client ID、访问令牌、远端域名解析、TCP 和 UDP | 需指定 TCP 验证目标，UDP 需远端单独允许 |
+| [Clash(Mihomo)](docs/mihomo.md) | 流量出口 | HTTPS 订阅预览、分组映射、跨订阅出口规则、IPv6 地址及网段、TCP 和 UDP 分流 | 独立于 VPN 矩阵。接管系统剩余流量需手动启用虚拟网卡并成功切到全部流量 |
 
 ## 快速开始
 
-1. **添加企业 VPN 与流量出口**：点击顶栏右侧 `+` 或概览页「添加 VPN」配置企业 VPN。要添加 Clash，请在概览「流量出口」卡片点「添加订阅」（若在设置中隐藏了该卡片，可通过 `⌘K` 打开），粘贴 HTTPS 链接并点「拉取订阅」，确认策略组和节点后保存。
+1. **添加 VPN 与流量出口**：点击顶栏右侧 `+` 或概览页「添加 VPN」配置 VPN。要添加 Clash，请在概览「流量出口」卡片点「添加订阅」（若在设置中隐藏了该卡片，可通过 `⌘K` 打开），粘贴 HTTPS 链接并点「拉取订阅」，确认策略组和节点后保存。
 2. **连接认证与证书信任**：点击「连接」按提示完成认证。遇自签名或名称不匹配的网关证书时，通过独立渠道核对完整 SHA-256 指纹后确认信任，详见[网关证书信任](docs/protocols.md#信任指定-vpn-的网关证书)。Clash 在出口区单独启停；要更换链接，请打开「管理与规则 → 订阅与策略组 → 编辑订阅」，修改后重新拉取并保存。
 3. **启用网络入口与联动传输**：
    - **虚拟网卡**：在 macOS、Windows 和 Linux 上均位于「连接概览」。首次使用时点击「安装组件」并完成授权，按需点击「启用」。默认「仅 VPN 流量」，出口就绪后已启用的网卡临时请求「全部流量」，关闭出口后恢复原偏好；若网卡回退到仅 VPN，请查看提示并手动重试。
@@ -109,7 +109,7 @@ Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、
 
 ### 日常操作与快捷键
 
-- **企业 VPN 绑定与出口规则**：分开维护。企业 VPN 在详情页「添加路由 → 域名或 IP 绑定」填写域名、IP 或 CIDR 网段和可选端口，仍受网关授权限制。Clash 在「统一路由 → 出口规则」管理[跨订阅出口规则](docs/mihomo.md#跨订阅出口规则)，每个自定义分组可分别映射到各订阅的策略组，缺映射时命中即拒绝。
+- **VPN 绑定与出口规则**：分开维护。VPN 在详情页「添加路由 → 域名或 IP 绑定」填写域名、IP 或 CIDR 网段和可选端口，仍受网关授权限制。Clash 在「统一路由 → 出口规则」管理[跨订阅出口规则](docs/mihomo.md#跨订阅出口规则)，每个自定义分组可分别映射到各订阅的策略组，缺映射时命中即拒绝。
 - **冲突处理与路由诊断**：在「统一路由」解决冲突并管理首选。「路由诊断」可选 TCP 或 UDP，支持域名、IP、`[IPv6]:端口` 和 HTTP(S) 链接（HTTP 默认 80，HTTPS 和无协议地址默认 443）。「检查路径」只读本机归属和所选协议的最近记录；手动验证建立一次 TCP 连接或 UDP 转发关联后立即关闭，可核对[实际命中规则、策略组和节点](docs/mihomo.md#查看实际分流结果)。UDP 验证不发测试数据，不能确认目标是否回包。
 - **实时连接日志**：顶部「日志」按协议、目标、VPN、规则、策略组或节点搜索，最多在内存中保留最近 1000 条连接，手动清空或重新启用虚拟网卡后从头记录。UDP 的「已关联」仅表示已建立转发通道，远端是否响应仍需在应用中确认；只记录经过 PagaLink 的连接，不读取网页路径或内容。
 - **命令面板、排序与窗口操作**：按 `⌘K`（Windows / Linux 为 `Ctrl+K`）打开命令面板，支持快速启停 VPN、跳转页面与实时查询路由归属。固定 3 列「VPN 连接矩阵」支持拖动卡片或六点手柄调整顺序（与托盘同步）；macOS 双击标题栏空白处可按系统设置放大/还原并支持拖动。
