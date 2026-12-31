@@ -2,7 +2,7 @@
 
 ## 使用者如何更新
 
-**升级到 v0.2.0 前，请退出应用并[备份配置目录](../README.md#本机数据与回滚)。** 桌面端迁移到版本 17 的数据库后，旧版无法打开。Windows 和 Linux 从 v0.1.5 起、macOS 从 v0.1.4 起，可在「设置 → 应用更新」中升级。首次升级到 v0.2.0 需要完整包，之后可使用增量更新。
+**从 v0.1.x 升级前，请退出应用并[备份配置目录](../README.md#本机数据与回滚)。** 桌面端迁移到版本 17 的数据库后，旧版无法打开。Windows 和 Linux 从 v0.1.5 起、macOS 从 v0.1.4 起，可在「设置 → 应用更新」中升级。从 v0.1.x 升级需要完整包，v0.2.0 起支持增量更新。
 
 Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network-service`，macOS 的 v0.1.3 及更早版本会拒绝新增的 Mihomo 插件。请保留旧副本，按[安装说明](../README.md#下载与安装)手动更换完整应用。恢复旧配置后可能需要重新登录。Windows 和 Linux 的网卡服务首次升级到通信协议 2 时需手动更新组件并授权。
 
@@ -15,12 +15,12 @@ Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network
 
 | 平台 | 正式版附件示例 | 安装后保留的目录名 |
 | --- | --- | --- |
-| Linux x86-64 | `pagalink_v0.2.0_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
-| Linux ARM64 | `pagalink_v0.2.0_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
-| macOS Intel | `pagalink_v0.2.0_macos_amd64.dmg` | `PagaLink.app` |
-| macOS Apple 芯片 | `pagalink_v0.2.0_macos_arm64.dmg` | `PagaLink.app` |
-| Windows x64 | `pagalink_v0.2.0_windows_amd64.zip` | `PagaLink-Windows-x64` |
-| Windows ARM64 | `pagalink_v0.2.0_windows_arm64.zip` | `PagaLink-Windows-arm64` |
+| Linux x86-64 | `pagalink_v0.2.1_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
+| Linux ARM64 | `pagalink_v0.2.1_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
+| macOS Intel | `pagalink_v0.2.1_macos_amd64.dmg` | `PagaLink.app` |
+| macOS Apple 芯片 | `pagalink_v0.2.1_macos_arm64.dmg` | `PagaLink.app` |
+| Windows x64 | `pagalink_v0.2.1_windows_amd64.zip` | `PagaLink-Windows-x64` |
+| Windows ARM64 | `pagalink_v0.2.1_windows_arm64.zip` | `PagaLink-Windows-arm64` |
 
 请把完整目录放到当前用户可写的位置，个人文件另存。目录被改名、只读、文件不全、有额外文件或链接时，请从发布页下载并在新目录中解压，保留原副本。切换应用前明确退出，关闭窗口通常会保留托盘和 VPN。
 
@@ -112,7 +112,7 @@ git log --oneline --no-merges --fixed-strings --grep='chore(release): prepare '
 传入与当前源码版本一致的标签，可预览 GitHub 发布正文。
 
 ```sh
-python3 scripts/release_notes.py v0.2.0
+python3 scripts/release_notes.py v0.2.1
 ```
 
 [生成脚本](../scripts/release_notes.py)选择当前提交可达、版本低于目标且与本次同类型的最高稳定标签。主程序忽略插件标签，插件按标识独立计算，只读取对应适配器、会话和相关共享库的变更。首次发布从已有历史开始。独立插件从对应主程序基线或该基线之后的同插件标签开始。

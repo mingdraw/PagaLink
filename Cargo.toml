@@ -12,7 +12,7 @@ geiserx_ts_netns = { path = "third_party/tailscale-rs/ts_netns" }
 geiserx_ts_tls_util = { path = "third_party/tailscale-rs/ts_tls_util" }
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
