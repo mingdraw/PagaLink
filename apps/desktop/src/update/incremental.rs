@@ -1,8 +1,8 @@
 //! A verified index describes independent gzip members, one per file. Materialize
 //! an anonymous snapshot, never link the live install into a future release.
 use super::{
-    File, HOST, HashSet, INVALID, LOCATION, MAX_ADDITIONAL_FILES, MAX_EXPANDED, MAX_RESOURCE_SIZE,
-    Path, Read, Result, Seek, check_installed, files, io, regular, resource_path,
+    File, HOST, HashSet, INVALID, MAX_ADDITIONAL_FILES, MAX_EXPANDED, MAX_RESOURCE_SIZE, Path,
+    Read, Result, Seek, check_installed, files, io, regular, resource_path, temp_error,
 };
 use flate2::bufread::GzDecoder;
 use serde::Deserialize;
@@ -97,7 +97,7 @@ impl Entry {
         while left != 0 {
             let len = buffer.len().min(left as usize);
             source.read_exact(&mut buffer[..len]).map_err(|_| INVALID)?;
-            dest.write_all(&buffer[..len]).map_err(|_| LOCATION)?;
+            dest.write_all(&buffer[..len]).map_err(temp_error)?;
             hash.update(&buffer[..len]);
             left -= len as u64;
         }
@@ -119,7 +119,7 @@ impl Plan {
         if !self.ranges.is_empty() {
             return Err(INVALID);
         }
-        self.snapshot.set_len(0).map_err(|_| LOCATION)?;
+        self.snapshot.set_len(0).map_err(temp_error)?;
         self.missing.fill(true);
         self.assemble(blob, 0)
     }
@@ -142,7 +142,7 @@ impl Plan {
         }
         validate(&index, length)?;
         check_installed(root, HOST)?;
-        let mut snapshot = tempfile::tempfile().map_err(|_| LOCATION)?;
+        let mut snapshot = tempfile::tempfile().map_err(temp_error)?;
         let mut ranges: Vec<Range<u64>> = Vec::new();
         let mut missing = Vec::new();
         let mut position = 0;
@@ -155,7 +155,7 @@ impl Plan {
             if !reused {
                 snapshot
                     .seek(io::SeekFrom::Start(position))
-                    .map_err(|_| LOCATION)?;
+                    .map_err(temp_error)?;
                 if let Some(last) = ranges.last_mut().filter(|r| r.end == part.offset) {
                     last.end += part.length;
                 } else {
@@ -172,14 +172,14 @@ impl Plan {
     }
 
     pub fn assemble(mut self, mut changed: File, transferred: u64) -> Result<Archive> {
-        changed.rewind().map_err(|_| LOCATION)?;
+        changed.rewind().map_err(temp_error)?;
         let mut position = 0;
         let mut source = io::BufReader::new(changed);
         for (part, missing) in self.files.iter().zip(self.missing) {
             if missing {
                 self.snapshot
                     .seek(io::SeekFrom::Start(position))
-                    .map_err(|_| LOCATION)?;
+                    .map_err(temp_error)?;
                 let mut gzip = GzDecoder::new(source.by_ref().take(part.length));
                 part.copy(&mut gzip, &mut self.snapshot)?;
                 if gzip.into_inner().limit() != 0 {

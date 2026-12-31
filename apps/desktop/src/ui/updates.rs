@@ -72,7 +72,7 @@ fn update_steps(phase: UpdatePhase, c: Colors) -> Div {
 fn update_status_chip(status: &pagalink_app_core::update::Status, c: Colors) -> Option<Div> {
     match status.phase {
         UpdatePhase::Checking => Some(state_chip("检查中", c.cyan, c)),
-        UpdatePhase::Available if status.error => Some(state_chip("下载失败", c.bad, c)),
+        UpdatePhase::Available if status.error => Some(state_chip("更新受阻", c.bad, c)),
         UpdatePhase::Available => Some(state_chip("有可用更新", c.cyan, c)),
         UpdatePhase::Downloading(p) => Some(state_chip(format!("下载中 {p}%"), c.cyan, c)),
         UpdatePhase::Ready if status.error => Some(state_chip("安装受阻", c.warn, c)),

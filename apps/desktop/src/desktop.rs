@@ -154,7 +154,10 @@ fn render_demo(
             dashboard.update(cx, |d, cx| d.dismiss_update_dialog(w, cx));
             w.render_frame(cx);
         }
-        if matches!(name, "update-dialog" | "update-dialog-dark") {
+        if matches!(
+            name,
+            "update-dialog" | "update-dialog-dark" | "update-blocked"
+        ) {
             dashboard.update(cx, |d, cx| d.preview_update_dialog(w, cx));
             w.render_frame(cx);
         }
@@ -208,6 +211,9 @@ fn render_demo(
     capture("update-banner", Page::Home, Some(update));
     capture("update-dialog", Page::Home, None);
     capture("update", Page::Preferences, None);
+    let blocked = detached(Settings::default());
+    blocked.test_update(crate::update::preview_blocked());
+    capture("update-blocked", Page::Home, Some(blocked));
     let update_current = detached(Settings {
         appearance: Appearance::Dark,
         ..Default::default()

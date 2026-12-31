@@ -37,6 +37,14 @@ impl Layout {
             (Self::Linux, true) => "PagaLink-Linux-arm64",
         }
     }
+
+    const fn exe(self) -> &'static str {
+        match self {
+            Self::Mac => "Contents/MacOS/PagaLink",
+            Self::Windows => "PagaLink.exe",
+            Self::Linux => "PagaLink",
+        }
+    }
 }
 
 const HOST: Layout = if cfg!(target_os = "macos") {
@@ -47,15 +55,21 @@ const HOST: Layout = if cfg!(target_os = "macos") {
     Layout::Linux
 };
 const ARM: bool = cfg!(target_arch = "aarch64");
+// Only the archive layout is fixed on Windows.
 pub const ROOT: &str = HOST.root(ARM);
-pub const EXE: &str = match HOST {
-    Layout::Mac => "Contents/MacOS/PagaLink",
-    Layout::Windows => "PagaLink.exe",
-    Layout::Linux => "PagaLink",
-};
+pub const EXE: &str = HOST.exe();
 const INVALID: &str = "安装包的目录、文件或架构不符，已停止更新。";
-const LOCATION: &str = "请从可写目录中的完整 PagaLink 应用运行，或前往发布页手动更新。";
-const EXTRA: &str = "应用目录中有额外文件或链接。为保留这些文件，请手动更新。";
+const PATH: &str = "无法定位应用目录，请从完整解压的应用文件夹启动。";
+const UNSAFE_NAME: &str = "安装目录名无效，请使用普通文件夹，名称不能以空格或句点结尾。";
+const READ: &str = "无法读取应用目录或文件，请检查读取权限后重试。";
+const EXTRA: &str = "应用目录中有额外文件或目录，请将个人文件移出后重试。";
+const LINK: &str = "应用目录或其中的文件是链接或特殊文件，请在普通目录中重新解压。";
+const MISSING_PLUGIN: &str = "应用缺少 VPN 插件，请检查安全软件隔离记录或重新解压完整安装包。";
+const MISSING_SERVICE: &str = "应用缺少虚拟网卡组件，请重新解压完整安装包。";
+const MISSING_RESOURCE: &str = "应用缺少资源文件，请重新解压完整安装包。";
+const NO_SPACE: &str = "磁盘空间不足，无法保存更新，请清理空间后重试。";
+pub(super) const NO_WRITE: &str = "没有权限在应用的上级目录写入更新，请将整个应用移至可写目录。";
+const STAGING: &str = "无法在应用旁创建或写入更新文件，请检查磁盘和目录权限。";
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 const MAX_ADDITIONAL_FILES: usize = 512;
 const MAX_RESOURCE_DEPTH: usize = 10;
@@ -163,32 +177,91 @@ fn resource_path(layout: Layout, path: &str, directory: bool) -> bool {
     }
 }
 
-pub fn current() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|_| LOCATION)?;
+fn valid_windows_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| c < ' ' || r#"\/:*?"<>|"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+        )
+        && !device.is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
+}
+
+fn installed_root(exe: &Path, layout: Layout) -> Result<&Path> {
     let root = exe
         .ancestors()
-        .nth(Path::new(EXE).components().count())
-        .ok_or(LOCATION)?;
-    if root.file_name() != Some(ROOT.as_ref())
-        || root.join(EXE) != exe
-        || !root.parent().is_some_and(Path::is_absolute)
+        .nth(Path::new(layout.exe()).components().count())
+        .ok_or(PATH)?;
+    if !root.parent().is_some_and(Path::is_absolute)
+        || root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
     {
-        return Err(LOCATION);
+        return Err(PATH);
     }
-    Ok(root.to_owned())
+    if root.join(layout.exe()) != exe {
+        return Err(if layout == Layout::Windows {
+            "主程序名称不符，请恢复为 PagaLink.exe 后重试。"
+        } else {
+            "主程序名称或位置不符，请恢复安装包原有的目录结构。"
+        });
+    }
+    let name = root.file_name().ok_or(PATH)?;
+    if layout == Layout::Windows {
+        if !name.to_str().is_some_and(valid_windows_name) {
+            return Err(UNSAFE_NAME);
+        }
+    } else if name != layout.root(ARM) {
+        return Err("应用目录名称不符，请恢复安装包中的原始目录名。");
+    }
+    Ok(root)
+}
+
+pub fn current() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|_| PATH)?;
+    installed_root(&exe, HOST).map(Path::to_owned)
+}
+
+pub(super) fn temp_error(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::StorageFull => NO_SPACE,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            "系统临时目录不可写，请检查临时目录权限。"
+        }
+        _ => "无法读写系统临时文件，请检查临时目录和磁盘状态。",
+    }
+}
+
+fn stage_error(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::StorageFull => NO_SPACE,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => NO_WRITE,
+        io::ErrorKind::NotFound => "应用的上级目录不存在，请重新打开应用。",
+        _ => STAGING,
+    }
 }
 
 fn regular(path: &Path) -> Result<fs::Metadata> {
-    let info = fs::symlink_metadata(path).map_err(|_| EXTRA)?;
+    let info = fs::symlink_metadata(path).map_err(|_| READ)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if info.file_attributes() & 0x400 != 0 {
-            return Err(EXTRA);
+            return Err(LINK);
         } // reparse point
     }
     if !info.is_file() && !info.is_dir() {
-        return Err(EXTRA);
+        return Err(LINK);
     }
     Ok(info)
 }
@@ -232,12 +305,7 @@ fn check_declared(root: &Path, layout: Layout, list: &str) -> Result<()> {
     let mut expected = files(layout);
     // Generated only for official portable releases. A missing proof disables
     // component installation, but must not prevent updating an older desktop.
-    if layout != Layout::Mac
-        && root
-            .join(NETWORK_PROOF)
-            .try_exists()
-            .map_err(|_| LOCATION)?
-    {
+    if layout != Layout::Mac && root.join(NETWORK_PROOF).try_exists().map_err(|_| READ)? {
         let path = root.join(NETWORK_PROOF);
         let meta = regular(&path)?;
         if !meta.is_file() || !(1..=128 * 1024).contains(&meta.len()) {
@@ -283,11 +351,11 @@ fn check_tree(
     let mut extra_files = 0;
     let mut pending = vec![root.to_path_buf()];
     if !regular(root)?.is_dir() {
-        return Err(LOCATION);
+        return Err(PATH);
     }
     while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir).map_err(|_| LOCATION)? {
-            let path = entry.map_err(|_| LOCATION)?.path();
+        for entry in fs::read_dir(dir).map_err(|_| READ)? {
+            let path = entry.map_err(|_| READ)?.path();
             let relative = path.strip_prefix(root).map_err(|_| EXTRA)?;
             let key = relative
                 .to_str()
@@ -330,7 +398,19 @@ fn check_tree(
         }
     }
     if !expected.is_empty() {
-        return Err(LOCATION);
+        return Err(if incoming {
+            INVALID
+        } else if expected.contains_key(layout.exe()) {
+            "安装目录缺少主程序，请重新解压完整安装包。"
+        } else if expected.keys().any(|key| key.contains("pagalink-session-")) {
+            MISSING_PLUGIN
+        } else if expected.keys().any(|key| {
+            key.starts_with("pagalink-network-service") || key == "Contents/MacOS/PagaLinkTunnel"
+        }) {
+            MISSING_SERVICE
+        } else {
+            MISSING_RESOURCE
+        });
     }
     Ok(names)
 }
@@ -414,9 +494,13 @@ impl<'a> Extractor<'a> {
         let binary = known.unwrap_or(false);
         self.budget -= size;
         let dest = self.work.join(name);
-        fs::create_dir_all(dest.parent().ok_or(INVALID)?).map_err(|_| LOCATION)?;
-        let mut out = File::create_new(&dest).map_err(|_| LOCATION)?;
-        if io::copy(&mut source.take(size + 1), &mut out).map_err(|_| INVALID)? != size {
+        fs::create_dir_all(dest.parent().ok_or(INVALID)?).map_err(stage_error)?;
+        let mut out = File::create_new(&dest).map_err(stage_error)?;
+        if io::copy(&mut source.take(size + 1), &mut out).map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => INVALID,
+            _ => stage_error(error),
+        })? != size
+        {
             return Err(INVALID);
         }
         if binary && !architecture(&dest, self.layout, ARM).map_err(|_| INVALID)? {
@@ -429,7 +513,7 @@ impl<'a> Extractor<'a> {
         if binary {
             use std::os::unix::fs::PermissionsExt;
             out.set_permissions(fs::Permissions::from_mode(0o755))
-                .map_err(|_| LOCATION)?;
+                .map_err(stage_error)?;
         }
         Ok(())
     }
@@ -528,15 +612,15 @@ fn copy_bundle(volume: &Path, work: &Path) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn extract_image(mut file: File, work: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
-    let temp = tempfile::tempdir().map_err(|_| LOCATION)?;
+    let temp = tempfile::tempdir().map_err(temp_error)?;
     let image = temp.path().join("update.dmg");
     let mount = temp.path().join("volume");
-    fs::create_dir(&mount).map_err(|_| LOCATION)?;
+    fs::create_dir(&mount).map_err(temp_error)?;
     io::copy(
         &mut file,
-        &mut File::create_new(&image).map_err(|_| LOCATION)?,
+        &mut File::create_new(&image).map_err(temp_error)?,
     )
-    .map_err(|_| LOCATION)?;
+    .map_err(temp_error)?;
     let mut attach = Command::new("/usr/bin/hdiutil");
     attach
         .args([
@@ -570,21 +654,33 @@ fn extract_image(mut file: File, work: &Path) -> Result<()> {
     Err("未能卸载更新映像，请在访达中推出 PagaLink 后重试。")
 }
 
-pub fn stage(archive: Archive, target: PathBuf) -> Result<Staged> {
-    check_installed(&target, HOST)?;
-    let mut file = archive.file;
-    file.rewind().map_err(|_| INVALID)?;
+fn workspace(target: &Path) -> Result<TempDir> {
     let work = tempfile::Builder::new()
         .prefix(".pagalink-update-")
         .suffix(".noindex")
-        .tempdir_in(target.parent().ok_or(LOCATION)?)
-        .map_err(|_| LOCATION)?;
+        .tempdir_in(target.parent().ok_or(PATH)?)
+        .map_err(stage_error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| LOCATION)?;
+        fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700)).map_err(stage_error)?;
     }
+    Ok(work)
+}
+
+// Fail before requesting any bytes. Recheck at install as the directory can change.
+pub fn download_target() -> Result<PathBuf> {
+    let target = current()?;
+    check_installed(&target, HOST)?;
+    workspace(&target)?.close().map_err(stage_error)?;
+    Ok(target)
+}
+
+pub fn stage(archive: Archive, target: PathBuf) -> Result<Staged> {
+    check_installed(&target, HOST)?;
+    let mut file = archive.file;
+    file.rewind().map_err(temp_error)?;
+    let work = workspace(&target)?;
     if let Some(entries) = archive.files {
         let mut output = Extractor::new(work.path(), HOST);
         for entry in entries.iter() {
@@ -793,6 +889,75 @@ mod tests {
         file
     }
     #[test]
+    fn windows_uses_the_actual_install_folder_but_requires_the_original_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::Windows;
+        for name in [
+            "PagaLink",
+            "工作 VPN [自用] & Bob's",
+            layout.root(false),
+            layout.root(true),
+        ] {
+            let target = tmp.path().join(name);
+            let exe = target.join("PagaLink.exe");
+            assert_eq!(installed_root(&exe, layout), Ok(target.as_path()));
+            assert!(installed_root(&target.join("other.exe"), layout).is_err());
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "../other",
+            r"..\other",
+            r"C:\other",
+            "A:B",
+            "NUL.txt",
+            "LPT1",
+            "a.",
+            "a ",
+        ] {
+            assert!(!valid_windows_name(name), "{name:?}");
+        }
+        assert!(installed_root(Path::new("relative/PagaLink.exe"), layout).is_err());
+        for layout in [Layout::Mac, Layout::Linux] {
+            let target = tmp.path().join("renamed");
+            assert!(installed_root(&target.join(layout.exe()), layout).is_err());
+        }
+    }
+
+    #[test]
+    fn renamed_windows_folder_still_requires_every_component_and_a_writable_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::Windows;
+        extract_zip(archive(None), tmp.path()).unwrap();
+        let installed = tmp.path().join("VPN [办公]");
+        fs::rename(tmp.path().join(layout.root(ARM)), &installed).unwrap();
+        check_installed(&installed, layout).unwrap();
+        let work = workspace(&installed).unwrap();
+        assert_eq!(work.path().parent(), installed.parent());
+        work.close().unwrap();
+        for (file, message) in [
+            ("pagalink-session-atrust.exe", MISSING_PLUGIN),
+            ("pagalink-network-service.exe", MISSING_SERVICE),
+            ("Resources/licenses.zip", MISSING_RESOURCE),
+        ] {
+            let path = installed.join(file);
+            let data = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert_eq!(check_installed(&installed, layout), Err(message));
+            fs::write(&path, data).unwrap();
+        }
+        fs::write(installed.join("personal.txt"), "keep").unwrap();
+        assert_eq!(check_installed(&installed, layout), Err(EXTRA));
+        assert_eq!(
+            stage_error(io::ErrorKind::PermissionDenied.into()),
+            NO_WRITE
+        );
+        assert_eq!(stage_error(io::ErrorKind::StorageFull.into()), NO_SPACE);
+        assert_ne!(temp_error(io::ErrorKind::PermissionDenied.into()), NO_WRITE);
+    }
+
+    #[test]
     fn each_layout_and_cpu_rejects_foreign_executables() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("exe");
@@ -898,7 +1063,7 @@ mod tests {
             assert_eq!(fs::read(&personal).unwrap(), b"keep");
             fs::remove_file(personal).unwrap();
             fs::remove_file(root.join(&name)).unwrap();
-            assert_eq!(check_declared(&root, layout, add), Err(LOCATION));
+            assert_eq!(check_declared(&root, layout, add), Err(MISSING_RESOURCE));
         }
     }
     #[test]
@@ -1022,6 +1187,6 @@ mod tests {
     fn installed_link_is_not_followed() {
         let tmp = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(tmp.path(), tmp.path().join("Resources")).unwrap();
-        assert_eq!(check_installed(tmp.path(), Layout::Windows), Err(EXTRA));
+        assert_eq!(check_installed(tmp.path(), Layout::Windows), Err(LINK));
     }
 }

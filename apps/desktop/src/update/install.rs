@@ -187,7 +187,7 @@ async fn preflight(staged: &Staged, tag: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn command(work: &Path) -> Result<Command> {
+fn command(work: &Path, _target: &Path) -> Result<Command> {
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", include_str!("install.sh"), "PagaLink"])
@@ -198,8 +198,14 @@ fn command(work: &Path) -> Result<Command> {
 }
 
 #[cfg(windows)]
-fn command(work: &Path) -> Result<Command> {
+fn command(work: &Path, target: &Path) -> Result<Command> {
     use std::{os::windows::process::CommandExt, path::PathBuf};
+    // Only the installed basename crosses the process boundary. Never let the
+    // archive decide which sibling to replace.
+    let name = target.file_name().ok_or(WATCHER)?;
+    if target.parent() != work.parent() || target == work {
+        return Err(WATCHER);
+    }
     let windows = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -214,6 +220,7 @@ fn command(work: &Path) -> Result<Command> {
         ])
         .env("PAGALINK_UPDATE_WORK", work)
         .env("PAGALINK_UPDATE_ROOT", ROOT)
+        .env("PAGALINK_UPDATE_NAME", name)
         .env("PAGALINK_UPDATE_PARENT", std::process::id().to_string())
         .creation_flags(0x08000000);
     Ok(command)
@@ -255,7 +262,7 @@ async fn prepare_at(
         .await
         .map_err(|_| INVALID)??;
     let work = stage.work.path();
-    let child = start_watcher(command(work)?, work, WATCHER_STARTUP).await?;
+    let child = start_watcher(command(work, &stage.target)?, work, WATCHER_STARTUP).await?;
     Ok(Handoff { child, stage })
 }
 
@@ -327,7 +334,7 @@ mod tests {
         let new = work.join(ROOT);
         fs::create_dir_all(&new).unwrap();
         // No installed app: the actual script must reject the layout before ready.
-        let start = || command(&work).unwrap();
+        let start = || command(&work, &target).unwrap();
         assert_eq!(
             start_watcher(start(), &work, WATCHER_STARTUP)
                 .await
@@ -336,6 +343,8 @@ mod tests {
         );
         fs::create_dir_all(target.join(EXE).parent().unwrap()).unwrap();
         fs::write(target.join(EXE), b"original").unwrap();
+        fs::create_dir_all(new.join(EXE).parent().unwrap()).unwrap();
+        fs::write(new.join(EXE), b"replacement").unwrap();
         // Watch the wrong marker to force a timeout without authorizing installation.
         let absent = parent.path().join("absent");
         assert_eq!(
@@ -402,10 +411,11 @@ mod tests {
             std::path::PathBuf::from(std::env::var_os("PAGALINK_UPDATE_TEST_DIR").unwrap());
         let tag = concat!("v", env!("CARGO_PKG_VERSION"));
         let archive = folder.join(asset_name(tag, HOST).unwrap());
+        let installed = folder.join(ROOT);
         let mut handoff = prepare_at(
             File::open(&archive).unwrap().into(),
             tag.into(),
-            folder.join(ROOT),
+            installed.clone(),
         )
         .await
         .unwrap();
@@ -419,6 +429,23 @@ mod tests {
         assert!(handoff.child.wait().unwrap().success());
         assert!(handoff.stage.target.join(EXE).is_file());
         assert!(handoff.stage.work.path().join(ROOT).join(EXE).is_file());
+        // Use the cancelled handoff's disposable copy, never rename the CI output.
+        #[cfg(windows)]
+        let installed = {
+            let copy = handoff.stage.work.path().join("我的 VPN [test]");
+            fs::rename(handoff.stage.work.path().join(ROOT), &copy).unwrap();
+            let mut renamed = prepare_at(
+                File::open(&archive).unwrap().into(),
+                tag.into(),
+                copy.clone(),
+            )
+            .await
+            .unwrap();
+            drop(renamed.child.stdin.take());
+            assert!(renamed.child.wait().unwrap().success());
+            assert!(copy.join(EXE).is_file());
+            copy
+        };
         if std::env::var_os("PAGALINK_COMPONENTS").is_some() {
             use sha2::{Digest, Sha256};
             let digest = |path: &Path| {
@@ -430,7 +457,7 @@ mod tests {
             let parts = folder.join(format!("{name}.parts"));
             let index = fs::read(folder.join(format!("{name}.json"))).unwrap();
             let plan = package::incremental::Plan::new(
-                &folder.join(ROOT),
+                &installed,
                 &index,
                 &name,
                 &digest(&archive),
@@ -439,7 +466,7 @@ mod tests {
             )
             .unwrap();
             let assembled = plan.exercise_all(File::open(&parts).unwrap()).unwrap();
-            let staged = package::stage(assembled, folder.join(ROOT)).unwrap();
+            let staged = package::stage(assembled, installed).unwrap();
             preflight(&staged, tag).await.unwrap();
         }
     }

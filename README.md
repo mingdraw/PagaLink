@@ -74,6 +74,8 @@
 
 使用更早版本时，请手动下载完整安装包。Windows 和 Linux 请解压到新目录。已安装虚拟网卡服务的用户首次升级到通信协议 2 时需在「连接概览」更新组件并授权。手动安装无需下载 `.json` 和 `.parts` 附件。
 
+Windows 新版更新器会保留自定义安装文件夹名。请保留 `PagaLink.exe` 和随包文件，确保上级目录可写。[v0.2.1 及更早版本的更新器仍要求原目录名](docs/releases.md#使用者如何更新)，目录已改名时可恢复原名或手动升级一次。
+
 **[PagaLink v0.2.1](https://github.com/mingdraw/PagaLink/releases/tag/v0.2.1)** 提供以下原生安装包，用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.2.1/checksums.txt) 核对 SHA-256，源码压缩包可下载 [v0.2.1 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.2.1.zip)。
 
 | 平台 | Intel / AMD 64 位 | ARM 64 位 | 使用方法 |

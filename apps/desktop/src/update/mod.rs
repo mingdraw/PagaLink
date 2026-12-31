@@ -32,6 +32,15 @@ pub fn preview() -> api::Status {
     }
 }
 
+#[cfg(all(feature = "visual-check", debug_assertions))]
+pub fn preview_blocked() -> api::Status {
+    api::Status {
+        error: true,
+        message: package::NO_WRITE,
+        ..preview()
+    }
+}
+
 pub enum Event {
     Checked(Check),
     Progress(Progress),
@@ -161,7 +170,9 @@ impl Driver for Controller {
                 let (progress, rx) = watch::channel(initial);
                 self.progress = rx;
                 self.jobs.spawn(async move {
-                    let root = package::current()?;
+                    let root = tokio::task::spawn_blocking(package::download_target)
+                        .await
+                        .map_err(|_| "更新前的应用目录检查中断，请重试。")??;
                     release::download(&release, root, progress)
                         .await
                         .map(Event::Downloaded)

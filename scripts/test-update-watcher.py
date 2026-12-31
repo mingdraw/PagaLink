@@ -108,11 +108,13 @@ class Watcher(unittest.TestCase):
         cls.binary = Path(cls.tools.name) / "stub.exe"
         stub(cls.binary)
 
-    def exercise(self, scenario):
+    def exercise(self, scenario, installed=APP):
         with tempfile.TemporaryDirectory(prefix="PagaLink 本机 test ") as temp:
             root = Path(temp)
             work = root / WORK
-            marker = create_app(root / APP, self.binary, "original")
+            marker = create_app(root / installed, self.binary, "original")
+            if installed != APP:
+                sibling = create_app(root / APP, self.binary, "untouched")
             new = create_app(work / APP, self.binary, "replacement")
             if scenario == "tamper":
                 new.write_text("changed", encoding="ascii")
@@ -127,7 +129,7 @@ class Watcher(unittest.TestCase):
                     args = ["/bin/sh", SCRIPT / "install.sh", work, str(parent.pid), APP]
                 else:
                     env.update(PAGALINK_UPDATE_WORK=str(work), PAGALINK_UPDATE_PARENT=str(parent.pid),
-                               PAGALINK_UPDATE_ROOT=APP)
+                               PAGALINK_UPDATE_ROOT=APP, PAGALINK_UPDATE_NAME=installed)
                     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
                     args = [shell, "-NoProfile", "-NonInteractive", "-Command",
                             (SCRIPT / "install.ps1").read_text(encoding="utf-8")]
@@ -150,10 +152,36 @@ class Watcher(unittest.TestCase):
                 self.assertEqual(result, 0)
             self.assertEqual(marker.read_text(encoding="ascii"),
                              "replacement" if scenario == "install" else "original")
+            if installed != APP:
+                self.assertEqual(sibling.read_text(encoding="ascii"), "untouched")
             if scenario == "install":
                 self.assertFalse(work.exists())
             if os.name == "nt" and scenario in {"install", "crash"}:
-                remove_windows_stub(root / APP / EXE)
+                remove_windows_stub(root / installed / EXE)
+
+    @unittest.skipUnless(os.name == "nt", "Windows portable folders")
+    def test_renamed_install_preserves_the_name_and_other_copies(self):
+        for scenario in ("cancel", "install", "crash"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario, "工作 VPN [1] & Bob's $app")
+
+    @unittest.skipUnless(os.name == "nt", "Windows portable folders")
+    def test_watcher_rejects_unsafe_target_names_before_ready(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp) / WORK
+            work.mkdir()
+            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            script = (SCRIPT / "install.ps1").read_text(encoding="utf-8")
+            for name in ("..", r"..\outside", "a/b", r"C:\absolute", "name:", "NUL.txt",
+                         "name.", "name ", WORK.upper()):
+                with self.subTest(name=name):
+                    env = dict(os.environ, PAGALINK_UPDATE_WORK=str(work),
+                               PAGALINK_UPDATE_PARENT=str(os.getpid()), PAGALINK_UPDATE_ROOT=APP,
+                               PAGALINK_UPDATE_NAME=name)
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                                            stdin=subprocess.DEVNULL, env=env, timeout=30)
+                    self.assertEqual(result.returncode, 11)
+                    self.assertFalse((work / "ready").exists())
 
     def test_exit_without_explicit_commit_does_not_install(self):
         self.exercise("cancel")

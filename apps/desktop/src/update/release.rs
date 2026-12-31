@@ -1,7 +1,7 @@
 //! Public releases only. A gateway, login challenge or release body cannot choose the update URL.
 use super::{
     Result,
-    package::{Archive, incremental::Plan},
+    package::{Archive, incremental::Plan, temp_error},
 };
 use pagalink_app_core::update as api;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
@@ -23,7 +23,6 @@ const MAX_NOTE_LINE_CHARS: usize = 360;
 const INVALID: &str = "GitHub 发布信息不完整，请查看发布页。";
 const NETWORK: &str = "无法连接 GitHub，请检查网络后重试。";
 const TRANSFER: &str = "下载中断或安装包大小不符，请重新下载。";
-const IO: &str = "无法保存更新，请检查可用空间和目录权限。";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -396,7 +395,7 @@ impl Incremental {
         if total >= release.size {
             return Err(TRANSFER);
         }
-        let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| IO)?);
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(temp_error)?);
         let mut meter = Meter::new(total, progress);
         meter.record(self.index.size, progress)?;
         for range in &plan.ranges {
@@ -420,14 +419,14 @@ impl Incremental {
             let mut left = range.end - range.start;
             while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
                 left = left.checked_sub(chunk.len() as u64).ok_or(TRANSFER)?;
-                file.write_all(&chunk).await.map_err(|_| IO)?;
+                file.write_all(&chunk).await.map_err(temp_error)?;
                 meter.record(chunk.len() as u64, progress)?;
             }
             if left != 0 {
                 return Err(TRANSFER);
             }
         }
-        file.flush().await.map_err(|_| IO)?;
+        file.flush().await.map_err(temp_error)?;
         let changed = file.into_std().await;
         tokio::task::spawn_blocking(move || plan.assemble(changed, total))
             .await
@@ -447,15 +446,15 @@ async fn full(
         return Err(TRANSFER);
     }
     // Anonymous scratch file. Cancelling or quitting drops the last handle.
-    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| IO)?);
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(temp_error)?);
     let mut hash = Sha256::new();
     let mut meter = Meter::new(release.size, progress);
     while let Some(chunk) = response.chunk().await.map_err(|_| TRANSFER)? {
         meter.record(chunk.len() as u64, progress)?;
-        file.write_all(&chunk).await.map_err(|_| IO)?;
+        file.write_all(&chunk).await.map_err(temp_error)?;
         hash.update(&chunk);
     }
-    file.flush().await.map_err(|_| IO)?;
+    file.flush().await.map_err(temp_error)?;
     verify(release, meter.received, hash)?;
     Ok(file.into_std().await)
 }
