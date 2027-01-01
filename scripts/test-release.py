@@ -18,6 +18,7 @@ import zipfile
 
 import archives
 import build_paths
+import components
 import network_release
 import release_notes
 from archives import expected_files, record, resource_list
@@ -59,7 +60,7 @@ class Releases(unittest.TestCase):
             for system, ext in [("linux", "tar.gz"), ("macos", "dmg"), ("windows", "zip")]
             for arch in ["amd64", "arm64"]})
         self.assertEqual(self.plugin.asset(Target("macos", "arm64")),
-                         "pagalink_v0.10.0_atrust_v0.1.8_macos_arm64.dmg")
+                         "pagalink_v0.10.0_atrust_v0.1.8_macos_arm64.plugin")
         tags = ["v0.9.0", "v0.2.0", "v0.11.0", "v0.10.0-beta", self.app.tag,
                 "plugin-atrust-v0.1.7", "plugin-easyconnect-v0.1.8"]
         self.assertEqual(previous(self.app, tags), "v0.9.0")
@@ -89,6 +90,9 @@ class Releases(unittest.TestCase):
         self.commit("fix: 修复重连")
         next_version = Release("v0.11.0", None, "0.11.0", "0.11.0")
         body = notes(next_version, self.work)
+        self.assertIn("完整包", body)
+        self.assertIn("主程序更新", body)
+        self.assertIn("插件管理", body)
         self.assertIn("减少重复匹配", body)
         self.assertIn("修复重连", body)
         self.assertNotIn("已整理首版内容", body)
@@ -107,6 +111,9 @@ class Releases(unittest.TestCase):
         body = notes(self.plugin, self.work)
         self.assertIn("优化传输", body)
         self.assertIn("PagaLink 0.10.0", body)
+        self.assertIn("插件管理", body)
+        self.assertIn(".plugin.parts", body)
+        self.assertNotIn("打开 DMG", body)
         self.assertIn(f"{REPO}/archive/refs/tags/{self.app.tag}.zip", body)
         self.assertNotIn("PagaLink-source.zip", body)
         self.assertNotIn("更新界面", body)
@@ -513,13 +520,43 @@ class Releases(unittest.TestCase):
         folder = self.work / (spec.tag + case)
         folder.mkdir()
         for target in TARGETS:
-            (folder / spec.asset(target)).write_bytes(b"fixture")
+            if not spec.plugin:
+                (folder / spec.asset(target)).write_bytes(b"fixture")
+                continue
+            root = self.work / case / target.os / target.arch / target.root
+            for name in expected_files(target):
+                path = root / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(b"fixture")
+            resources = root / ("Contents/Resources" if target.mac else "Resources")
+            (resources / "dependencies.tsv").write_text(
+                "name\tversion\tlicense\trepository\tnotice_files\tcomponents\n"
+                "demo-lib\t1\tMIT\tfixture\t1\tatrust,desktop\n"
+                "other\t2\tMIT\tfixture\t1\teasyconnect\n", encoding="utf-8")
+            with zipfile.ZipFile(resources / "licenses.zip", "w") as z:
+                record(z, "demo-lib-1/LICENSE", b"fixture")
+                record(z, "other-2/LICENSE", b"unrelated")
+            binary = assets.component_paths(target)[spec.plugin]
+            (root / binary).write_bytes(f"{target.arch}/{binary}".encode())
+            inputs = {binary: dict(component=spec.plugin, version=spec.version, inputs="a"*64)}
+            with patch.object(Target, "verify_binary"):
+                index = assets.write_assets(root, target, folder / spec.asset(target), inputs,
+                                            plugin=spec.plugin)
+            self.assertEqual({f["path"] for f in index["files"]} & target.executables, {binary})
+            for item in index["files"]:
+                path = root.parent / Path(item["path"]).name
+                assets.extract_member(folder / (spec.asset(target) + ".parts"), item, path)
+                if path.name == "dependencies.tsv":
+                    self.assertEqual(archives.read_dependencies(root.parent)[0]["components"], "atrust")
+                elif path.name == "licenses.zip":
+                    with zipfile.ZipFile(path) as archive:
+                        self.assertEqual(archive.namelist(), ["demo-lib-1/LICENSE"])
         text = self.work / "notes.md"
         text.write_text("Release notes", encoding="utf-8")
         return folder, text
 
     def test_publish_is_draft_until_every_digest_matches(self):
-        for spec, broken in [(self.app, False), (self.plugin, False), (self.app, True)]:
+        for spec, broken in [(self.app, False), (self.plugin, False), (self.app, True), (self.plugin, True)]:
             folder, text = self.publish_inputs(spec, str(broken))
             packages = sorted(folder.iterdir())
             calls = []
@@ -559,6 +596,57 @@ class Releases(unittest.TestCase):
                 if not broken:
                     self.assertEqual(calls[-1], ("PATCH", {"draft": False, "prerelease": bool(spec.plugin),
                                                           "make_latest": "false" if spec.plugin else "true"}))
+
+    def test_desktop_reuses_only_matching_verified_standalone_binaries(self):
+        folder, _ = self.publish_inputs(self.plugin, "reuse")
+        release = dict(tag_name=self.plugin.tag, draft=False, prerelease=True,
+                       assets=[self.asset(p, self.plugin.tag) for p in folder.iterdir()])
+
+        def download(args, **kwargs):
+            self.assertEqual(args[:4], ["gh", "release", "download", self.plugin.tag])
+            name = args[args.index("--pattern") + 1]
+            (Path(args[args.index("--dir") + 1]) / name).write_bytes((folder / name).read_bytes())
+
+        for target in TARGETS:
+            binary = assets.component_paths(target)["atrust"]
+            current = {binary: dict(component="atrust", version=self.plugin.version, inputs="a"*64)}
+            dest = self.work / "cache" / target.os / target.arch
+            dest.mkdir(parents=True)
+            cached = dest / Path(binary).name
+            sources = {}
+            with patch.object(components, "desktop_tag", return_value="v0.11.0"), \
+                    patch.object(assets, "api", return_value=[release]), \
+                    patch.object(subprocess, "run", side_effect=download), \
+                    patch.object(Target, "verify_binary") as verify:
+                components.restore_plugins(target, current, dest, self.app, sources)
+                verify.assert_called_once()
+                self.assertEqual(cached.read_bytes(), f"{target.arch}/{binary}".encode())
+                source = sources.pop(binary)["source"]
+                self.assertEqual((source["tag"], source["base"]), (self.plugin.tag, self.app.tag))
+                cached.unlink()
+                with patch.dict(current[binary], inputs="b"*64):
+                    components.restore_plugins(target, current, dest, self.app, sources)
+                self.assertFalse(cached.exists())
+                self.assertFalse(sources)
+                blob = folder / (self.plugin.asset(target) + ".parts")
+                blob.write_bytes(b"!" + blob.read_bytes()[1:])
+                components.restore_plugins(target, current, dest, self.app, sources)
+                self.assertFalse(cached.exists())
+                self.assertFalse(sources)
+                verify.assert_called_once()
+
+    def test_plugin_publish_rejects_missing_platform_or_unrelated_binary(self):
+        folder, _ = self.publish_inputs(self.plugin, "untrusted")
+        target = TARGETS[0]
+        path = folder / (self.plugin.asset(target) + ".json")
+        index = json.loads(path.read_bytes())
+        index["files"][0]["path"] = target.executable
+        path.write_text(json.dumps(index), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            assets.inventory(self.plugin, folder)
+        path.unlink()
+        with self.assertRaises(ValueError):
+            assets.inventory(self.plugin, folder)
 
     def test_missing_or_moved_tag_stops_before_draft(self):
         for case, response in [("missing", subprocess.CalledProcessError(1, "gh")),

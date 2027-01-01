@@ -6,6 +6,9 @@ pub enum Command {
     Startup,
     Automatic(bool),
     Check,
+    CheckPlugins,
+    SelectPlugin(PluginOffer),
+    LeavePlugin(String),
     Dismiss,
     Download(String),
     Cancel,
@@ -39,29 +42,70 @@ pub struct Release {
     pub size: u64,
     pub published_at: Option<String>,
     pub truncated: bool,
+    pub plugin: Option<PluginOffer>,
 }
 
-#[derive(Clone)]
-pub struct Status<R = Release> {
-    pub automatic: bool,
+impl Release {
+    pub fn key(&self) -> String {
+        self.plugin
+            .as_ref()
+            .map_or_else(|| self.tag.clone(), PluginOffer::key)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginOffer {
+    pub id: &'static str,
+    pub version: String,
+    pub tag: String,
+}
+
+impl PluginOffer {
+    pub fn key(&self) -> String {
+        format!("plugin-{}-v{}", self.id, self.version)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PluginUpdates {
+    pub checking: bool,
+    pub checked: bool,
+    pub error: Option<&'static str>,
+    pub offers: Arc<[PluginOffer]>,
+}
+
+#[derive(Clone, Default)]
+pub struct Task {
     pub phase: Phase,
-    pub release: Option<Arc<R>>,
-    pub prompt: bool,
+    pub release: Option<Arc<Release>>,
     pub message: &'static str,
     pub error: bool,
     pub progress: Option<Progress>,
 }
 
-impl<R> Default for Status<R> {
+impl Task {
+    pub fn busy(&self) -> bool {
+        !matches!(self.phase, Phase::Idle | Phase::Checking | Phase::Available)
+    }
+}
+
+#[derive(Clone)]
+pub struct Status {
+    pub automatic: bool,
+    pub prompt: bool,
+    pub desktop: Task,
+    pub plugin: Option<Task>,
+    pub plugins: PluginUpdates,
+}
+
+impl Default for Status {
     fn default() -> Self {
         Self {
             automatic: true,
-            phase: Phase::Idle,
-            release: None,
             prompt: false,
-            message: "",
-            error: false,
-            progress: None,
+            desktop: Task::default(),
+            plugin: None,
+            plugins: PluginUpdates::default(),
         }
     }
 }

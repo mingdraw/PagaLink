@@ -156,7 +156,7 @@ fn render_demo(
         }
         if matches!(
             name,
-            "update-dialog" | "update-dialog-dark" | "update-blocked"
+            "update-dialog" | "update-dialog-dark" | "update-blocked" | "plugin-update-dialog"
         ) {
             dashboard.update(cx, |d, cx| d.preview_update_dialog(w, cx));
             w.render_frame(cx);
@@ -219,7 +219,10 @@ fn render_demo(
         ..Default::default()
     });
     update_current.test_update(pagalink_app_core::update::Status {
-        message: "当前已是最新版本。",
+        desktop: pagalink_app_core::update::Task {
+            message: "当前已是最新版本。",
+            ..Default::default()
+        },
         ..Default::default()
     });
     capture("update-current", Page::Preferences, Some(update_current));
@@ -1006,11 +1009,12 @@ fn render_demo(
         Page::Connections,
         Some(live(Appearance::Light, false)),
     );
-    capture(
-        "plugins",
-        Page::Plugins,
-        Some(live(Appearance::Light, false)),
-    );
+    let plugins = live(Appearance::Light, false);
+    plugins.test_update(crate::update::preview_plugins(false));
+    capture("plugins", Page::Plugins, Some(plugins));
+    let plugin_update = live(Appearance::Light, false);
+    plugin_update.test_update(crate::update::preview_plugins(true));
+    capture("plugin-update-dialog", Page::Plugins, Some(plugin_update));
     let sample = live(Appearance::Auto, false).view();
     let mut idle = sample.copy_config();
     idle.idle_targets.insert(

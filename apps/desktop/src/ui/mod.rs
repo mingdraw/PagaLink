@@ -1026,8 +1026,10 @@ impl Dashboard {
         cx: &mut Ui,
     ) {
         use crate::tray::Destination;
-        self.update_dialog = None;
-        self.update_confirm_disconnect = false;
+        self.close_update_dialog(w, cx);
+        if self.update_dialog.is_some() {
+            return;
+        }
         let view = self.client.view();
         match destination {
             Destination::Main => return,
@@ -1373,9 +1375,14 @@ impl Dashboard {
         let brand_node = row().id("brand-home");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let brand_node = gpui_kit::test::TestSupportExt::test_support(brand_node);
-        let (ver_label, ver_color, ver_dot, ver_aria) = match v.update.phase {
+        let (ver_label, ver_color, ver_dot, ver_aria) = match v.update.desktop.phase {
             crate::update::Phase::Available => {
-                let tag = v.update.release.as_ref().map_or("新版", |r| r.tag.as_str());
+                let tag = v
+                    .update
+                    .desktop
+                    .release
+                    .as_ref()
+                    .map_or("新版", |r| r.tag.as_str());
                 (
                     tag.to_owned(),
                     c.cyan,
@@ -1415,7 +1422,7 @@ impl Dashboard {
             ),
         };
         let has_update_badge = matches!(
-            v.update.phase,
+            v.update.desktop.phase,
             crate::update::Phase::Available
                 | crate::update::Phase::Downloading(_)
                 | crate::update::Phase::Ready
@@ -2024,7 +2031,12 @@ impl Render for Dashboard {
             );
         }
         if self.update_confirm_disconnect
-            && (view.update.phase != crate::update::Phase::Ready
+            && (view.update.desktop.phase != crate::update::Phase::Ready
+                && !view
+                    .update
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|p| p.phase == crate::update::Phase::Ready)
                 || !view.sessions.values().any(|s| s.phase.active()))
         {
             self.update_confirm_disconnect = false;

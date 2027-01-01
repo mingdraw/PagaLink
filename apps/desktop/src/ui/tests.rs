@@ -9,6 +9,7 @@ use pagalink_core::ProfileStatus;
 use std::sync::Arc;
 
 mod clash;
+mod plugin_updates;
 
 #[test]
 fn tcp_node_dates_distinguish_expired_future_and_missing_timestamps() {
@@ -2514,13 +2515,13 @@ fn update_prompt_download_and_restart_are_separate_actions(cx: &mut TestAppConte
         assert!(
             matches!(rx.try_recv(),Ok(Action::Update(Command::Download(tag))) if tag=="v0.1.1")
         );
-        status.phase = UpdatePhase::Downloading(57);
+        status.desktop.phase = UpdatePhase::Downloading(57);
         client.test_update(status.clone());
         w.render_frame(cx);
         assert!(w.try_find("install-update").is_none());
         w.click("cancel-update", cx);
         assert!(matches!(rx.try_recv(), Ok(Action::Update(Command::Cancel))));
-        status.phase = UpdatePhase::Ready;
+        status.desktop.phase = UpdatePhase::Ready;
         client.test_update(status);
         w.render_frame(cx);
         w.click("install-update", cx);
@@ -2549,8 +2550,8 @@ fn update_dialog_supports_version_badge_retry_and_in_place_disconnect(cx: &mut T
         assert!(w.try_find("update-retry-proxy").is_none());
 
         // Network error offers single-click retry recovery without a system proxy toggle.
-        status.error = true;
-        status.message = "无法连接 GitHub，请检查网络后重试。";
+        status.desktop.error = true;
+        status.desktop.message = "无法连接 GitHub，请检查网络后重试。";
         client.test_update(status.clone());
         w.render_frame(cx);
         assert!(w.try_find("update-retry-proxy").is_none());
@@ -2561,9 +2562,9 @@ fn update_dialog_supports_version_badge_retry_and_in_place_disconnect(cx: &mut T
         ));
 
         // Ready state with an online VPN requires in-place disconnect before installing.
-        status.error = false;
-        status.message = "下载完成，SHA-256 校验通过。";
-        status.phase = UpdatePhase::Ready;
+        status.desktop.error = false;
+        status.desktop.message = "下载完成，SHA-256 校验通过。";
+        status.desktop.phase = UpdatePhase::Ready;
         client.test_update(status.clone());
         w.render_frame(cx);
         assert!(w.try_find("install-update").is_none());

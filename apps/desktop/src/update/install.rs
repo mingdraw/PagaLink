@@ -2,7 +2,7 @@
 //! over stdin after normal shutdown, then waits for the process to actually exit.
 use super::{
     Result,
-    package::{self, EXE, ROOT, Staged},
+    package::{self, EXE, ROOT, Scope, Staged},
 };
 use std::{
     collections::BTreeMap,
@@ -168,22 +168,48 @@ fn check_upgrade(installed: &Versions, replacement: &Versions) -> Result<()> {
         .iter()
         .any(|(id, old)| replacement.get(id).is_none_or(|new| new < old))
     {
-        return Err(
-            "新版应用包含较旧的 VPN 插件。为保留单独升级的插件，请核对发布说明后手动更新。",
-        );
+        return Err("检测到 VPN 插件版本回退，已停止安装并保留当前版本。");
     }
     Ok(())
 }
 
+fn check_selection(scope: &Scope, current: &Versions, next: &Versions) -> Result<()> {
+    check_upgrade(current, next)?;
+    match scope {
+        Scope::Bundle => Ok(()),
+        Scope::Desktop if current == next => Ok(()),
+        Scope::Plugin(plugin) => {
+            let Some(old) = current.get(plugin.id) else {
+                return Err(INVALID);
+            };
+            if plugin.version <= *old {
+                return Err("选中的插件版本已安装或低于本机版本，请重新检查更新。");
+            }
+            let mut expected = current.clone();
+            expected.insert(plugin.id.to_owned(), plugin.version.clone());
+            if &expected != next {
+                return Err("插件版本与发布信息不符，或其他插件发生了变化，已停止更新。");
+            }
+            Ok(())
+        }
+        Scope::Desktop => Err("主程序更新将改变已安装的插件版本，已停止更新。"),
+    }
+}
+
 async fn preflight(staged: &Staged, tag: &str) -> Result<()> {
     let app = staged.work.path().join(ROOT);
+    let tag = if matches!(staged.scope, Scope::Plugin(_)) {
+        concat!("v", env!("CARGO_PKG_VERSION"))
+    } else {
+        tag
+    };
     #[cfg(target_os = "macos")]
     check_bundle(&app, tag.strip_prefix('v').ok_or(INVALID)?, &staged.target).await?;
     // Each desktop validates its own embedded version and negotiates IPC with
     // its own plugins. A newer app may still contain an older plugin.
     let current = probe(&staged.target, concat!("v", env!("CARGO_PKG_VERSION"))).await?;
     let next = probe(&app, tag).await?;
-    check_upgrade(&current, &next)
+    check_selection(&staged.scope, &current, &next)
 }
 
 #[cfg(unix)]
@@ -401,6 +427,143 @@ mod tests {
         newer.insert("atrust".into(), semver::Version::new(0, 1, 10));
         assert!(check_upgrade(&installed, &newer).is_ok());
         assert!(check_upgrade(&newer, &installed).is_err());
+        let scope = Scope::Plugin(package::Plugin {
+            id: "atrust",
+            version: semver::Version::new(0, 1, 10),
+        });
+        assert!(check_selection(&scope, &installed, &newer).is_ok());
+        assert!(check_selection(&scope, &newer, &newer).is_err());
+        assert!(check_selection(&scope, &newer, &installed).is_err());
+        assert!(check_selection(&Scope::Desktop, &installed, &newer).is_err());
+        assert!(check_selection(&Scope::Desktop, &newer, &newer).is_ok());
+        newer.insert("mihomo".into(), semver::Version::new(0, 2, 0));
+        assert!(check_selection(&scope, &installed, &newer).is_err());
+    }
+
+    fn digest(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open(path).unwrap(), &mut hash).unwrap();
+        format!("{:x}", hash.finalize())
+    }
+
+    // Exercise the same range selection as the HTTP client. No previous-release
+    // payload should be needed to retain newer plugins during a desktop update.
+    fn local_delta(installed: &Path, dir: &Path, name: &str, scope: Scope) -> package::Archive {
+        use package::incremental::{Binding, Plan};
+        use std::io::{Read, Seek, SeekFrom};
+        let blob = dir.join(format!("{name}.parts"));
+        let length = fs::metadata(&blob).unwrap().len();
+        let archive_hash = if matches!(scope, Scope::Desktop) {
+            digest(&dir.join(name))
+        } else {
+            String::new()
+        };
+        let plan = Plan::selected(
+            installed,
+            &fs::read(dir.join(format!("{name}.json"))).unwrap(),
+            Binding {
+                name,
+                digest: &archive_hash,
+                blob_hash: &digest(&blob),
+                length,
+            },
+            scope,
+        )
+        .unwrap();
+        let mut parts = File::open(blob).unwrap();
+        let mut delta = tempfile::tempfile().unwrap();
+        let mut size = 0;
+        for segment in &plan.ranges {
+            assert!(segment.remote.is_none());
+            parts.seek(SeekFrom::Start(segment.range.start)).unwrap();
+            size += std::io::copy(
+                &mut Read::by_ref(&mut parts).take(segment.range.end - segment.range.start),
+                &mut delta,
+            )
+            .unwrap();
+        }
+        println!("{name}: {size} of {length} bytes");
+        plan.assemble(delta, size).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a trusted native release and independently built plugin artifacts"]
+    async fn packaged_plugin_sequence() {
+        use crate::update::release::{HOST, asset_name, plugin_name};
+        use std::{env, path::PathBuf};
+
+        let folder = PathBuf::from(env::var_os("PAGALINK_UPDATE_TEST_DIR").unwrap());
+        let updates = PathBuf::from(env::var_os("PAGALINK_PLUGIN_TEST_DIR").unwrap());
+        let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+        let mut installed = folder.join(ROOT);
+        let mut expected = probe(&installed, tag).await.unwrap();
+        let mut candidates = Vec::new();
+        for protocol in pagalink_contracts::Protocol::SUPPORTED {
+            let id = protocol.plugin().id;
+            let dir = updates.join(id);
+            if !dir.is_dir() {
+                continue;
+            }
+            let manifests = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.to_string_lossy().ends_with(".plugin.json"))
+                .collect::<Vec<_>>();
+            assert_eq!(manifests.len(), 1);
+            let bytes = fs::read(&manifests[0]).unwrap();
+            let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let row = index["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["component"] == id)
+                .unwrap();
+            let version = semver::Version::parse(row["version"].as_str().unwrap()).unwrap();
+            assert!(version > expected[id]);
+            let plugin = package::Plugin {
+                id,
+                version: version.clone(),
+            };
+            let name = plugin_name(tag, &plugin, HOST).unwrap();
+            assert_eq!(manifests[0], dir.join(format!("{name}.json")));
+            let archive = local_delta(&installed, &dir, &name, Scope::Plugin(plugin));
+            let mut handoff = prepare_at(
+                archive,
+                format!("plugin-{id}-v{version}"),
+                installed.clone(),
+            )
+            .await
+            .unwrap();
+            drop(handoff.child.stdin.take());
+            assert!(handoff.child.wait().unwrap().success());
+            installed = handoff.stage.work.path().join(ROOT);
+            expected.insert(id.into(), version.clone());
+            assert_eq!(probe(&installed, tag).await.unwrap(), expected);
+            candidates.push(handoff);
+        }
+        assert!(!candidates.is_empty());
+        let name = asset_name(tag, HOST).unwrap();
+        if folder.join(format!("{name}.json")).is_file() {
+            let archive = local_delta(&installed, &folder, &name, Scope::Desktop);
+            let staged = package::stage(archive, installed.clone()).unwrap();
+            preflight(&staged, tag).await.unwrap();
+            assert_eq!(
+                probe(&staged.work.path().join(ROOT), tag).await.unwrap(),
+                expected
+            );
+        }
+        let full = package::Archive::from(File::open(folder.join(name)).unwrap());
+        assert_eq!(full.scope, Scope::Desktop);
+        let retained = package::stage(full, installed.clone()).unwrap();
+        preflight(&retained, tag).await.unwrap();
+        assert_eq!(
+            probe(&retained.work.path().join(ROOT), tag).await.unwrap(),
+            expected
+        );
+        assert!(check_upgrade(&expected, &probe(&folder.join(ROOT), tag).await.unwrap()).is_err());
+        drop(retained);
+        while candidates.pop().is_some() {}
     }
 
     #[tokio::test]
@@ -413,7 +576,7 @@ mod tests {
         let archive = folder.join(asset_name(tag, HOST).unwrap());
         let installed = folder.join(ROOT);
         let mut handoff = prepare_at(
-            File::open(&archive).unwrap().into(),
+            package::Archive::complete(File::open(&archive).unwrap()),
             tag.into(),
             installed.clone(),
         )
@@ -435,7 +598,7 @@ mod tests {
             let copy = handoff.stage.work.path().join("我的 VPN [test]");
             fs::rename(handoff.stage.work.path().join(ROOT), &copy).unwrap();
             let mut renamed = prepare_at(
-                File::open(&archive).unwrap().into(),
+                package::Archive::complete(File::open(&archive).unwrap()),
                 tag.into(),
                 copy.clone(),
             )
@@ -447,12 +610,6 @@ mod tests {
             copy
         };
         if std::env::var_os("PAGALINK_COMPONENTS").is_some() {
-            use sha2::{Digest, Sha256};
-            let digest = |path: &Path| {
-                let mut hash = Sha256::new();
-                std::io::copy(&mut File::open(path).unwrap(), &mut hash).unwrap();
-                format!("{:x}", hash.finalize())
-            };
             let name = asset_name(tag, HOST).unwrap();
             let parts = folder.join(format!("{name}.parts"));
             let index = fs::read(folder.join(format!("{name}.json"))).unwrap();
@@ -466,8 +623,52 @@ mod tests {
             )
             .unwrap();
             let assembled = plan.exercise_all(File::open(&parts).unwrap()).unwrap();
-            let staged = package::stage(assembled, installed).unwrap();
+            let staged = package::stage(assembled, installed.clone()).unwrap();
             preflight(&staged, tag).await.unwrap();
+            // Exercise a mixed installation from the actual shipped binaries.
+            // A desktop-only fallback must still keep the installed plugins.
+            let archive_hash = digest(&archive);
+            let parts_hash = digest(&parts);
+            let select = |scope| {
+                package::incremental::Plan::selected(
+                    &installed,
+                    &index,
+                    package::incremental::Binding {
+                        name: &name,
+                        digest: &archive_hash,
+                        blob_hash: &parts_hash,
+                        length: fs::metadata(&parts).unwrap().len(),
+                    },
+                    scope,
+                )
+                .unwrap()
+                .assemble(tempfile::tempfile().unwrap(), 0)
+                .unwrap()
+            };
+            let desktop = package::stage(select(Scope::Desktop), installed.clone()).unwrap();
+            preflight(&desktop, tag).await.unwrap();
+            let plugin = package::Plugin {
+                id: "atrust",
+                version: probe(&installed, tag).await.unwrap()["atrust"].clone(),
+            };
+            let candidate =
+                package::stage(select(Scope::Plugin(plugin)), installed.clone()).unwrap();
+            let candidate_app = candidate.work.path().join(ROOT);
+            assert_eq!(
+                probe(&candidate_app, tag).await.unwrap(),
+                probe(&installed, tag).await.unwrap()
+            );
+            // Reinstalling an identical version is deliberately refused.
+            assert!(
+                preflight(&candidate, tag)
+                    .await
+                    .unwrap_err()
+                    .contains("已安装")
+            );
+            let fallback = package::Archive::from(File::open(&archive).unwrap());
+            assert_eq!(fallback.scope, Scope::Desktop);
+            let fallback = package::stage(fallback, installed.clone()).unwrap();
+            preflight(&fallback, tag).await.unwrap();
         }
     }
 }

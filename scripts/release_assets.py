@@ -1,6 +1,5 @@
 """Assemble release assets. Only the explicit publish command writes to GitHub."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -9,6 +8,8 @@ import sys
 import tempfile
 
 from bundles import unpack_base
+from parts import (component_paths, digest, extract_member, plugin_files, plugin_notices,
+                   verify_assets, write_assets)
 from plugins import PLUGINS, ROOT
 from release_notes import REPO, TAG, git, numbers, validate
 from targets import TARGETS, native
@@ -22,11 +23,6 @@ def api(path, method="GET", data=None):
     if data is not None:
         args += ["--input", "-"]
     return json.loads(subprocess.check_output(args, input=json.dumps(data).encode() if data else None))
-
-
-def digest(path):
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def verify_asset(metadata, path):
@@ -76,6 +72,7 @@ def probe(folder, tag):
 
 
 def build_plugin(spec, base, out):
+    from components import identity
     if not spec.plugin:
         raise ValueError("expected an independent plugin tag")
     if sys.platform == "darwin":
@@ -89,27 +86,52 @@ def build_plugin(spec, base, out):
     versions[spec.plugin] = spec.version
     if probe(out, spec.base) != versions:
         raise ValueError("target plugin version or unrelated plugin changed")
-    subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only", "--stage-dir", out,
-                    "--pack"], cwd=ROOT, check=True)
     target = native()
-    (out / target.asset(spec.base)).rename(out / spec.asset(target))
+    root = out / target.root
+    key = spec.plugin
+    names = plugin_files(target, key)
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if path.is_dir() or name in names or (target.mac and name in {
+                target.executable, "Contents/_CodeSignature/CodeResources"}):
+            continue
+        if digest(path) != digest(base / target.root / name):
+            raise ValueError(f"plugin update changed an unrelated file: {name}")
+    write_assets(root, target, out / spec.asset(target), identity(target, only=key), plugin=key)
+    # Re-read the exact artifacts we will upload, not just the build directory.
+    index = verify_assets(out, spec, target)
+    binary = component_paths(target)[key]
+    resources = root / ("Contents/Resources" if target.mac else "Resources")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        temp = Path(tmp)
+        plugin_notices(resources, key, temp)
+        for item in index["files"]:
+            name = item["path"]
+            extracted = temp / "member"
+            extract_member(out / (spec.asset(target) + ".parts"), item, extracted)
+            src = root / name
+            if src.parent == resources and src.name in ("dependencies.tsv", "licenses.zip"):
+                src = temp / src.name
+            if digest(extracted) != digest(src):
+                raise ValueError(f"plugin member mismatch: {name}")
+            if name == binary:
+                extracted.chmod(0o755)
+                extracted.replace(src)
+            else:
+                extracted.unlink()
+    subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only", "--stage-dir", out],
+                   cwd=ROOT, check=True)
+    if probe(out, spec.base) != versions:
+        raise ValueError("packaged plugin failed its original desktop handshake")
 
 
 def inventory(spec, folder):
-    names = {spec.asset(target) for target in TARGETS}
-    if not spec.plugin and (any(folder.glob("*.parts")) or any(folder.glob("*.json"))):
+    names = set() if spec.plugin else {spec.asset(target) for target in TARGETS}
+    if spec.plugin or any(folder.glob("*.parts")) or any(folder.glob("*.json")):
         for target in TARGETS:
             name = spec.asset(target)
             names.update([name + ".json", name + ".parts"])
-            index = folder / (name + ".json")
-            parts = folder / (name + ".parts")
-            if not all(p.is_file() and not p.is_symlink() for p in (index, parts, folder / name)):
-                raise ValueError("incomplete incremental assets")
-            manifest = json.loads(index.read_bytes())
-            if (manifest["format"] != 1 or manifest["archive"] != name
-                    or manifest["archive_sha256"] != digest(folder / name)
-                    or manifest["parts_sha256"] != digest(parts)):
-                raise ValueError("incremental assets do not match release")
+            verify_assets(folder, spec, target)
     if {p.name for p in folder.iterdir()} != names or any(
             p.is_symlink() or not p.is_file() or not p.stat().st_size for p in folder.iterdir()):
         raise ValueError("missing or unexpected release assets")
@@ -200,7 +222,9 @@ if __name__ == "__main__":
     if args.action == "fetch-base":
         fetch_base(release, args.base.absolute())
     elif args.action == "build-plugin":
-        build_plugin(release, args.base.absolute(), args.out.absolute())
+        # The desktop rejects executable paths containing "..". Resolve the
+        # staging parents but leave the output itself for the symlink check.
+        build_plugin(release, args.base.resolve(), args.out.parent.resolve() / args.out.name)
     else:
         if not args.notes:
             parser.error("publish requires --notes")

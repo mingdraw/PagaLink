@@ -48,8 +48,9 @@ class Release:
         return f"PagaLink {self.version}"
 
     def asset(self, target: Target):
-        label = f"{self.base}_{self.plugin}_v{self.version}" if self.plugin else self.tag
-        return target.asset(label)
+        if self.plugin:
+            return f"pagalink_{self.base}_{self.plugin}_v{self.version}_{target.os}_{target.arch}.plugin"
+        return target.asset(self.tag)
 
 
 def validate(tag, root=ROOT):
@@ -189,7 +190,7 @@ def notes(spec, root=ROOT):
     parts = []
     if spec.plugin:
         parts.append(f"适用于 PagaLink {spec.app}。仅更新 {LABELS.get(spec.plugin, spec.plugin)} "
-                     f"至 {spec.version}。请退出原应用后打开新副本，保留原副本以便回退。")
+                     f"至 {spec.version}。在「插件管理」检查更新，选择该插件后下载并重启安装。")
     parts.extend(p for p in (selected, auto) if p)
     if not selected and not auto:
         parts.append("本次发布未单独列出用户可见的变化，详见提交记录。")
@@ -197,8 +198,12 @@ def notes(spec, root=ROOT):
     parts.extend(["<!-- pagalink:details -->", f"[查看提交记录]({REPO}/{history})"])
     if spec.plugin:
         parts.append(f"[主程序和其他插件的对应源码]({REPO}/archive/refs/tags/{spec.base}.zip)")
-    else:
-        parts.append("手动安装只需下载对应平台的完整包。`.json` 和 `.parts` 供应用内增量更新使用。")
+        parts.append(f"每个平台的 `.plugin.json` 和 `.plugin.parts` 由客户端配套使用。"
+                     f"首次安装请先下载[完整应用]({REPO}/releases/tag/{spec.base})。"
+                     "附件摘要见 `checksums.txt`，插件源码见 Source code。")
+        return "\n\n".join(parts) + "\n"
+    parts.append("手动安装只需下载对应平台的完整包，内含全部随包插件。`.json` 和 `.parts` 供应用内增量更新使用。"
+                 "支持独立更新的客户端在「主程序更新」中保留本机 VPN 插件，在「插件管理」中逐项检查和更新插件。")
     parts.append("请选择与处理器匹配的版本。Intel 和 AMD 选 amd64，Apple 芯片和其他 64 位 ARM 设备选 arm64。\n\n"
                  "- Linux 解压 tar.gz 后运行 PagaLink。\n"
                  "- macOS 打开 DMG，将 PagaLink 拖到「应用程序」。使用临时签名，未经公证。\n"

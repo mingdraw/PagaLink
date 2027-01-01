@@ -9,8 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
+#[path = "composition.rs"]
+mod composition;
 #[path = "incremental.rs"]
 pub mod incremental;
+pub use composition::{Plugin, Scope};
 pub use incremental::Archive;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
@@ -80,6 +83,7 @@ const NETWORK_PROOF: &str = "Resources/packaging/assets/network-release.json";
 pub struct Staged {
     pub work: TempDir,
     pub target: PathBuf,
+    pub scope: Scope,
 }
 
 fn files(layout: Layout) -> HashMap<String, bool> {
@@ -681,9 +685,14 @@ pub fn stage(archive: Archive, target: PathBuf) -> Result<Staged> {
     let mut file = archive.file;
     file.rewind().map_err(temp_error)?;
     let work = workspace(&target)?;
+    let scope = archive.scope;
+    let candidate = work.path().join(ROOT);
     if let Some(entries) = archive.files {
         let mut output = Extractor::new(work.path(), HOST);
         for entry in entries.iter() {
+            if scope.retains(&entry.path) {
+                return Err(INVALID);
+            }
             output.write(
                 &format!("{ROOT}/{}", entry.path),
                 entry.size,
@@ -691,16 +700,63 @@ pub fn stage(archive: Archive, target: PathBuf) -> Result<Staged> {
                 (&mut file).take(entry.size),
             )?;
         }
+        if scope != Scope::Bundle {
+            let names = check_tree(&target, HOST, files(HOST), true)?;
+            for name in names.into_iter().filter(|name| scope.retains(name)) {
+                let path = target.join(&name);
+                output.write(
+                    &format!("{ROOT}/{name}"),
+                    regular(&path)?.len(),
+                    false,
+                    File::open(path).map_err(|_| READ)?,
+                )?;
+            }
+        }
         output.finish()?;
     } else {
+        if matches!(scope, Scope::Plugin(_)) {
+            return Err(INVALID);
+        }
         #[cfg(target_os = "macos")]
         extract_image(file, work.path())?;
         #[cfg(windows)]
         extract_zip(file, work.path())?;
         #[cfg(target_os = "linux")]
         extract_tar(file, work.path())?;
+        if scope == Scope::Desktop {
+            // A fallback archive is only a transport fallback. Never override a
+            // user's explicit request to keep the installed production plugins.
+            #[cfg(target_os = "macos")]
+            composition::verify_adhoc(&candidate)?;
+            let mut retained = Extractor::new(work.path(), HOST);
+            retained.remaining.retain(|name, _| {
+                name.split_once('/')
+                    .is_some_and(|(_, rel)| scope.retains(rel))
+            });
+            for name in retained.remaining.keys().cloned().collect::<Vec<_>>() {
+                let rel = name.split_once('/').ok_or(INVALID)?.1;
+                let path = target.join(rel);
+                fs::remove_file(candidate.join(rel)).map_err(stage_error)?;
+                retained.write(
+                    &name,
+                    regular(&path)?.len(),
+                    false,
+                    File::open(path).map_err(|_| READ)?,
+                )?;
+            }
+            retained.finish()?;
+        }
     }
-    Ok(Staged { work, target })
+    if scope != Scope::Bundle {
+        composition::merge_notices(&target, &candidate, &scope)?;
+        #[cfg(target_os = "macos")]
+        composition::seal(&target, &candidate)?;
+    }
+    Ok(Staged {
+        work,
+        target,
+        scope,
+    })
 }
 
 #[cfg(test)]
@@ -786,7 +842,8 @@ mod tests {
             )
         };
         let valid = plan(&index).unwrap();
-        assert_eq!(valid.ranges, [requested.clone()]);
+        assert_eq!(valid.ranges.len(), 1);
+        assert_eq!(valid.ranges[0].range, requested);
         let changed = &blob[requested.start as usize..requested.end as usize];
         let part = |bytes: &[u8]| {
             let mut file = tempfile::tempfile().unwrap();

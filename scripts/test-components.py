@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import archives
 import components
+import parts
 import release_assets
 from plugins import PLUGINS
 from release_notes import Release
@@ -51,6 +52,7 @@ class Components(unittest.TestCase):
             data = archive.with_name(archive.name + ".parts")
             index = archive.with_name(archive.name + ".json")
             manifest = json.loads(index.read_bytes())
+            self.assertEqual(manifest["format"], 1)
             self.assertEqual(manifest["archive_sha256"], release_assets.digest(archive))
             self.assertEqual(manifest["parts_sha256"], release_assets.digest(data))
             blob = data.read_bytes()
@@ -87,6 +89,61 @@ class Components(unittest.TestCase):
         inputs[paths["atrust"]]["inputs"] = "b"*64
         self.assertEqual(set(components.select(index, inputs)),
                          set(inputs) - {paths["network"], paths["atrust"]})
+
+    def test_sparse_release_never_repacks_unchanged_components_or_chains_indexes(self):
+        for target in TARGETS:
+            root, archive, inputs = self.fixture(target)
+            original = json.loads(archive.with_name(archive.name + ".json").read_bytes())
+            blob = archive.with_name(archive.name + ".parts")
+            with patch.object(components, "desktop_tag", return_value="v0.2.1"):
+                sources = {row["path"]: components.reference(self.spec, row, blob.stat().st_size)
+                           for row in original["files"] if row["path"] in inputs}
+            spec = Release("v0.2.1", None, "0.2.1", "0.2.1")
+            next_archive = self.folder / spec.asset(target)
+            next_archive.write_bytes(b"full fallback")
+            with patch.object(Target, "verify_binary"), patch.object(
+                    parts.gzip, "GzipFile", wraps=gzip.GzipFile) as compressed:
+                sparse = parts.write_assets(root, target, next_archive, inputs, sources)
+                self.assertEqual(compressed.call_count, len(original["files"]) - len(inputs))
+            self.assertEqual(parts.verify_assets(self.folder, spec, target), sparse)
+            self.assertEqual(sparse["format"], 2)
+            size = next_archive.with_name(next_archive.name + ".parts").stat().st_size
+            with patch.dict(sparse, format=1), self.assertRaises(ValueError):
+                parts.validate_index(sparse, spec, target, size)
+            self.assertLess(size, blob.stat().st_size)
+            for item in sparse["files"]:
+                self.assertEqual(item["length"] == 0, item["path"] in inputs)
+                if not item["length"]:
+                    with patch.object(components, "desktop_tag", return_value="v0.2.2"):
+                        self.assertEqual(components.reference(spec, item, size), sources[item["path"]])
+            item = next(item for item in sparse["files"] if "source" in item)
+            for change in [{"tag": "v0.2.1"}, {"tag": "../other"}, {"length": 0},
+                           {"offset": 2**64}, {"size": 0}, {"base": "v0.2.0"}, {"url": "invalid"}]:
+                with patch.dict(item["source"], change), self.assertRaises(ValueError):
+                    parts.validate_index(sparse, spec, target, size)
+
+    def test_only_the_changed_plugin_is_recompressed(self):
+        target = Target("windows", "arm64")
+        root, archive, inputs = self.fixture(target)
+        original = json.loads(archive.with_name(archive.name + ".json").read_bytes())
+        blob = archive.with_name(archive.name + ".parts")
+        key = parts.component_paths(target)["atrust"]
+        (root / key).write_bytes(b"new plugin")
+        with patch.object(components, "desktop_tag", return_value="v0.2.1"):
+            sources = {r["path"]: components.reference(self.spec, r, blob.stat().st_size)
+                       for r in original["files"] if r["path"] in inputs}
+        with patch.object(Target, "verify_binary"), self.assertRaisesRegex(ValueError, "binary changed"):
+            parts.write_assets(root, target, self.folder / "invalid", inputs, sources)
+        del sources[key]
+        updated = self.folder / target.asset("v0.2.1")
+        updated.write_bytes(b"complete")
+        with patch.object(Target, "verify_binary"):
+            index = parts.write_assets(root, target, updated, inputs, sources)
+        self.assertEqual([r["component"] for r in index["files"]
+                          if r.get("component") and r["length"]], ["atrust"])
+        item = next(r for r in index["files"] if r["path"] == key)
+        parts.extract_member(updated.with_name(updated.name + ".parts"), item, self.folder / "actual")
+        self.assertEqual((self.folder / "actual").read_bytes(), b"new plugin")
 
     def test_incomplete_restore_is_discarded(self):
         dest = self.folder / "cache"

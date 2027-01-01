@@ -29,9 +29,13 @@ try {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $binaries 'pagalink-desktop.exe') -Destination (Join-Path $stage 'PagaLink.exe') -Force
     $helper = Join-Path $binaries 'pagalink-network-service.exe'
+    $reusedHelper = $false
     if ($env:PAGALINK_COMPONENTS) {
         $cached = Join-Path $env:PAGALINK_COMPONENTS 'pagalink-network-service.exe'
-        if (Test-Path -LiteralPath $cached -PathType Leaf) { $helper = $cached }
+        if (Test-Path -LiteralPath $cached -PathType Leaf) {
+            $helper = $cached
+            $reusedHelper = $true
+        }
     }
     Copy-Item -LiteralPath $helper -Destination $stage -Force
     if ($env:PAGALINK_WINDOWS_SIGNER) {
@@ -40,7 +44,12 @@ try {
         $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint"
         foreach ($name in @('PagaLink.exe','pagalink-network-service.exe')) {
             $path = Join-Path $stage $name
-            $result = Set-AuthenticodeSignature -LiteralPath $path -Certificate $certificate -HashAlgorithm SHA256
+            if ($reusedHelper -and $name -eq 'pagalink-network-service.exe') {
+                # Keep the exact bytes referenced by the previous release.
+                $result = Get-AuthenticodeSignature -LiteralPath $path
+            } else {
+                $result = Set-AuthenticodeSignature -LiteralPath $path -Certificate $certificate -HashAlgorithm SHA256
+            }
             if ($result.Status -ne 'Valid' -or $result.SignerCertificate.Thumbprint -ne $thumbprint) {
                 throw 'Invalid Authenticode signature.'
             }

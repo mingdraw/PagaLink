@@ -1,9 +1,11 @@
 use super::*;
 use crate::update::{Command, Phase as UpdatePhase, RELEASES};
+use pagalink_app_core::update::Task;
 
 pub(super) struct UpdateDialog {
     pub(super) focus: FocusHandle,
     previous: Option<FocusHandle>,
+    plugin_key: Option<String>,
 }
 
 fn step_chip(step: usize, label: &'static str, active: bool, done: bool, c: Colors) -> Div {
@@ -69,7 +71,7 @@ fn update_steps(phase: UpdatePhase, c: Colors) -> Div {
         .child(step_chip(3, "重启安装", s3_active, false, c))
 }
 
-fn update_status_chip(status: &pagalink_app_core::update::Status, c: Colors) -> Option<Div> {
+fn update_status_chip(status: &Task, c: Colors) -> Option<Div> {
     match status.phase {
         UpdatePhase::Checking => Some(state_chip("检查中", c.cyan, c)),
         UpdatePhase::Available if status.error => Some(state_chip("更新受阻", c.bad, c)),
@@ -90,7 +92,7 @@ fn update_status_chip(status: &pagalink_app_core::update::Status, c: Colors) -> 
     }
 }
 
-fn update_subtitle(status: &pagalink_app_core::update::Status) -> String {
+fn update_subtitle(status: &Task) -> String {
     let base = format!("当前版本  {}", crate::version_label());
     if !status.error
         && !status.message.is_empty()
@@ -103,13 +105,38 @@ fn update_subtitle(status: &pagalink_app_core::update::Status) -> String {
 }
 
 impl Dashboard {
-    fn update_header(&self, v: &View, c: Colors, in_dialog: bool, cx: &mut Ui) -> Div {
-        let status = &v.update;
+    fn update_header(
+        &self,
+        v: &View,
+        status: &Task,
+        c: Colors,
+        in_dialog: bool,
+        cx: &mut Ui,
+    ) -> Div {
+        let plugin = status.release.as_ref().and_then(|r| r.plugin.as_ref());
+        let (heading, version) = if let Some(plugin) = plugin {
+            let label = Protocol::SUPPORTED
+                .iter()
+                .find(|p| p.plugin().id == plugin.id)
+                .map_or(plugin.id, |p| p.label());
+            let installed = v
+                .plugins
+                .versions
+                .get(plugin.id)
+                .and_then(|p| p.as_ref().ok())
+                .map_or("—", |p| p.version.as_str());
+            (
+                format!("{label} 插件更新"),
+                format!("当前插件版本  {installed}"),
+            )
+        } else {
+            ("主程序更新".to_owned(), update_subtitle(status))
+        };
         let url = status
             .release
             .as_ref()
             .map(|r| format!("{RELEASES}/tag/{}", r.tag))
-            .unwrap_or_else(|| RELEASES.to_owned());
+            .unwrap_or_else(|| format!("{RELEASES}/latest"));
         let mut header_row = row()
             .w_full()
             .gap(px(10.))
@@ -123,21 +150,27 @@ impl Dashboard {
                         row()
                             .w_full()
                             .gap(px(8.))
-                            .child(title("应用更新", if in_dialog { 17. } else { 16. }, c.ink))
+                            .child(
+                                title(heading, if in_dialog { 17. } else { 16. }, c.ink).truncate(),
+                            )
                             .when_some(update_status_chip(status, c), |r, chip| r.child(chip)),
                     )
-                    .child(subtitle(update_subtitle(status), c).truncate()),
+                    .child(subtitle(version, c).truncate()),
             )
             .child(btn(
                 cx,
                 c,
                 "open-releases",
                 "arrow-up-right",
-                "GitHub 发布页",
+                if plugin.is_some() {
+                    "GitHub 发布页"
+                } else {
+                    "下载完整包"
+                },
                 Style::Link,
                 move |_, _, cx| cx.open_url(&url),
             ));
-        if matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available) {
+        if plugin.is_none() && matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Available) {
             header_row = header_row.child(btn(
                 cx,
                 c,
@@ -162,6 +195,15 @@ impl Dashboard {
         header_row
     }
     pub(super) fn open_update_dialog(&mut self, w: &mut Window, cx: &mut Ui) {
+        self.show_update_dialog(None, w, cx);
+    }
+
+    pub(super) fn show_update_dialog(
+        &mut self,
+        plugin_key: Option<String>,
+        w: &mut Window,
+        cx: &mut Ui,
+    ) {
         if self.batch.is_some() || self.certificate_dialog.is_some() {
             return;
         }
@@ -176,13 +218,36 @@ impl Dashboard {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         self.update_confirm_disconnect = false;
-        self.update_dialog = Some(UpdateDialog { focus, previous });
+        self.update_dialog = Some(UpdateDialog {
+            focus,
+            previous,
+            plugin_key,
+        });
         cx.notify();
     }
 
     pub(super) fn close_update_dialog(&mut self, w: &mut Window, cx: &mut Ui) {
-        if self.client.view().update.phase == UpdatePhase::Restarting {
+        let view = self.client.view();
+        if view.update.desktop.phase == UpdatePhase::Restarting
+            || view
+                .update
+                .plugin
+                .as_ref()
+                .is_some_and(|p| p.phase == UpdatePhase::Restarting)
+        {
             return;
+        }
+        if let Some(key) = self
+            .update_dialog
+            .as_ref()
+            .and_then(|d| d.plugin_key.as_ref())
+            && view
+                .update
+                .plugin
+                .as_ref()
+                .is_none_or(|p| p.phase == UpdatePhase::Available)
+        {
+            self.send(Action::Update(Command::LeavePlugin(key.clone())));
         }
         self.update_confirm_disconnect = false;
         if let Some(dialog) = self.update_dialog.take()
@@ -195,7 +260,15 @@ impl Dashboard {
 
     #[cfg(all(feature = "visual-check", debug_assertions))]
     pub(crate) fn preview_update_dialog(&mut self, w: &mut Window, cx: &mut Ui) {
-        self.open_update_dialog(w, cx);
+        let plugin = self
+            .client
+            .view()
+            .update
+            .plugin
+            .as_ref()
+            .and_then(|p| p.release.as_ref())
+            .map(|r| r.key());
+        self.show_update_dialog(plugin, w, cx);
     }
 
     #[cfg(all(feature = "visual-check", debug_assertions))]
@@ -207,25 +280,15 @@ impl Dashboard {
         if !matches!(self.page, Page::Home | Page::Details(_)) || !v.update.prompt {
             return None;
         }
-        let release = v.update.release.as_ref()?;
+        let release = v.update.desktop.release.as_ref()?;
         Some(
             banner(c, c.tint, 6.)
                 .child(icon("refresh-cw", 15., c.cyan))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(title(format!("PagaLink {} 可用", release.tag), 13., c.ink))
-                        .child(
-                            text(
-                                format!("{:.1} MB", release.size as f64 / 1_000_000.),
-                                12.,
-                                c.sub,
-                            )
-                            .font_family(mono_font()),
-                        ),
-                )
+                .child(row().flex_1().min_w_0().gap(px(8.)).child(title(
+                    format!("PagaLink {} 主程序可更新", release.tag),
+                    13.,
+                    c.ink,
+                )))
                 .child(btn(
                     cx,
                     c,
@@ -252,27 +315,39 @@ impl Dashboard {
         )
     }
 
-    fn update_controls(&self, v: &View, c: Colors, in_dialog: bool, cx: &mut Ui) -> Div {
-        let status = &v.update;
-        let automatic = status.automatic;
+    fn update_controls(
+        &self,
+        v: &View,
+        status: &Task,
+        c: Colors,
+        in_dialog: bool,
+        cx: &mut Ui,
+    ) -> Div {
+        let automatic = v.update.automatic;
+        let plugin = status.release.as_ref().is_some_and(|r| r.plugin.is_some());
+        let waiting = !plugin && v.update.plugin.is_some();
         let active_count = v.sessions.values().filter(|s| s.phase.active()).count();
         let mut body = col().w_full().gap(px(12.));
         let mut has_middle = false;
 
         if let Some(release) = &status.release {
             has_middle = true;
-            let tag = release.tag.clone();
-            let size_label = format!("{:.1} MB", release.size as f64 / 1_000_000.);
-            let mut meta_row = row()
-                .flex_1()
-                .min_w_0()
-                .gap(px(8.))
-                .child(
-                    title(tag.clone(), 15., c.cyan)
-                        .font_family(mono_font())
-                        .flex_none(),
-                )
-                .child(badge(size_label, c.sub, c.card).font_family(mono_font()));
+            let tag = release.key();
+            let version = release
+                .plugin
+                .as_ref()
+                .map_or_else(|| release.tag.clone(), |p| format!("v{}", p.version));
+            let mut meta_row = row().flex_1().min_w_0().gap(px(8.)).child(
+                title(version, 15., c.cyan)
+                    .font_family(mono_font())
+                    .flex_none(),
+            );
+            // The total desktop archive size is not the user's incremental download size.
+            if plugin || status.progress.is_some() {
+                let size_label = format!("{:.1} MB", release.size as f64 / 1_000_000.);
+                meta_row =
+                    meta_row.child(badge(size_label, c.sub, c.card).font_family(mono_font()));
+            }
             if let Some(date) = &release.published_at {
                 meta_row =
                     meta_row.child(text(date.clone(), 11.5, c.muted).font_family(mono_font()));
@@ -300,12 +375,16 @@ impl Dashboard {
                 ));
             }
             actions = match status.phase {
-                UpdatePhase::Available => actions.child(btn(
+                UpdatePhase::Available if !waiting => actions.child(btn(
                     cx,
                     c,
                     "download-update",
                     "download",
-                    "下载更新",
+                    if plugin {
+                        "下载插件"
+                    } else {
+                        "下载主程序"
+                    },
                     Style::Primary,
                     move |s, _, _| s.send(Action::Update(Command::Download(tag.clone()))),
                 )),
@@ -345,6 +424,14 @@ impl Dashboard {
                 .border_color(rgb(c.line))
                 .child(update_steps(status.phase, c))
                 .child(actions);
+            let scope = if plugin {
+                "只更新此插件，保留主程序和其他插件。安装时需要重启应用。"
+            } else if waiting {
+                "请先在「插件管理」中完成或取消插件更新。"
+            } else {
+                "只更新主程序和配套资源，保留本机 VPN 插件。插件请在「插件管理」中更新。"
+            };
+            detail = detail.child(text(scope, 12., c.sub));
 
             if let UpdatePhase::Downloading(percent) = status.phase {
                 let mut progress_meta = row().w_full().justify_between().gap(px(8.));
@@ -530,9 +617,10 @@ impl Dashboard {
         if status.error && !status.message.is_empty() {
             has_middle = true;
             let retry_download = (status.phase == UpdatePhase::Available)
-                .then(|| status.release.as_ref().map(|r| r.tag.clone()))
+                .then(|| status.release.as_ref().map(|r| r.key()))
                 .flatten();
-            let can_retry = status.phase == UpdatePhase::Idle || retry_download.is_some();
+            let can_retry =
+                status.phase == UpdatePhase::Idle || (retry_download.is_some() && !waiting);
             let mut err_box = row()
                 .w_full()
                 .gap(px(10.))
@@ -564,6 +652,9 @@ impl Dashboard {
             body = body.child(err_box);
         }
 
+        if plugin {
+            return body;
+        }
         let auto_btn = btn(
             cx,
             c,
@@ -587,7 +678,7 @@ impl Dashboard {
                         .flex_1()
                         .min_w_0()
                         .gap(px(8.))
-                        .child(title("启动时检查新版本", 13., c.ink).flex_none())
+                        .child(title("启动时检查主程序更新", 13., c.ink).flex_none())
                         .child(text("仅检查通知，不自动下载或安装", 12., c.muted).truncate()),
                 )
                 .child(auto_btn)
@@ -601,7 +692,7 @@ impl Dashboard {
                         .flex_1()
                         .min_w_0()
                         .gap_0()
-                        .child(title("启动时检查新版本", 15., c.ink))
+                        .child(title("启动时检查主程序更新", 15., c.ink))
                         .child(subtitle(
                             "每次启动时自动检查 GitHub 正式版，不自动下载或安装。",
                             c,
@@ -622,7 +713,14 @@ impl Dashboard {
         cx: &mut Ui,
     ) -> Option<AnyElement> {
         let dialog = self.update_dialog.as_ref()?;
-        let header_row = self.update_header(v, c, true, cx);
+        let status = match &dialog.plugin_key {
+            None => Some(&v.update.desktop),
+            Some(key) => v
+                .update
+                .plugin
+                .as_ref()
+                .filter(|p| p.release.as_ref().is_some_and(|r| r.key() == *key)),
+        };
         let panel = col()
             .id("update-dialog-panel")
             .w(px(620.))
@@ -634,13 +732,38 @@ impl Dashboard {
             .border_1()
             .border_color(rgb(c.border_glow))
             .shadow(c.card_shadow())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(header_row)
-            .child(line(c))
-            .child(self.update_controls(v, c, true, cx));
+            .on_click(|_, _, cx| cx.stop_propagation());
+        let panel = if let Some(status) = status {
+            panel
+                .child(self.update_header(v, status, c, true, cx))
+                .child(line(c))
+                .child(self.update_controls(v, status, c, true, cx))
+        } else {
+            // The selection crosses the backend queue. Keep focus and close controls
+            // visible until the matching plugin arrives, without exposing another task.
+            panel.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(title("正在读取插件更新信息…", 14., c.ink))
+                    .child(btn(
+                        cx,
+                        c,
+                        "close-update-dialog",
+                        "x",
+                        "关闭",
+                        Style::Link,
+                        Self::close_update_dialog,
+                    )),
+            )
+        };
         Some(alert_dialog(
             "update-dialog",
-            "应用更新",
+            if dialog.plugin_key.is_some() {
+                "插件更新"
+            } else {
+                "主程序更新"
+            },
             &dialog.focus,
             panel,
             cx,
@@ -656,7 +779,7 @@ impl Dashboard {
                         .flex_1()
                         .min_w_0()
                         .gap_0()
-                        .child(title("应用更新", 16., c.ink))
+                        .child(title("主程序更新", 16., c.ink))
                         .child(subtitle(
                             format!(
                                 "当前版本  {} · 更新窗口已打开，请在弹窗中继续操作。",
@@ -667,10 +790,10 @@ impl Dashboard {
                 ),
             );
         }
-        let heading = self.update_header(v, c, false, cx);
+        let heading = self.update_header(v, &v.update.desktop, c, false, cx);
         card(c)
             .child(heading)
             .child(line(c))
-            .child(self.update_controls(v, c, false, cx))
+            .child(self.update_controls(v, &v.update.desktop, c, false, cx))
     }
 }

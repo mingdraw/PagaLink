@@ -1,6 +1,8 @@
-//! Local plugin inventory. Session versions stay tied to their own generation.
+//! Local probing and explicit release discovery are independent operations.
 use super::*;
-use crate::backend::PluginInventory;
+use crate::{backend::PluginInventory, update::Command};
+use pagalink_app_core::update::PluginOffer;
+use semver::Version;
 
 fn inventory_status(
     inventory: &PluginInventory,
@@ -20,7 +22,24 @@ fn inventory_status(
     }
 }
 
-fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
+fn offer<'a>(v: &'a View, id: &str) -> Option<&'a PluginOffer> {
+    let local = v.plugins.versions.get(id)?.as_ref().ok()?;
+    let installed = Version::parse(&local.version).ok()?;
+    v.update
+        .plugins
+        .offers
+        .iter()
+        .find(|o| o.id == id && Version::parse(&o.version).is_ok_and(|version| version > installed))
+}
+
+fn selectable(v: &View) -> bool {
+    !v.plugins.reading
+        && !v.update.plugins.checking
+        && !v.update.desktop.busy()
+        && v.update.plugin.is_none()
+}
+
+fn plugin_row(v: &View, protocol: Protocol, c: Colors, cx: &mut Ui) -> impl IntoElement {
     let id = protocol.plugin().id;
     let (status, color) = inventory_status(&v.plugins, protocol, c);
     let local = v.plugins.versions.get(id).and_then(|r| r.as_ref().ok());
@@ -50,6 +69,42 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
         "{} · {version} · IPC {ipc} · {usage} · {status}",
         protocol.label()
     );
+    let update = if let Some(next) = offer(v, id) {
+        description.push_str(&format!(" · 可更新至 {}", next.version));
+        let next = next.clone();
+        if selectable(v) {
+            btn(
+                cx,
+                c,
+                format!("update-plugin-{id}"),
+                "download",
+                format!("更新 {}", next.version),
+                Style::Link,
+                move |s, w, cx| {
+                    if let Err(error) = s
+                        .client
+                        .send(Action::Update(Command::SelectPlugin(next.clone())))
+                    {
+                        s.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    s.show_update_dialog(Some(next.key()), w, cx);
+                },
+            )
+        } else {
+            text(format!("可更新 {}", next.version), 12., c.cyan).into_any_element()
+        }
+    } else {
+        let label = if v.update.plugins.checking {
+            "检查中"
+        } else if v.update.plugins.checked && local.is_some() {
+            "暂无更新"
+        } else {
+            "—"
+        };
+        text(label, 12., c.muted).into_any_element()
+    };
     let notes = different
         .into_iter()
         .map(|running| {
@@ -102,10 +157,11 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors) -> impl IntoElement {
                 )
                 .child(
                     row()
-                        .w(px(94.))
+                        .w(px(86.))
                         .flex_none()
                         .child(state_chip(status, color, c)),
-                ),
+                )
+                .child(row().w(px(126.)).flex_none().justify_end().child(update)),
         )
         .children(notes)
 }
@@ -140,6 +196,33 @@ impl Dashboard {
                 |s, _, _| s.send(Action::ReadPluginVersions),
             ))
         };
+        let heading =
+            if let Some(release) = v.update.plugin.as_ref().and_then(|p| p.release.as_ref()) {
+                let key = release.key();
+                heading.child(btn(
+                    cx,
+                    c,
+                    "plugin-update-progress",
+                    "arrow-up-right",
+                    "查看插件更新",
+                    Style::Primary,
+                    move |s, w, cx| s.show_update_dialog(Some(key.clone()), w, cx),
+                ))
+            } else if v.update.plugins.checking {
+                heading.child(subtitle("正在检查更新…", c))
+            } else if !inventory.reading && !v.temporary {
+                heading.child(btn(
+                    cx,
+                    c,
+                    "check-plugin-updates",
+                    "download",
+                    "检查插件更新",
+                    Style::Primary,
+                    |s, _, _| s.send(Action::Update(Command::CheckPlugins)),
+                ))
+            } else {
+                heading
+            };
         let mut table = card(c).p_0().gap_0().overflow_hidden().child(
             row()
                 .bg(rgb(c.surface_alt))
@@ -149,10 +232,15 @@ impl Dashboard {
                 .child(title("本机版本", 11.5, c.muted).flex_1().min_w_0())
                 .child(title("IPC", 11.5, c.muted).w(px(56.)).flex_none())
                 .child(title("在线 / 已配置", 11.5, c.muted).w(px(96.)).flex_none())
-                .child(title("插件状态", 11.5, c.muted).w(px(94.)).flex_none()),
+                .child(title("插件状态", 11.5, c.muted).w(px(86.)).flex_none())
+                .child(row().w(px(126.)).flex_none().justify_end().child(title(
+                    "可用更新",
+                    11.5,
+                    c.muted,
+                ))),
         );
         for &protocol in Protocol::SUPPORTED {
-            table = table.child(line(c)).child(plugin_row(v, protocol, c));
+            table = table.child(line(c)).child(plugin_row(v, protocol, c, cx));
         }
         let footer = row()
             .justify_between()
@@ -168,6 +256,19 @@ impl Dashboard {
                     c.sub,
                 ))
             });
-        col().child(heading).child(table).child(footer)
+        col()
+            .child(heading)
+            .when(v.update.desktop.busy(), |r| {
+                r.child(text(
+                    "可检查插件版本。请先完成或取消主程序更新，再下载插件。",
+                    12.5,
+                    c.sub,
+                ))
+            })
+            .when_some(v.update.plugins.error, |r, error| {
+                r.child(text(error, 12.5, c.bad))
+            })
+            .child(table)
+            .child(footer)
     }
 }

@@ -318,11 +318,15 @@ impl Dashboard {
             });
         }
 
-        if matches("应用更新 检查更新 升级 update release", "下载 校验 重启") {
-            let (title, detail, badge, accent) = match v.update.phase {
+        if matches(
+            "应用更新 主程序更新 检查更新 升级 update release",
+            "下载 校验 重启",
+        ) {
+            let (title, detail, badge, accent) = match v.update.desktop.phase {
                 crate::update::Phase::Available => {
                     let tag = v
                         .update
+                        .desktop
                         .release
                         .as_ref()
                         .map_or("新版本", |r| r.tag.as_str());
@@ -346,8 +350,8 @@ impl Dashboard {
                     c.good,
                 ),
                 _ => (
-                    "检查应用更新".to_owned(),
-                    "查看当前版本、系统代理选项与更新说明",
+                    "检查主程序更新".to_owned(),
+                    "查看主程序版本和更新说明，插件请在插件管理中更新",
                     None,
                     c.blue,
                 ),
@@ -468,8 +472,8 @@ impl Dashboard {
             PaletteCommand::Disconnect(id) => self.send(Action::Stop(id)),
             PaletteCommand::Open(page) => self.go(page, w, cx),
             PaletteCommand::OpenUpdate => {
-                if self.client.view().update.phase == crate::update::Phase::Idle
-                    && self.client.view().update.release.is_none()
+                if self.client.view().update.desktop.phase == crate::update::Phase::Idle
+                    && self.client.view().update.desktop.release.is_none()
                 {
                     self.send(Action::Update(crate::update::Command::Check));
                 }

@@ -1,9 +1,14 @@
 //! Public releases only. A gateway, login challenge or release body cannot choose the update URL.
 use super::{
     Result,
-    package::{Archive, incremental::Plan, temp_error},
+    package::{
+        Archive, Plugin, Scope,
+        incremental::{Binding, Plan},
+        temp_error,
+    },
 };
 use pagalink_app_core::update as api;
+use pagalink_contracts::Protocol;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
@@ -31,6 +36,7 @@ pub struct Release {
     pub size: u64,
     pub published_at: Option<String>,
     pub truncated: bool,
+    pub plugin: Option<Plugin>,
     digest: String,
     url: String,
     pub(super) incremental: Option<Box<Incremental>>,
@@ -43,7 +49,7 @@ pub(super) struct Incremental {
     parts: Asset,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Metadata {
     tag_name: String,
     draft: bool,
@@ -97,6 +103,19 @@ pub enum Check {
 pub const HOST: (&str, &str) = (std::env::consts::OS, std::env::consts::ARCH);
 
 pub fn asset_name(tag: &str, (os, cpu): (&str, &str)) -> Result<String> {
+    let (arch, ext) = platform(os, cpu)?;
+    Ok(format!("pagalink_{tag}_{os}_{arch}.{ext}"))
+}
+
+pub(super) fn plugin_name(base: &str, plugin: &Plugin, (os, cpu): (&str, &str)) -> Result<String> {
+    let (arch, _) = platform(os, cpu)?;
+    Ok(format!(
+        "pagalink_{base}_{}_v{}_{os}_{arch}.plugin",
+        plugin.id, plugin.version
+    ))
+}
+
+fn platform(os: &str, cpu: &str) -> Result<(&'static str, &'static str)> {
     let arch = match cpu {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -108,7 +127,7 @@ pub fn asset_name(tag: &str, (os, cpu): (&str, &str)) -> Result<String> {
         "linux" => "tar.gz",
         _ => return Err("该平台暂无自动安装包，请查看发布页。"),
     };
-    Ok(format!("pagalink_{tag}_{os}_{arch}.{ext}"))
+    Ok((arch, ext))
 }
 
 fn parse_date(raw: Option<&str>) -> Option<String> {
@@ -130,12 +149,18 @@ fn parse_date(raw: Option<&str>) -> Option<String> {
 
 fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
     let meta: Metadata = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    parse_desktop(meta, Some(installed), host)
+}
+
+fn parse_desktop(meta: Metadata, installed: Option<&str>, host: (&str, &str)) -> Result<Check> {
     let tag = meta.tag_name;
     let version = Version::parse(tag.strip_prefix('v').ok_or(INVALID)?).map_err(|_| INVALID)?;
     if meta.draft || meta.prerelease || !version.pre.is_empty() || !version.build.is_empty() {
         return Err(INVALID);
     }
-    if version <= Version::parse(installed).map_err(|_| INVALID)? {
+    if let Some(installed) = installed
+        && version <= Version::parse(installed).map_err(|_| INVALID)?
+    {
         return Ok(Check::Current);
     }
     let name = asset_name(&tag, host)?;
@@ -169,6 +194,7 @@ fn parse(bytes: &[u8], installed: &str, host: (&str, &str)) -> Result<Check> {
         digest,
         url,
         incremental,
+        plugin: None,
     }))
 }
 
@@ -298,9 +324,9 @@ fn client(download: bool) -> Result<Client> {
         .map_err(|_| NETWORK)
 }
 
-pub async fn check() -> Result<Check> {
-    let mut response = client(false)?
-        .get(LATEST)
+async fn metadata(client: &Client, url: &str) -> Result<Option<Vec<u8>>> {
+    let mut response = client
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2026-03-10")
         .send()
@@ -308,7 +334,7 @@ pub async fn check() -> Result<Check> {
         .map_err(|_| NETWORK)?;
     match response.status() {
         StatusCode::OK => {}
-        StatusCode::NOT_FOUND => return Ok(Check::Unpublished),
+        StatusCode::NOT_FOUND => return Ok(None),
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
             return Err("GitHub 暂时限制了请求，请稍后再试。");
         }
@@ -321,7 +347,163 @@ pub async fn check() -> Result<Check> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(Some(bytes))
+}
+
+pub async fn check() -> Result<Check> {
+    let Some(bytes) = metadata(&client(false)?, LATEST).await? else {
+        return Ok(Check::Unpublished);
+    };
     parse(&bytes, env!("CARGO_PKG_VERSION"), HOST)
+}
+
+impl Release {
+    // Full archives are a download fallback only. An application update
+    // always keeps the installed VPN plugins, including independently upgraded ones.
+    fn scope(&self) -> Scope {
+        self.plugin.clone().map_or(Scope::Desktop, Scope::Plugin)
+    }
+
+    pub fn key(&self) -> String {
+        self.plugin.as_ref().map_or_else(
+            || self.tag.clone(),
+            |p| format!("plugin-{}-v{}", p.id, p.version),
+        )
+    }
+
+    pub fn offer(&self) -> Option<api::PluginOffer> {
+        let plugin = self.plugin.as_ref()?;
+        Some(api::PluginOffer {
+            id: plugin.id,
+            version: plugin.version.to_string(),
+            tag: self.tag.clone(),
+        })
+    }
+}
+
+fn independent(meta: Metadata, base: &str, host: (&str, &str)) -> Option<Release> {
+    if meta.draft || !meta.prerelease {
+        return None;
+    }
+    let (id, version) = meta.tag_name.strip_prefix("plugin-")?.split_once("-v")?;
+    let id = Protocol::SUPPORTED
+        .iter()
+        .find(|p| p.plugin().id == id)?
+        .plugin()
+        .id;
+    let version = Version::parse(version).ok()?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    let plugin = Plugin { id, version };
+    let name = plugin_name(base, &plugin, host).ok()?;
+    let extra = supplement(&meta.assets, &meta.tag_name, &name)?;
+    let (notes, truncated) = notes(meta.body.as_deref().unwrap_or_default());
+    Some(Release {
+        tag: meta.tag_name,
+        notes,
+        truncated,
+        published_at: parse_date(meta.published_at.as_deref()),
+        size: extra.index.size + extra.parts.size,
+        plugin: Some(plugin),
+        // Independent packages intentionally have no desktop archive fallback.
+        url: String::new(),
+        digest: String::new(),
+        incremental: Some(extra),
+    })
+}
+
+fn bundled(release: &Release, bytes: &[u8]) -> Result<Vec<Release>> {
+    let extra = release.incremental.as_ref().ok_or(INVALID)?;
+    let plugins = Binding {
+        name: &extra.name,
+        digest: &release.digest,
+        blob_hash: extra.parts.digest.as_deref().ok_or(INVALID)?,
+        length: extra.parts.size,
+    }
+    .plugins(bytes)?;
+    Ok(plugins
+        .into_iter()
+        .map(|(plugin, size)| Release {
+            notes: format!(
+                "只安装 PagaLink {} 正式版随附的该插件及其许可文件，保留主程序和其他插件。",
+                release.tag
+            ),
+            truncated: false,
+            plugin: Some(plugin),
+            size: size + extra.index.size,
+            ..release.clone()
+        })
+        .collect())
+}
+
+fn newest(mut candidates: Vec<Release>) -> Vec<Release> {
+    candidates.sort_by(|a, b| {
+        let a = a.plugin.as_ref().unwrap();
+        let b = b.plugin.as_ref().unwrap();
+        a.id.cmp(b.id).then(b.version.cmp(&a.version))
+    });
+    candidates.dedup_by_key(|r| r.plugin.as_ref().unwrap().id);
+    candidates
+}
+
+#[derive(Default)]
+pub struct PluginCatalog {
+    pub releases: Vec<Release>,
+    pub error: Option<&'static str>,
+}
+
+pub async fn check_plugins() -> PluginCatalog {
+    let mut candidates = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(45), collect_plugins(&mut candidates))
+        .await
+        .unwrap_or(Err("检查插件更新超时，请检查网络后重试。"));
+    // A missing desktop index must not hide an independently published plugin.
+    // Leave unmatched rows unconfirmed until all sources have been checked.
+    PluginCatalog {
+        releases: newest(candidates),
+        error: result.err(),
+    }
+}
+
+async fn collect_plugins(candidates: &mut Vec<Release>) -> Result<()> {
+    const BASE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+    const API: &str = "https://api.github.com/repos/mingdraw/PagaLink/releases";
+    let http = client(false)?;
+    // A plugin is built and tested against an already published desktop.
+    // Stop at that release. Bound both the page size and the number of requests.
+    for page in 1..=10 {
+        let url = format!("{API}?per_page=10&page={page}");
+        let Some(bytes) = metadata(&http, &url).await? else {
+            return Err(INVALID);
+        };
+        let releases: Vec<Metadata> = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let finished = releases.len() < 10;
+        let mut desktop = None;
+        for meta in releases {
+            if meta.tag_name == BASE && !meta.draft && !meta.prerelease {
+                desktop = Some(meta);
+            } else if let Some(release) = independent(meta, BASE, HOST) {
+                candidates.push(release);
+            }
+        }
+        if let Some(meta) = desktop {
+            let Check::Available(release) = parse_desktop(meta, None, HOST)? else {
+                return Err(INVALID);
+            };
+            let extra = release.incremental.as_ref().ok_or(INVALID)?;
+            let bytes = extra
+                .index(&client(true)?)
+                .await
+                .map_err(|_| "无法读取主程序随附的插件清单，请稍后重试。")?;
+            candidates.extend(bundled(&release, &bytes)?);
+            return Ok(());
+        }
+        if finished {
+            return Err("未找到匹配的主程序正式版，请先检查主程序更新。");
+        }
+    }
+    Err("发布记录过多，请先检查主程序更新。")
 }
 
 pub async fn download(
@@ -339,26 +521,25 @@ async fn download_with(
     progress: watch::Sender<api::Progress>,
     http: Client,
 ) -> Result<Archive> {
-    if let Some(extra) = &release.incremental
-        && let Ok(Ok(archive)) = tokio::time::timeout(
+    if let Some(extra) = &release.incremental {
+        let result = tokio::time::timeout(
             Duration::from_secs(900),
-            extra.download(release, &http, root, &progress),
+            extra.download(release, &http, root, &progress, release.scope()),
         )
         .await
-    {
-        return Ok(archive);
+        .unwrap_or(Err(TRANSFER));
+        if result.is_ok() || release.plugin.is_some() {
+            return result;
+        }
     }
-    full(release, &http, &progress).await.map(Into::into)
+    if release.plugin.is_some() {
+        return Err(INVALID);
+    }
+    Ok(Archive::from(full(release, &http, &progress).await?))
 }
 
 impl Incremental {
-    async fn download(
-        &self,
-        release: &Release,
-        http: &Client,
-        root: std::path::PathBuf,
-        progress: &watch::Sender<api::Progress>,
-    ) -> Result<Archive> {
+    async fn index(&self, http: &Client) -> Result<Vec<u8>> {
         let mut response = http
             .get(&self.index.browser_download_url)
             .send()
@@ -380,6 +561,18 @@ impl Incremental {
         {
             return Err(INVALID);
         }
+        Ok(bytes)
+    }
+
+    async fn download(
+        &self,
+        release: &Release,
+        http: &Client,
+        root: std::path::PathBuf,
+        progress: &watch::Sender<api::Progress>,
+        scope: Scope,
+    ) -> Result<Archive> {
+        let bytes = self.index(http).await?;
         let length = self.parts.size;
         let (name, digest, blob_hash) = (
             self.name.clone(),
@@ -387,32 +580,56 @@ impl Incremental {
             self.parts.digest.clone().ok_or(INVALID)?,
         );
         let plan = tokio::task::spawn_blocking(move || {
-            Plan::new(&root, &bytes, &name, &digest, &blob_hash, length)
+            Plan::selected(
+                &root,
+                &bytes,
+                Binding {
+                    name: &name,
+                    digest: &digest,
+                    blob_hash: &blob_hash,
+                    length,
+                },
+                scope,
+            )
         })
         .await
         .map_err(|_| INVALID)??;
-        let total = self.index.size + plan.ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        if total >= release.size {
+        let total = self.index.size
+            + plan
+                .ranges
+                .iter()
+                .map(|s| s.range.end - s.range.start)
+                .sum::<u64>();
+        if release.plugin.is_none() && total >= release.size {
             return Err(TRANSFER);
         }
         let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(temp_error)?);
         let mut meter = Meter::new(total, progress);
         meter.record(self.index.size, progress)?;
-        for range in &plan.ranges {
+        for segment in &plan.ranges {
+            let range = &segment.range;
+            let length = segment.total;
+            let url = match &segment.remote {
+                Some((tag, name)) => format!("{RELEASES}/download/{tag}/{name}.parts"),
+                None => self.parts.browser_download_url.clone(),
+            };
             let interval = format!("{}-{}", range.start, range.end - 1);
             let mut response = http
-                .get(&self.parts.browser_download_url)
+                .get(url)
                 .header("Accept-Encoding", "identity")
                 .header("Range", format!("bytes={interval}"))
                 .send()
                 .await
                 .map_err(|_| TRANSFER)?;
-            if response.status() != StatusCode::PARTIAL_CONTENT
-                || response
-                    .headers()
-                    .get("Content-Range")
-                    .and_then(|s| s.to_str().ok())
-                    != Some(format!("bytes {interval}/{length}").as_str())
+            let complete =
+                range.start == 0 && range.end == length && response.status() == StatusCode::OK;
+            if !complete
+                && (response.status() != StatusCode::PARTIAL_CONTENT
+                    || response
+                        .headers()
+                        .get("Content-Range")
+                        .and_then(|s| s.to_str().ok())
+                        != Some(format!("bytes {interval}/{length}").as_str()))
             {
                 return Err(TRANSFER);
             }
@@ -546,6 +763,7 @@ pub fn preview() -> Release {
         url: String::new(),
         digest: String::new(),
         incremental: None,
+        plugin: None,
         notes,
     }
 }
@@ -588,6 +806,91 @@ mod tests {
         parse(value.to_string().as_bytes(), "0.9.99", MAC_ARM)
     }
 
+    fn plugin_metadata(id: &str, version: &str) -> Value {
+        let tag = format!("plugin-{id}-v{version}");
+        let assets = ["parts", "json"].map(|suffix| {
+            let name = format!("pagalink_v0.10.0_{id}_v{version}_macos_arm64.plugin.{suffix}");
+            json!({"name":name,"state":"uploaded","size":155,
+                "browser_download_url":format!("{RELEASES}/download/{tag}/{name}"),
+                "digest":format!("sha256:{}", "4".repeat(64))})
+        });
+        json!({"tag_name":tag,"draft":false,"prerelease":true,"assets":assets})
+    }
+
+    #[test]
+    fn plugin_releases_pin_type_host_base_and_latest_stable_version() {
+        let plugin =
+            |data: Value| independent(serde_json::from_value(data).unwrap(), "v0.10.0", MAC_ARM);
+        let valid = plugin_metadata("atrust", "0.1.10");
+        let offer = plugin(valid.clone()).unwrap();
+        assert_eq!(offer.size, 310);
+        assert!(offer.url.is_empty() && offer.digest.is_empty());
+        assert_eq!(offer.key(), "plugin-atrust-v0.1.10");
+        let selected = newest(vec![
+            plugin(plugin_metadata("atrust", "0.1.9")).unwrap(),
+            plugin(plugin_metadata("mihomo", "0.2.0")).unwrap(),
+            offer,
+        ]);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].offer().unwrap().version, "0.1.10");
+        assert_eq!(selected[1].offer().unwrap().id, "mihomo");
+        for (key, value) in [
+            ("draft", json!(true)),
+            ("prerelease", json!(false)),
+            ("tag_name", json!("plugin-atrust-v0.1.11")),
+            ("tag_name", json!("v0.10.0")),
+        ] {
+            let mut meta = valid.clone();
+            meta[key] = value;
+            assert!(plugin(meta).is_none());
+        }
+        for id in ["demo", "network", "unknown", "../escape"] {
+            assert!(plugin(plugin_metadata(id, "0.1.10")).is_none());
+        }
+        for version in ["1.0", "1.2.3+local", "1.2.3-rc", "01.2.3"] {
+            assert!(plugin(plugin_metadata("atrust", version)).is_none());
+        }
+        for (base, host) in [
+            ("v0.9.9", MAC_ARM),
+            ("v0.10.0", ("macos", "x86_64")),
+            ("v0.10.0", ("windows", "aarch64")),
+        ] {
+            assert!(
+                independent(serde_json::from_value(valid.clone()).unwrap(), base, host).is_none()
+            );
+        }
+        let mut data = valid.clone();
+        data["assets"][0]["browser_download_url"] = json!("https://example.invalid/download");
+        assert!(plugin(data).is_none());
+        let mut data = valid.clone();
+        data["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(valid["assets"][0].clone());
+        assert!(plugin(data).is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_download_never_substitutes_a_desktop_archive() {
+        let mut plugin = preview();
+        plugin.plugin = Some(Plugin {
+            id: "atrust",
+            version: Version::new(0, 1, 17),
+        });
+        assert_eq!(
+            plugin.scope(),
+            Scope::Plugin(plugin.plugin.clone().unwrap())
+        );
+        let result = download_with(
+            &plugin,
+            "unused".into(),
+            watch::channel(api::Progress::default()).0,
+            client(true).unwrap(),
+        )
+        .await;
+        assert!(matches!(result, Err(INVALID)));
+    }
+
     #[tokio::test]
     async fn invalid_index_retries_the_full_package_and_still_checks_its_hash() {
         use tokio::{io::AsyncReadExt, net::TcpListener};
@@ -613,6 +916,7 @@ mod tests {
         let Check::Available(mut release) = read(&fixture()).unwrap() else {
             panic!()
         };
+        assert_eq!(release.scope(), Scope::Desktop);
         let mut index: Asset = serde_json::from_value(fixture()["assets"][0].clone()).unwrap();
         index.browser_download_url = format!("{base}/index");
         index.digest = Some("0".repeat(64));
@@ -641,6 +945,7 @@ mod tests {
             assert_eq!(result.is_ok(), valid);
             if let Ok(archive) = result {
                 assert!(archive.files.is_none());
+                assert_eq!(archive.scope, Scope::Desktop);
             }
         }
         peer.await.unwrap();

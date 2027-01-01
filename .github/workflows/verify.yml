@@ -161,7 +161,7 @@ jobs:
           '
           xvfb-run -a -s "-screen 0 1366x900x24" dbus-run-session -- \
             /usr/bin/python3 scripts/linux-smoke.py python scripts/verify-package.py --app-only --pack --smoke
-      - name: Index verified files for incremental downloads
+      - name: Pack changed files and reference verified unchanged components
         if: *desktop-release
         run: python scripts/components.py
       - if: steps.tag.outputs.plugin == ''
@@ -181,7 +181,7 @@ jobs:
         shell: bash
         run: python scripts/release_assets.py fetch-base "$GITHUB_REF_NAME"
       - if: steps.tag.outputs.plugin != ''
-        name: Test adapter, build one plugin and check the original desktop
+        name: Pack one plugin and test its published payload with the original desktop
         env:
           PLUGIN: ${{ steps.tag.outputs.plugin }}
         shell: bash
@@ -191,6 +191,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.target }}
-          path: ${{ steps.tag.outputs.plugin == '' && 'dist/pagalink_v*' || 'dist/plugin/pagalink_v*' }}
+          path: ${{ steps.tag.outputs.plugin == '' && 'dist/pagalink_v*' || 'dist/plugin/pagalink_v*.plugin.*' }}
           if-no-files-found: error
           compression-level: 0

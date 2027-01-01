@@ -51,12 +51,13 @@ fn update_changed(
     old: &pagalink_app_core::update::Status,
     new: &pagalink_app_core::update::Status,
 ) -> bool {
-    old.phase != new.phase
+    old.desktop.phase != new.desktop.phase
         || old.prompt != new.prompt
-        || old.error != new.error
+        || old.desktop.error != new.desktop.error
         || old.automatic != new.automatic
-        || old.release.as_ref().map(|r| r.tag.as_str())
-            != new.release.as_ref().map(|r| r.tag.as_str())
+        || old.desktop.release.as_ref().map(|r| r.tag.as_str())
+            != new.desktop.release.as_ref().map(|r| r.tag.as_str())
+        || old.plugin.is_some() != new.plugin.is_some()
 }
 
 // Keep the interactive views alive across counter updates, including between
@@ -228,8 +229,8 @@ impl Dashboard {
             || old.start_errors != new.start_errors
             || old.sessions.len() != new.sessions.len()
             || update_changed(&old.update, &new.update)
-            || old.update.progress != new.update.progress
-            || old.update.message != new.update.message
+            || old.update.desktop.progress != new.update.desktop.progress
+            || old.update.desktop.message != new.update.desktop.message
         {
             return w.refresh();
         }
