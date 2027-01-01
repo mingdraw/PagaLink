@@ -13,16 +13,16 @@ Windows 和 Linux 的 v0.1.4 及更早版本会拒绝新增的 `pagalink-network
 3. 下载并完成 SHA-256 校验后，若仍有在线 VPN，可在弹窗或设置页直接点「断开全部 VPN」（需二次确认），断开后原地点击「重启并安装」。程序先验证新版本，通过后关闭本机入口并重启。不要自行结束进程。
 4. 核对设置页版本和「插件管理」中的本机版本。macOS 若提示网卡组件授权身份变化，请在「连接概览」手动更新组件。应用更新不请求管理员权限。
 
-v0.2.1 及更早版本仍使用原有的整套更新流程。请先升级到支持独立更新的主程序。主程序更新包含桌面资源、演示插件、网卡助手及对应的发布证明。单独更新插件会保留这些文件及其他插件。
+v0.2.1 及更早版本仍使用原有的整套更新流程。升级到 v0.2.2 后即可独立更新主程序和插件。主程序更新包含桌面资源、演示插件、网卡助手及对应的发布证明。单独更新插件会保留这些文件及其他插件。
 
 | 平台 | 正式版附件示例 | 安装包内的目录名 |
 | --- | --- | --- |
-| Linux x86-64 | `pagalink_v0.2.1_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
-| Linux ARM64 | `pagalink_v0.2.1_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
-| macOS Intel | `pagalink_v0.2.1_macos_amd64.dmg` | `PagaLink.app` |
-| macOS Apple 芯片 | `pagalink_v0.2.1_macos_arm64.dmg` | `PagaLink.app` |
-| Windows x64 | `pagalink_v0.2.1_windows_amd64.zip` | `PagaLink-Windows-x64` |
-| Windows ARM64 | `pagalink_v0.2.1_windows_arm64.zip` | `PagaLink-Windows-arm64` |
+| Linux x86-64 | `pagalink_v0.2.2_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
+| Linux ARM64 | `pagalink_v0.2.2_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
+| macOS Intel | `pagalink_v0.2.2_macos_amd64.dmg` | `PagaLink.app` |
+| macOS Apple 芯片 | `pagalink_v0.2.2_macos_arm64.dmg` | `PagaLink.app` |
+| Windows x64 | `pagalink_v0.2.2_windows_amd64.zip` | `PagaLink-Windows-x64` |
+| Windows ARM64 | `pagalink_v0.2.2_windows_arm64.zip` | `PagaLink-Windows-arm64` |
 
 Windows 新版更新器允许自定义安装文件夹名，例如 `D:\工具\我的 VPN\PagaLink.exe`。保留主程序文件名和内部目录结构。安装、重启和失败回滚都使用当前文件夹名。移动或改名后，已安装的虚拟网卡服务可能要求在「连接概览」重新授权新路径。macOS 和 Linux 仍需保留表中的原始目录名。
 
@@ -121,7 +121,7 @@ git log --oneline --no-merges --fixed-strings --grep='chore(release): prepare '
 传入与当前源码版本一致的标签，可预览 GitHub 发布正文。
 
 ```sh
-python3 scripts/release_notes.py v0.2.1
+python3 scripts/release_notes.py v0.2.2
 ```
 
 [生成脚本](../scripts/release_notes.py)选择当前提交可达、版本低于目标且与本次同类型的最高稳定标签。主程序忽略插件标签，插件按标识独立计算，只读取对应适配器、会话和相关共享库的变更。首次发布从已有历史开始。独立插件从对应主程序基线或该基线之后的同插件标签开始。
