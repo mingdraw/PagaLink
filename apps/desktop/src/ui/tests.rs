@@ -11,6 +11,89 @@ use std::sync::Arc;
 mod clash;
 mod plugin_updates;
 
+#[gpui_kit::test]
+fn configuration_transfer_scrolls_to_the_last_profile_in_a_small_window(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let cfg = Settings {
+        profiles: (1..=18)
+            .map(|i| Profile {
+                alias: format!("VPN {i}"),
+                ..Profile::demo(false)
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let last = SharedString::from(format!("transfer-item-{}", cfg.profiles[17].id));
+    mount(cx, 860., 600., cfg, |w, _, _, cx| {
+        w.click("prefs", cx);
+        w.click("export-config", cx);
+        let list = w.find("transfer-items").bounds();
+        assert!(w.find(last.clone()).bounds().top() > list.bottom());
+        w.scroll(
+            "transfer-items",
+            ScrollDelta::Pixels(point(px(0.), px(-960.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find(last.clone()).bounds().bottom() <= list.bottom());
+        w.click(last.clone(), cx);
+        assert!(w.find(last).label().unwrap().starts_with("选择"));
+        assert!(w.find("transfer-submit").bounds().bottom() <= px(600.));
+    });
+}
+
+#[gpui_kit::test]
+fn configuration_transfer_keeps_passwords_optional_and_requires_a_file(cx: &mut TestAppContext) {
+    let mut cfg = Settings::default();
+    let [a, b] = crate::desktop::demo(&mut cfg);
+    let sub = Profile {
+        protocol: Protocol::Mihomo,
+        alias: "示例订阅".into(),
+        gateway: "https://subscription.test".into(),
+        options: pagalink_contracts::ConnectionOptions::Mihomo {
+            subscription: Uuid::new_v4(),
+        },
+        ..Profile::demo(false)
+    };
+    let exit = sub.id;
+    cfg.profiles.push(sub);
+    mount(cx, 860., 600., cfg, |w, _, rx, cx| {
+        let item = |id| SharedString::from(format!("transfer-item-{id}"));
+        w.click("prefs", cx);
+        w.click("export-config", cx);
+        assert_eq!(w.find("transfer-select-all").label(), Some("取消全选"));
+        w.click("transfer-select-all", cx);
+        assert!(w.try_find("transfer-passwords").is_none());
+        w.click("transfer-submit", cx);
+        assert_eq!(w.find("transfer-error").label(), Some("请至少勾选一项配置"));
+        w.click(item(a), cx);
+        w.click(item(exit), cx);
+        assert!(w.find("transfer-passwords").visible());
+        w.click("transfer-passwords", cx);
+        w.click("transfer-egress", cx);
+        assert!(w.try_find("transfer-passwords").is_none());
+        assert!(w.try_find(item(a)).is_none());
+        assert_eq!(w.find("transfer-select-all").label(), Some("取消全选"));
+        w.click("transfer-vpn", cx);
+        assert!(w.try_find(item(exit)).is_none());
+        assert_eq!(w.find("transfer-select-all").label(), Some("全选"));
+        w.click("transfer-all", cx);
+        assert!(w.find(item(a)).label().unwrap().starts_with("取消选择"));
+        assert!(w.find(item(b)).label().unwrap().starts_with("选择"));
+        assert!(w.find(item(exit)).label().unwrap().starts_with("取消选择"));
+        assert!(w.find("transfer-confirm").visible());
+        w.click("transfer-submit", cx);
+        assert_eq!(w.find("transfer-error").label(), Some("请先选择保存位置"));
+        w.click("transfer-cancel", cx);
+        w.click("import-config", cx);
+        assert!(w.find("transfer-password").visible());
+        assert!(w.try_find("transfer-confirm").is_none());
+        w.press("escape", cx);
+        assert!(w.try_find("transfer-submit").is_none());
+        assert!(rx.is_empty());
+    });
+}
+
 #[test]
 fn tcp_node_dates_distinguish_expired_future_and_missing_timestamps() {
     use super::{Fault, certificate::node_note};

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod backup;
 mod envelope;
 mod network;
 mod sealed;

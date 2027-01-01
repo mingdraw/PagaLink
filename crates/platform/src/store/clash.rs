@@ -13,9 +13,9 @@ use zeroize::Zeroizing;
 
 const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
-pub(super) struct StagedSubscription {
+pub(super) struct StagedCredential {
     pub id: Uuid,
-    pub link: Option<Uuid>,
+    pub credential: Option<Uuid>,
     pub policy: Option<StagedPolicy>,
 }
 
@@ -251,33 +251,82 @@ impl Store {
         } else {
             None
         };
-        let link_key = link.map(|_| Uuid::new_v4());
+        let mut writes = Vec::new();
+        let link_key = link.map(|value| {
+            let key = Uuid::new_v4();
+            writes.push((id, key, value));
+            key
+        });
+        if let Some((slot, key, _)) = &policy {
+            writes.push((id, *slot, key));
+        }
+        self.stage_secrets(&writes)?;
+        self.publish_credentials(
+            next,
+            vec![StagedCredential {
+                id,
+                credential: link_key,
+                policy: policy.map(|(_, _, data)| data),
+            }],
+        )
+    }
+
+    /// Only new profiles may receive credentials. Never accept a vault slot,
+    /// session, pre-auth key, relay token or executable cache from a file.
+    pub fn save_import(
+        &mut self,
+        next: &Arc<Settings>,
+        credentials: &HashMap<Uuid, Secret>,
+    ) -> Result<()> {
+        if credentials.is_empty() {
+            return self.save_shared(next);
+        }
+        let old = self.load()?;
+        let mut writes = Vec::with_capacity(credentials.len());
+        let mut staged = Vec::with_capacity(credentials.len());
+        for (&id, value) in credentials {
+            let profile = next
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or(Fault::InvalidProfile)?;
+            if old.profiles.iter().any(|p| p.id == id) {
+                return Err(Fault::InvalidProfile);
+            }
+            crate::backup::validate_credential(profile, value)?;
+            let key = Uuid::new_v4();
+            writes.push((id, key, value));
+            staged.push(StagedCredential {
+                id,
+                credential: Some(key),
+                policy: None,
+            });
+        }
+        self.stage_secrets(&writes)?;
+        self.publish_credentials(next, staged)
+    }
+
+    fn stage_secrets(&mut self, writes: &[(Uuid, Uuid, &Secret)]) -> Result<()> {
         let tx = self.db.transaction().map_err(store_error)?;
-        for key in link_key.into_iter().chain(policy.as_ref().map(|p| p.0)) {
+        for &(id, key, _) in writes {
             Self::retire(&tx, id, key)?;
         }
         tx.commit().map_err(store_error)?;
-        let saved = (|| {
-            if let Some((key, value)) = link_key.zip(link) {
-                self.passwords.vault.write(id, key, value)?;
+        for &(id, key, value) in writes {
+            if let Err(err) = self.passwords.vault.write(id, key, value) {
+                self.retry_cleanup();
+                return Err(err);
             }
-            let policy = if let Some((slot, key, data)) = policy {
-                self.passwords.vault.write(id, slot, &key)?;
-                Some(data)
-            } else {
-                None
-            };
-            self.save_settings(
-                next,
-                None,
-                Arc::downgrade(next),
-                Some(StagedSubscription {
-                    id,
-                    link: link_key,
-                    policy,
-                }),
-            )
-        })();
+        }
+        Ok(())
+    }
+
+    fn publish_credentials(
+        &mut self,
+        next: &Arc<Settings>,
+        staged: Vec<StagedCredential>,
+    ) -> Result<()> {
+        let saved = self.save_settings(next, None, Arc::downgrade(next), staged);
         if saved.is_err() {
             self.retry_cleanup();
         }

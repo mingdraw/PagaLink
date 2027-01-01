@@ -1,7 +1,7 @@
 use crate::{Passwords, SystemVault, Vault};
 mod clash;
 mod egress;
-use clash::StagedSubscription;
+use clash::StagedCredential;
 use pagalink_contracts::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -394,11 +394,11 @@ impl Store {
     }
     /// Trust changes also require the user to provide the password again.
     pub fn save(&mut self, next: &Settings) -> Result<()> {
-        self.save_settings(next, None, Weak::new(), None)
+        self.save_settings(next, None, Weak::new(), vec![])
     }
     /// Share a successfully committed snapshot while the desktop holds it.
     pub fn save_shared(&mut self, next: &Arc<Settings>) -> Result<()> {
-        self.save_settings(next, None, Arc::downgrade(next), None)
+        self.save_settings(next, None, Arc::downgrade(next), vec![])
     }
     /// Journal a fresh vault slot before writing a subscription. The
     /// settings transaction publishes it and retires the previous slot together.
@@ -414,7 +414,7 @@ impl Store {
     /// Only the certificate approved in the current login may retain its
     /// password. Ordinary profile edits and pin changes still revoke it.
     pub fn save_confirmed_certificate(&mut self, next: &Settings, id: Uuid) -> Result<()> {
-        self.save_settings(next, Some(id), Weak::new(), None)
+        self.save_settings(next, Some(id), Weak::new(), vec![])
     }
     fn insert_rule(tx: &rusqlite::Transaction<'_>, rule: &Rule) -> Result<()> {
         tx.execute(
@@ -467,7 +467,7 @@ impl Store {
         next: &Settings,
         confirmed: Option<Uuid>,
         shared: Weak<Settings>,
-        staged: Option<StagedSubscription>,
+        staged: Vec<StagedCredential>,
     ) -> Result<()> {
         next.validate_idle_targets()?;
         next.validate_clash_defaults()?;
@@ -497,14 +497,18 @@ impl Store {
             Arc::new(Self::read_settings(&tx)?)
         };
         next.egress.validate_growth(&previous.egress)?;
-        let subscription = staged.as_ref().and_then(|s| s.link.map(|key| (s.id, key)));
-        if let Some((id, _)) = subscription
-            && previous
+        let credentials: Vec<_> = staged
+            .iter()
+            .filter_map(|s| s.credential.map(|key| (s.id, key)))
+            .collect();
+        for &(id, _) in &credentials {
+            if previous
                 .profiles
                 .iter()
                 .any(|old| old.id == id && next.profiles.iter().any(|p| p.same_identity(old)))
-        {
-            return Err(Fault::Stale);
+            {
+                return Err(Fault::Stale);
+            }
         }
         if let Some(id) = confirmed {
             let old = previous
@@ -547,14 +551,14 @@ impl Store {
         for &id in &retired {
             Self::retire_policy(&tx, id)?;
         }
-        if let Some(StagedSubscription {
+        for StagedCredential {
             id,
-            link,
-            policy: Some(policy),
-            ..
-        }) = staged
+            credential,
+            policy,
+        } in staged
         {
-            if link.is_none()
+            let Some(policy) = policy else { continue };
+            if credential.is_none()
                 && (retired.contains(&id)
                     || !passwords.contains_key(&id)
                     || !previous
@@ -681,7 +685,7 @@ impl Store {
                 Self::retire(&tx, id, key)?;
             }
         }
-        if let Some((id, key)) = subscription {
+        for &(id, key) in &credentials {
             let params = params![id.to_string(), key.to_string()];
             if tx
                 .execute(
@@ -706,9 +710,7 @@ impl Store {
             for id in retired {
                 refs.remove(&id);
             }
-            if let Some((id, key)) = subscription {
-                refs.insert(id, key);
-            }
+            refs.extend(credentials);
         }
         self.retry_cleanup();
         self.saved = SavedSettings {
@@ -1024,6 +1026,71 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn imports_rollback_vpn_passwords_and_links_together_and_preserve_old_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Memory::default());
+        let mut store = Store::with_vault(dir.path(), vault.clone()).unwrap();
+        let vpn = Profile {
+            protocol: Protocol::EasyConnect,
+            username: "fixture".into(),
+            gateway: "https://vpn.test".into(),
+            ..Profile::demo(false)
+        };
+        let old = Settings {
+            profiles: vec![vpn.clone()],
+            ..Default::default()
+        };
+        store.save(&old).unwrap();
+        store.remember(vpn.id, &Secret::new("local-only")).unwrap();
+        let read = store.passwords().export_reader();
+        let mut next = old.clone();
+        let new_id = Uuid::new_v4();
+        let sub = Uuid::new_v4();
+        next.profiles.push(Profile {
+            id: new_id,
+            alias: "Second".into(),
+            ..vpn.clone()
+        });
+        next.profiles.push(Profile {
+            id: sub,
+            protocol: Protocol::Mihomo,
+            gateway: "https://subscription.test".into(),
+            options: ConnectionOptions::Mihomo {
+                subscription: Uuid::new_v4(),
+            },
+            ..Profile::demo(true)
+        });
+        let next = Arc::new(next);
+        let credentials = HashMap::from([
+            (new_id, Secret::new("fixture-only")),
+            (sub, Secret::new("https://subscription.test/fixture")),
+        ]);
+        store.db.execute_batch("CREATE TRIGGER fail_import BEFORE INSERT ON profiles BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        assert_eq!(store.save_import(&next, &credentials), Err(Fault::Storage));
+        assert_eq!(store.load().unwrap(), old);
+        assert_eq!(vault.0.read().unwrap().len(), 1);
+        assert!(!store.passwords().has(new_id) && !store.passwords().has(sub));
+        assert_eq!(read(vpn.id).unwrap().unwrap().expose(), "local-only");
+        store.db.execute_batch("DROP TRIGGER fail_import;").unwrap();
+        store.save_import(&next, &credentials).unwrap();
+        assert_eq!(
+            store.save_import(&next, &credentials),
+            Err(Fault::InvalidProfile)
+        );
+        assert_eq!(
+            store.passwords().get(new_id).unwrap().expose(),
+            "fixture-only"
+        );
+        assert_eq!(
+            store.passwords().get(vpn.id).unwrap().expose(),
+            "local-only"
+        );
+        assert!(read(new_id).unwrap().is_none());
+        store.forget_password(vpn.id).unwrap();
+        assert!(matches!(read(vpn.id), Err(Fault::Stale)));
+    }
+
     #[test]
     fn subscription_replacement_is_atomic_and_only_the_vault_sees_the_path() {
         let dir = tempfile::tempdir().unwrap();

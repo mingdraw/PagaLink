@@ -1446,7 +1446,7 @@ impl Dashboard {
                 .justify_between()
                 .child(header(
                     "设置",
-                    "管理应用更新、本机访问、登录凭据和诊断日志",
+                    "管理应用更新、配置迁移、本机访问和登录凭据",
                     c,
                 ))
                 .child(btn(
@@ -1587,7 +1587,10 @@ impl Dashboard {
                     },
                 )),
             );
-        panel = panel.child(self.update_card(v, c, cx)).child(prefs);
+        panel = panel
+            .child(self.update_card(v, c, cx))
+            .child(self.transfer_card(v, c, cx))
+            .child(prefs);
         const AUTO_COLLAPSE_THRESHOLD: usize = 3;
         let saved_profiles: Vec<_> = v
             .config

@@ -59,6 +59,26 @@ pub struct Passwords {
     pub(crate) vault: Arc<dyn Vault>,
 }
 impl Passwords {
+    /// Bind a background export to the credential slots of its settings snapshot.
+    pub fn export_reader(&self) -> impl Fn(Uuid) -> Result<Option<Secret>> + Send + 'static {
+        let slots = self.refs.read().unwrap().clone();
+        let passwords = self.clone();
+        move |id| {
+            let Some(&key) = slots.get(&id) else {
+                return Ok(None);
+            };
+            let current = || passwords.refs.read().unwrap().get(&id) == Some(&key);
+            if !current() {
+                return Err(Fault::Stale);
+            }
+            let secret = passwords.vault.read(id, key)?;
+            if !current() {
+                return Err(Fault::Stale);
+            }
+            Ok(Some(secret))
+        }
+    }
+
     pub fn has(&self, id: Uuid) -> bool {
         self.refs.read().unwrap().contains_key(&id)
     }

@@ -91,6 +91,9 @@ fn render_demo(
                     d.preview_routes(name == "routes-preferred")
                 }
                 "missing-name" => d.preview_missing_name(w, cx),
+                "config-export" | "config-import" => {
+                    d.open_transfer(name == "config-export", w, cx)
+                }
                 "connection-log" => d.preview_connections(),
                 "mihomo-offline" => d.preview_clash_draft(id, saved_policy.take(), cx),
                 "mihomo-route" => d.preview_clash_binding(id, w, cx),
@@ -211,6 +214,7 @@ fn render_demo(
     capture("update-banner", Page::Home, Some(update));
     capture("update-dialog", Page::Home, None);
     capture("update", Page::Preferences, None);
+    capture("config-import", Page::Preferences, None);
     let blocked = detached(Settings::default());
     blocked.test_update(crate::update::preview_blocked());
     capture("update-blocked", Page::Home, Some(blocked));
@@ -426,6 +430,7 @@ fn render_demo(
         let matrix = detached(many);
         matrix.test_status(status.clone());
         matrix.test_tunnel(pagalink_tun::Status::Full);
+        capture("config-export", Page::Preferences, Some(matrix.clone()));
         capture("egress-pinned", Page::Home, Some(matrix.clone()));
         capture("egress-dropdown", Page::Home, Some(matrix));
         capture("overview-no-egress", Page::Home, Some(hidden_client));

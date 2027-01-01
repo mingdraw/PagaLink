@@ -42,6 +42,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme;
+mod transfer;
 mod updates;
 mod validation;
 mod vpn_icons;
@@ -536,6 +537,7 @@ pub struct Dashboard {
     overview: Option<overview::Overview>,
     batch: Option<overview::BatchDialog>,
     update_dialog: Option<updates::UpdateDialog>,
+    transfer: Option<transfer::Dialog>,
     update_confirm_disconnect: bool,
     selected: HashSet<Uuid>,
     protocol: Protocol,
@@ -868,6 +870,7 @@ impl Dashboard {
             overview: None,
             batch: None,
             update_dialog: None,
+            transfer: None,
             update_confirm_disconnect: false,
             selected: HashSet::new(),
             protocol: Protocol::ATrust,
@@ -1069,6 +1072,7 @@ impl Dashboard {
     }
 
     pub(super) fn go(&mut self, page: Page, window: &mut Window, cx: &mut Ui) {
+        self.transfer = None;
         // A missing subscription link can only be restored in the editor.
         let login = matches!(page, Page::Login(_));
         let page = match page {
@@ -2045,6 +2049,7 @@ impl Render for Dashboard {
         let dialog = self
             .connection_dialog(&view, c, window, cx)
             .or_else(|| self.batch_dialog(c, cx))
+            .or_else(|| self.transfer_overlay(c, cx))
             .or_else(|| self.update_dialog_overlay(&view, c, cx));
         let now_ts = now();
         let needs_tick = self.toast.is_some()

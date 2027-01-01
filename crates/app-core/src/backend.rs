@@ -22,6 +22,7 @@ use tokio::{
 pub mod clash;
 pub mod logs;
 mod terminal;
+pub mod transfer;
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn ready_status(profile: Uuid, revision: u64, resources: Vec<Resource>) -> ProfileStatus {
@@ -91,6 +92,8 @@ pub struct LoginInput {
 
 pub enum Action {
     Save(u64, Settings),
+    ConfigFile(transfer::Request, Sender<transfer::Reply>),
+    ImportConfig(Box<transfer::Plan>),
     SaveMihomo(u64, Settings, Uuid, clash::ClashEdit),
     ReadClashLink {
         version: u64,
@@ -1723,13 +1726,21 @@ impl<U: update::Driver> Worker<U> {
         if subscription.is_none() {
             self.store.save_shared(&config)?;
         }
+        self.publish_settings(config.clone(), &prepared).await
+    }
+
+    async fn publish_settings(
+        &mut self,
+        config: Arc<Settings>,
+        prepared: &pagalink_core::PreparedConfig<'_>,
+    ) -> Result<()> {
         self.credentials_dirty = true;
         if self.commands.is_closed() {
             self.view.config = config;
             self.view.version += 1;
             return Ok(());
         }
-        self.engine.configure_prepared(&prepared)?;
+        self.engine.configure_prepared(prepared)?;
         self.view.checks.retain(|id, _| {
             self.view
                 .config
@@ -1740,7 +1751,7 @@ impl<U: update::Driver> Worker<U> {
         self.view.start_errors.clear();
         let bound = self
             .entries
-            .synchronize_prepared(&prepared, &self.engine)
+            .synchronize_prepared(prepared, &self.engine)
             .await;
         self.view.config = config;
         self.view.version += 1;
@@ -1783,6 +1794,8 @@ impl<U: update::Driver> Worker<U> {
     }
     async fn handle(&mut self, cmd: Action, previous: &mut Option<Network>) -> Result<()> {
         match cmd {
+            Action::ConfigFile(request, reply) => self.config_file(request, reply),
+            Action::ImportConfig(plan) => self.apply_import(*plan).await?,
             Action::Update(command) => {
                 if self.view.temporary || !self.view.capabilities.supports_plugin_upgrade {
                     return Ok(());

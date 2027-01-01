@@ -93,7 +93,10 @@ fn lookup_target(query: &str) -> Option<Target> {
 
 impl Dashboard {
     pub(super) fn toggle_palette(&mut self, w: &mut Window, cx: &mut Ui) {
-        if self.batch.is_some() || self.certificate_dialog.is_some() || self.update_dialog.is_some()
+        if self.batch.is_some()
+            || self.certificate_dialog.is_some()
+            || self.update_dialog.is_some()
+            || self.transfer.is_some()
         {
             return;
         }
