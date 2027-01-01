@@ -416,6 +416,55 @@ class Releases(unittest.TestCase):
                 with patch.object(subprocess, "run", side_effect=results), self.assertRaisesRegex(RuntimeError, failure):
                     check(self.work, target, required=True, disposable=True)
 
+    def test_dmg_retries_only_busy_creation_and_publishes_only_verified_images(self):
+        target = Target("macos", "amd64")
+        root = self.work / target.root
+        root.mkdir()
+        output = self.work / self.app.asset(target)
+        busy = "hdiutil: create failed - Resource busy\n"
+        for errors, delays, verify, success in [
+                ([busy, busy, ""], [2, 4], True, True),
+                ([busy] * 4, [2, 4, 8], False, False),
+                (["hdiutil: create failed - Permission denied\n"], [], False, False),
+                ([""], [], True, False)]:
+            with self.subTest(errors=errors, verify=verify):
+                output.write_bytes(b"previous")
+                steps = []
+                responses = iter(errors)
+
+                def hdiutil(command, **kwargs):
+                    action, image = command[1], command[-1]
+                    steps.append(action)
+                    self.assertEqual(output.read_bytes(), b"previous")
+                    if action == "create":
+                        self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+                        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+                        self.assertFalse(image.exists())
+                        error = next(responses)
+                        image.write_bytes(b"partial" if error else b"complete")
+                        result = subprocess.CompletedProcess(command, int(bool(error)), stdout=error)
+                        if kwargs.get("check"):
+                            result.check_returncode()
+                        return result
+                    self.assertEqual(action, "verify")
+                    self.assertTrue(kwargs["check"])
+                    self.assertEqual(image.read_bytes(), b"complete")
+                    if not success:
+                        raise subprocess.CalledProcessError(1, command, output=busy)
+                    return subprocess.CompletedProcess(command, 0)
+
+                with patch("bundles.validate_stage", return_value=[]), patch.object(Path, "symlink_to"), \
+                        patch.object(subprocess, "run", side_effect=hdiutil), patch("bundles.time.sleep") as sleep, \
+                        patch("sys.stdout", new_callable=io.StringIO):
+                    if success:
+                        pack(root, output, target)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            pack(root, output, target)
+                self.assertEqual(steps, ["create"] * len(errors) + (["verify"] if verify else []))
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+                self.assertEqual(output.read_bytes(), b"complete" if success else b"previous")
+
     def check_portable_baseline(self):
         for target in (t for t in TARGETS if not t.mac):
             work = self.work / ("extended" if archives.RESOURCES else "base")

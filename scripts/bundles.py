@@ -1,6 +1,7 @@
 """Produce and re-read the native desktop formats used by both release channels."""
 from contextlib import contextmanager
 import gzip
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -37,6 +38,25 @@ def mount_image(archive):
                 time.sleep(0.5)
 
 
+def _create_dmg(volume, archive):
+    command = ["/usr/bin/hdiutil", "create", "-srcfolder", volume, "-volname",
+               "PagaLink", "-fs", "HFS+", "-format", "UDZO", archive]
+    for delay in (2, 4, 8, None):
+        result = subprocess.run(command, timeout=240, env={**os.environ, "LC_ALL": "C"},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+        print(result.stdout, end="", flush=True)
+        if result.returncode == 0:
+            return
+        if (delay is None or result.returncode != 1
+                or "hdiutil: create failed - Resource busy" not in result.stdout.splitlines()):
+            result.check_returncode()
+        # Only the private staging path can contain a partial image from this attempt.
+        archive.unlink(missing_ok=True)
+        print(f"Retrying DMG creation in {delay}s", flush=True)
+        time.sleep(delay)
+
+
 def pack(root, output, target):
     names = sorted(validate_stage(root, target))
     if root.name != target.root:
@@ -49,9 +69,7 @@ def pack(root, output, target):
             volume.mkdir()
             shutil.copytree(root, volume / root.name, symlinks=True)
             (volume / "Applications").symlink_to("/Applications")
-            subprocess.run(["/usr/bin/hdiutil", "create", "-srcfolder", volume, "-volname",
-                            "PagaLink", "-fs", "HFS+", "-format", "UDZO", archive],
-                           check=True, timeout=240)
+            _create_dmg(volume, archive)
             subprocess.run(["/usr/bin/hdiutil", "verify", archive], check=True, timeout=120,
                            stdout=subprocess.DEVNULL)
         elif target.os == "linux":
