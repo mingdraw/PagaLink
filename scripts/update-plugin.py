@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from archives import read_dependencies, validate_stage
 from notices import shipping_packages, update_notices
 from plugins import PLUGINS, ROOT, stage
@@ -23,6 +24,21 @@ def verify_update(base, updated, plugin):
         expected.setdefault(key, set()).update(owners)
     if inventory(updated) != expected:
         raise ValueError("component inventory differs from base and selected plugin")
+
+
+def move_verified_app(app, destination):
+    # On Windows the handshake processes may briefly keep an executable open.
+    # Retry only the final rename, never a failed package check or a copy.
+    for delay in (0.1, 0.25, 0.5, 1, 2, 4, None):
+        try:
+            app.rename(destination)
+            return
+        except OSError as error:
+            if (getattr(error, "winerror", None) not in (5, 32, 33) or delay is None
+                    or destination.exists() or destination.is_symlink()):
+                raise
+            print(f"Retrying verified app rename after WinError {error.winerror} in {delay}s", flush=True)
+            time.sleep(delay)
 
 
 def update(plugin, base, output, *, release_base=False):
@@ -63,7 +79,7 @@ def update(plugin, base, output, *, release_base=False):
                         "--stage-dir", pending,
                         *(["--plugin-base", plugin, base] if release_base else [])], cwd=ROOT, check=True)
         output.mkdir()
-        app.rename(output / name)
+        move_verified_app(app, output / name)
     print(output / name)
 
 

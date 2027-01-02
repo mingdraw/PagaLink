@@ -125,6 +125,47 @@ class PluginUpdate(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "component inventory"):
                             verify(self.base, updated, plugin)
 
+    def test_verified_app_move_retries_brief_windows_locks(self):
+        move = runpy.run_path(str(Path(__file__).with_name("update-plugin.py")))["move_verified_app"]
+        app = self.base / "pending"
+        app.mkdir()
+        (app / "verified").write_bytes(b"original")
+        destination = self.base / "published"
+        errors = []
+        for code in (5, 32, 33):
+            error = PermissionError()
+            error.winerror = code
+            errors.append(error)
+        rename = Path.rename
+
+        def locked(path, dest):
+            if errors:
+                raise errors.pop(0)
+            return rename(path, dest)
+
+        with patch.object(Path, "rename", locked), patch("time.sleep") as sleep:
+            move(app, destination)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertFalse(app.exists())
+        self.assertEqual((destination / "verified").read_bytes(), b"original")
+
+    def test_verified_app_move_fails_closed_for_other_or_persistent_errors(self):
+        move = runpy.run_path(str(Path(__file__).with_name("update-plugin.py")))["move_verified_app"]
+        destination = self.base / "published"
+        for code, occupied, retries in ((None, False, 0), (123, False, 0), (5, False, 6), (5, True, 0)):
+            with self.subTest(code=code, occupied=occupied):
+                if occupied:
+                    destination.mkdir()
+                error = PermissionError()
+                if code is not None:
+                    error.winerror = code
+                with patch.object(Path, "rename", side_effect=error) as rename, patch("time.sleep") as sleep:
+                    with self.assertRaises(PermissionError) as caught:
+                        move(self.base / "pending", destination)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(rename.call_count, retries + 1)
+                self.assertEqual(sleep.call_count, retries)
+
 
 if __name__ == "__main__":
     unittest.main()
