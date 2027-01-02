@@ -1,6 +1,6 @@
 //! Headscale bootstrap and the tailnet underlay must also work before
 //! PagaLink's utun exists, and when another VPN has a lower route metric.
-use super::{Resolver, bound, index, output, packet, resolvers, virtual_ip};
+use super::{Resolver, bound, host_entries, index, output, packet, resolvers, virtual_ip};
 use simple_dns::TYPE;
 use socket2::{Domain, Socket, Type};
 use std::{
@@ -115,48 +115,6 @@ fn lookup(host: &str, port: u16, resolver: &Resolver, kind: TYPE) -> io::Result<
         _ => return Err(ErrorKind::InvalidInput.into()),
     };
     addrs.map_err(|_| ErrorKind::InvalidData.into())
-}
-
-// Keep local static names usable without consulting an arbitrary system
-// resolver. A local sinkhole entry must not be bypassed by a DNS retry.
-fn host_entries(contents: &str, host: &str, port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
-    let mut matched = false;
-    let mut addresses = Vec::new();
-    for line in contents.lines() {
-        let mut fields = line
-            .split('#')
-            .next()
-            .unwrap_or_default()
-            .split_whitespace();
-        let Some(ip) = fields.next().and_then(|ip| ip.parse::<IpAddr>().ok()) else {
-            continue;
-        };
-        if !fields.any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(host)) {
-            continue;
-        }
-        matched = true;
-        if !virtual_ip(ip)
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-            && !ip.is_loopback()
-            && ip.to_canonical() == ip
-        {
-            let addr = SocketAddr::new(ip, port);
-            if !addresses.contains(&addr) {
-                addresses.push(addr);
-            }
-            if addresses.len() == 32 {
-                break;
-            }
-        }
-    }
-    if !matched {
-        None
-    } else if addresses.is_empty() {
-        Some(Err(ErrorKind::PermissionDenied.into()))
-    } else {
-        Some(Ok(addresses))
-    }
 }
 
 /// Resolve only an explicitly configured control server, before and after

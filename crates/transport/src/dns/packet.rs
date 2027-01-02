@@ -47,7 +47,7 @@ pub fn parse(packet: &[u8], id: u16, host: &str) -> Result<Answer> {
 }
 
 // Only the outer control socket can use IPv6. Session DNS remains A-only.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn control_v6(packet: &[u8], id: u16, host: &str) -> Result<Vec<std::net::Ipv6Addr>> {
     use std::net::Ipv6Addr;
     let (addresses, _, _) = records(

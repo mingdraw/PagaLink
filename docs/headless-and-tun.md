@@ -51,7 +51,7 @@
 
 - 带官方证明的完整包无需商业代码签名证书。UAC 仍可能显示「未知发布者」。若设备[只允许提升已签名且验证通过的程序](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/settings-and-configuration/)，请使用符合管理员策略的签名包。[打包脚本](../scripts/package-windows.ps1)仍支持通过 `PAGALINK_WINDOWS_SIGNER` 指定当前用户 `Cert:\CurrentUser\My` 的证书指纹。主程序和服务需同时通过 Authenticode 且证书一致，错签或仅单个文件带签名会停止安装。
 - 用户手动授权 UAC 后，[安装脚本](../packaging/windows/network.ps1) 在 `%ProgramFiles%\PagaLinkNetwork` 安装 `PagaLinkNetwork` 服务，记录客户端路径与摘要。优先复用该目录中摘要、签名和许可文件均符合预期的 Wintun。缺失或校验不通过时下载 [Wintun 官方 0.14.1 原包](https://www.wintun.net/builds/wintun-0.14.1.zip)，核对压缩包、对应架构 DLL 的摘要及签名，保留许可。详见[第三方声明](../THIRD_PARTY_NOTICES.md)。
-- [服务和客户端](../crates/tun-windows/src) 分开传送控制帧和 IP 包，校验命名管道对端、服务身份和活动登录用户。IP Helper 写入路由。NRPT 规则区分精确域名与子域，服务在启动、断开和退出时清理带 `50414741-4c4e-4b56-` 标记的自身规则并刷新缓存。另行核对[有效 NRPT 策略](https://learn.microsoft.com/en-us/powershell/module/dnsclient/get-dnsclientnrptpolicy?view=windowsserver2025-ps)，防止本地写入未实际生效。外层连接按地址族设置单播接口，解析使用物理接口上的 `DnsQueryEx`。
+- [服务和客户端](../crates/tun-windows/src) 分开传送控制帧和 IP 包，校验命名管道对端、服务身份和活动登录用户。IP Helper 写入路由。NRPT 规则区分精确域名与子域，服务在启动、断开和退出时清理带 `50414741-4c4e-4b56-` 标记的自身规则并刷新缓存。另行核对[有效 NRPT 策略](https://learn.microsoft.com/en-us/powershell/module/dnsclient/get-dnsclientnrptpolicy?view=windowsserver2025-ps)，防止本地写入未实际生效。外层连接按地址族设置单播接口，解析优先查询本机 `hosts` 文件，其余通过物理接口向物理网卡 DNS 发送带超时的 A/AAAA UDP 请求，避免被 NRPT 劫持。
 
 ### Linux
 

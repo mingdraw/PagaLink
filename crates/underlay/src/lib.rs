@@ -8,7 +8,7 @@ use std::{io, net::IpAddr, num::NonZeroU32};
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{bind_interface, default_route, dns_servers, physical_index, resolve_on};
+pub use windows::{bind_interface, default_route, dns_servers, physical_index};
 
 #[cfg(target_os = "linux")]
 pub mod linux;

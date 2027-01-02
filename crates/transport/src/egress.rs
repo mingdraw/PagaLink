@@ -326,6 +326,92 @@ pub fn virtual_ip(ip: IpAddr) -> bool {
     matches!(ip.to_canonical(),IpAddr::V4(a) if a.octets()[..2] == [198,19])
 }
 
+// Keep local static names usable without consulting an arbitrary system
+// resolver. A local sinkhole entry must not be bypassed by a DNS retry.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) fn host_entries(
+    contents: &str,
+    host: &str,
+    port: u16,
+) -> Option<io::Result<Vec<SocketAddr>>> {
+    let mut matched = false;
+    let mut addresses = Vec::new();
+    for line in contents.trim_start_matches('\u{feff}').lines() {
+        let mut fields = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        let Some(ip) = fields.next().and_then(|ip| ip.parse::<IpAddr>().ok()) else {
+            continue;
+        };
+        if !fields.any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(host)) {
+            continue;
+        }
+        matched = true;
+        if !virtual_ip(ip)
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_loopback()
+            && ip.to_canonical() == ip
+        {
+            let addr = SocketAddr::new(ip, port);
+            if !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+            if addresses.len() == 32 {
+                break;
+            }
+        }
+    }
+    if !matched {
+        None
+    } else if addresses.is_empty() {
+        Some(Err(ErrorKind::PermissionDenied.into()))
+    } else {
+        Some(Ok(addresses))
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod host_entry_tests {
+    use super::*;
+
+    #[test]
+    fn host_entries_handle_bom_crlf_comments_and_sinkholes() {
+        let text = concat!(
+            "\u{feff}192.0.2.4 primary.test Control.Test. # ignored.test\r\n",
+            "2001:db8::4 control.test\r\n",
+            "198.19.0.6 virtual.test\r\n",
+            "::ffff:198.19.0.8 mapped.test\r\n",
+            "0.0.0.0 zero.test\r\n",
+            "127.0.0.1 local.test\r\n",
+        );
+        assert_eq!(
+            host_entries(text, "primary.test", 8443).unwrap().unwrap(),
+            ["192.0.2.4:8443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            host_entries(text, "control.test", 443).unwrap().unwrap(),
+            [
+                "192.0.2.4:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::4]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert!(host_entries(text, "ignored.test", 443).is_none());
+        for blocked in ["virtual.test", "mapped.test", "zero.test", "local.test"] {
+            assert_eq!(
+                host_entries(text, blocked, 443)
+                    .unwrap()
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied,
+                "{blocked}"
+            );
+        }
+    }
+}
+
 /// The supplemental macOS resolver can also receive e.g. the parent of a
 /// wildcard. Restore the pre-existing best resolver for these questions.
 #[derive(Clone, Debug, PartialEq, Eq)]

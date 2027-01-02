@@ -424,20 +424,6 @@ mod sys {
         }
     }
 
-    pub(crate) fn control_addresses(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-        if let Ok(ip) = host.parse() {
-            return Ok(vec![SocketAddr::new(ip, port)]);
-        }
-        if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
-            return Ok(vec![([127, 0, 0, 1], port).into(), (std::net::Ipv6Addr::LOCALHOST, port).into()]);
-        }
-        let index = default_interface_index(AF_INET)?
-            .or(default_interface_index(AF_INET6)?)
-            .and_then(NonZeroU32::new)
-            .ok_or(io::ErrorKind::NetworkUnreachable)?;
-        pagalink_underlay::resolve_on(host, port, index)
-    }
-
     /// A dial to a concrete destination always requires a physical link.
     /// A wildcard UDP listener may have just one enabled address family.
     pub(crate) fn bind_to_default_interface(
@@ -480,7 +466,7 @@ mod sys {
 }
 
 #[cfg(windows)]
-pub(crate) use sys::{bind_to_default_interface, control_addresses};
+pub(crate) use sys::bind_to_default_interface;
 #[cfg(windows)]
 pub use sys::{bind_to_interface_index, interface_index_by_name};
 

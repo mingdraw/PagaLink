@@ -223,7 +223,7 @@ pub async fn connect_tcp_host_where(
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    #[cfg(any(target_os = "macos",target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let addrs = {
         let address = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
@@ -240,16 +240,6 @@ pub async fn connect_tcp_host_where(
             .await.map_err(io::Error::other)??
             .into_iter()
     };
-    #[cfg(windows)]
-    let addrs = if is_control(host, port) {
-        let host = host.to_owned();
-        tokio::task::spawn_blocking(move || windows::control_addresses(&host, port))
-            .await.map_err(io::Error::other)??
-    } else {
-        let address = format!("{host}:{port}");
-        tokio::task::spawn_blocking(move || pagalink_transport::egress::node_addresses(&address))
-            .await.map_err(io::Error::other)??
-    }.into_iter();
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let addrs = tokio::net::lookup_host((host, port)).await?;
     let mut last_err = None;
