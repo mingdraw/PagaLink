@@ -75,7 +75,7 @@ fn update_status_chip(status: &Task, c: Colors) -> Option<Div> {
     match status.phase {
         UpdatePhase::Checking => Some(state_chip("检查中", c.cyan, c)),
         UpdatePhase::Available if status.error => Some(state_chip("更新受阻", c.bad, c)),
-        UpdatePhase::Available => Some(state_chip("有可用更新", c.cyan, c)),
+        UpdatePhase::Available => Some(state_chip("发现新版本", c.blue, c)),
         UpdatePhase::Downloading(p) => Some(state_chip(format!("下载中 {p}%"), c.cyan, c)),
         UpdatePhase::Ready if status.error => Some(state_chip("安装受阻", c.warn, c)),
         UpdatePhase::Ready => Some(state_chip("待安装", c.good, c)),
@@ -283,12 +283,35 @@ impl Dashboard {
         let release = v.update.desktop.release.as_ref()?;
         Some(
             banner(c, c.tint, 6.)
-                .child(icon("refresh-cw", 15., c.cyan))
-                .child(row().flex_1().min_w_0().gap(px(8.)).child(title(
-                    format!("PagaLink {} 主程序可更新", release.tag),
-                    13.,
-                    c.ink,
-                )))
+                .child(icon("arrow-up-right", 15., c.blue))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(title("发现主程序新版本", 13., c.ink).flex_none())
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(4.))
+                                .px(px(7.))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(rgb(c.card))
+                                .border_1()
+                                .border_color(rgb(c.edge(c.blue)))
+                                .child(
+                                    text(env!("CARGO_PKG_VERSION"), 11.5, c.sub)
+                                        .font_family(mono_font()),
+                                )
+                                .child(text("→", 11.5, c.muted))
+                                .child(
+                                    text(release.tag.clone(), 11.5, c.blue)
+                                        .font_family(mono_font())
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        ),
+                )
                 .child(btn(
                     cx,
                     c,
@@ -333,12 +356,31 @@ impl Dashboard {
         if let Some(release) = &status.release {
             has_middle = true;
             let tag = release.key();
-            let version = release
+            let current_ver = if let Some(p) = release.plugin.as_ref() {
+                v.plugins
+                    .versions
+                    .get(p.id)
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|b| b.version.as_str())
+            } else {
+                Some(env!("CARGO_PKG_VERSION"))
+            };
+            let target_ver = release
                 .plugin
                 .as_ref()
                 .map_or_else(|| release.tag.clone(), |p| format!("v{}", p.version));
-            let mut meta_row = row().flex_1().min_w_0().gap(px(8.)).child(
-                title(version, 15., c.cyan)
+            let mut meta_row = row().flex_1().min_w_0().gap(px(6.));
+            if let Some(curr) = current_ver {
+                meta_row = meta_row
+                    .child(
+                        text(curr.to_owned(), 13., c.sub)
+                            .font_family(mono_font())
+                            .flex_none(),
+                    )
+                    .child(text("→", 13., c.muted).flex_none());
+            }
+            meta_row = meta_row.child(
+                title(target_ver, 15., c.blue)
                     .font_family(mono_font())
                     .flex_none(),
             );
@@ -678,8 +720,11 @@ impl Dashboard {
                         .flex_1()
                         .min_w_0()
                         .gap(px(8.))
-                        .child(title("启动时检查主程序更新", 13., c.ink).flex_none())
-                        .child(text("仅检查通知，不自动下载或安装", 12., c.muted).truncate()),
+                        .child(title("启动时检查更新", 13., c.ink).flex_none())
+                        .child(
+                            text("自动检查主程序与插件更新，不自动下载或安装", 12., c.muted)
+                                .truncate(),
+                        ),
                 )
                 .child(auto_btn)
         } else {
@@ -692,9 +737,9 @@ impl Dashboard {
                         .flex_1()
                         .min_w_0()
                         .gap_0()
-                        .child(title("启动时检查主程序更新", 15., c.ink))
+                        .child(title("启动时检查更新", 15., c.ink))
                         .child(subtitle(
-                            "每次启动时自动检查 GitHub 正式版，不自动下载或安装。",
+                            "每次启动时自动检查主程序与插件正式更新，不自动下载或安装。",
                             c,
                         )),
                 )

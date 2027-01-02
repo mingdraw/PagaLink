@@ -1602,6 +1602,13 @@ pub fn run() -> pagalink_contracts::Result<()> {
         );
         if smoke.is_none() {
             let _ = client.send(Action::Update(crate::update::Command::Startup));
+            let view = client.view();
+            if view.update.automatic
+                && view.capabilities.supports_plugin_upgrade
+                && !view.temporary
+            {
+                let _ = client.send(Action::ReadPluginVersions);
+            }
         }
         let updates = client.updates();
         cx.spawn(async move |cx| {

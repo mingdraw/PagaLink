@@ -4742,6 +4742,48 @@ fn topbar_nav_stays_centered_across_asymmetric_platform_chrome(cx: &mut TestAppC
         });
     }
 
+    for width in [1080., 1200.] {
+        let mut cfg = Settings::default();
+        crate::desktop::demo(&mut cfg);
+        mount(cx, width, 725., cfg, |w, client, _, cx| {
+            let mut inventory = PluginInventory {
+                read_at: Some(1_800_000_000),
+                ..Default::default()
+            };
+            inventory
+                .versions
+                .insert("atrust", Ok(plugin_build("0.2.9", VERSION)));
+            client.test_plugins(Arc::new(inventory));
+            let mut status = crate::update::preview_plugins(false);
+            status.desktop = crate::update::preview().desktop;
+            client.test_update(status);
+            w.render_frame(cx);
+            let bar = w.find("topbar").bounds();
+            let brand = w.find("brand-home").bounds();
+            let nav = w.find("topbar-nav").bounds();
+            let palette = w.find("open-palette").bounds();
+            assert!(
+                brand.right() < nav.left(),
+                "width {width} (updates): brand {:?} overlaps nav {:?}",
+                brand.right(),
+                nav.left()
+            );
+            assert!(
+                nav.right() < palette.left(),
+                "width {width} (updates): nav {:?} overlaps palette {:?}",
+                nav.right(),
+                palette.left()
+            );
+            let delta = (nav.center().x - bar.center().x).abs();
+            assert!(
+                delta <= px(1.),
+                "width {width} (updates): nav center {:?} != bar center {:?} (delta {delta:?})",
+                nav.center().x,
+                bar.center().x
+            );
+        });
+    }
+
     struct AsymmetricHost {
         left_w: f32,
         center_w: f32,

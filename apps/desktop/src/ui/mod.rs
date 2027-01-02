@@ -1371,6 +1371,12 @@ impl Dashboard {
             } else {
                 1040.
             };
+        let show_version_diff = viewport_w
+            >= if cfg!(target_os = "windows") || linux_csd {
+                1180.
+            } else {
+                1200.
+            };
         let kbd = if cfg!(target_os = "macos") {
             "⌘K"
         } else {
@@ -1379,7 +1385,7 @@ impl Dashboard {
         let brand_node = row().id("brand-home");
         #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
         let brand_node = gpui_kit::test::TestSupportExt::test_support(brand_node);
-        let (ver_label, ver_color, ver_dot, ver_aria) = match v.update.desktop.phase {
+        let ver_aria = match v.update.desktop.phase {
             crate::update::Phase::Available => {
                 let tag = v
                     .update
@@ -1387,43 +1393,26 @@ impl Dashboard {
                     .release
                     .as_ref()
                     .map_or("新版", |r| r.tag.as_str());
-                (
-                    tag.to_owned(),
-                    c.cyan,
-                    true,
-                    format!("发现新版本 {tag}，点击查看更新"),
+                format!(
+                    "当前版本 {}，发现新版本 {tag}，点击查看更新",
+                    env!("CARGO_PKG_VERSION")
                 )
             }
-            crate::update::Phase::Downloading(p) => (
-                format!("{p}%"),
-                c.cyan,
-                true,
-                format!("正在下载更新 {p}%，点击查看详情"),
-            ),
-            crate::update::Phase::Ready => (
-                "待安装".to_owned(),
-                c.good,
-                true,
-                "更新已就绪，点击重启并安装".to_owned(),
-            ),
-            crate::update::Phase::Checking => (
-                "检查中".to_owned(),
-                c.blue,
-                true,
-                "正在检查应用更新".to_owned(),
-            ),
-            crate::update::Phase::Installing | crate::update::Phase::Restarting => (
-                "安装中".to_owned(),
-                c.blue,
-                true,
-                "正在安装应用更新".to_owned(),
-            ),
-            crate::update::Phase::Idle => (
-                env!("CARGO_PKG_VERSION").to_owned(),
-                c.cyan,
-                false,
-                format!("当前版本 {}，点击检查更新", env!("CARGO_PKG_VERSION")),
-            ),
+            crate::update::Phase::Downloading(p) => {
+                format!("正在下载新版本更新 {p}%，点击查看详情")
+            }
+            crate::update::Phase::Ready => "更新已就绪，点击重启并安装".to_owned(),
+            crate::update::Phase::Checking => "正在检查应用更新".to_owned(),
+            crate::update::Phase::Installing | crate::update::Phase::Restarting => {
+                "正在安装应用更新".to_owned()
+            }
+            crate::update::Phase::Idle => {
+                format!("当前版本 {}，点击检查更新", env!("CARGO_PKG_VERSION"))
+            }
+        };
+        let ver_dot_color = match v.update.desktop.phase {
+            crate::update::Phase::Ready => c.good,
+            _ => c.blue,
         };
         let has_update_badge = matches!(
             v.update.desktop.phase,
@@ -1443,34 +1432,138 @@ impl Dashboard {
                 let version_node = row().id("version-badge");
                 #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
                 let version_node = gpui_kit::test::TestSupportExt::test_support(version_node);
-                r.child(
-                    version_node
-                        .flex_none()
-                        .gap(px(4.))
+                let version_node = version_node
+                    .flex_none()
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(ver_aria)
+                    .border_1()
+                    .on_mouse_down(MouseButton::Left, stop_titlebar_press)
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.open_update_dialog(w, cx);
+                    }));
+                let version_badge = match v.update.desktop.phase {
+                    crate::update::Phase::Available => {
+                        let tag = v
+                            .update
+                            .desktop
+                            .release
+                            .as_ref()
+                            .map_or("新版", |r| r.tag.as_str());
+                        if show_version_diff {
+                            version_node
+                                .gap(px(4.))
+                                .pl(px(7.))
+                                .pr(px(2.))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(rgb(c.tint))
+                                .border_color(rgb(c.edge(c.blue)))
+                                .hover(move |s| s.border_color(rgb(c.blue)))
+                                .child(
+                                    text(env!("CARGO_PKG_VERSION"), 10., c.sub)
+                                        .font_family(mono_font()),
+                                )
+                                .child(text("→", 10., c.muted))
+                                .child(
+                                    row()
+                                        .flex_none()
+                                        .gap(px(2.5))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgb(c.blue))
+                                        .shadow(c.glow_shadow(c.blue))
+                                        .child(icon("arrow-up-right", 10., theme::WHITE))
+                                        .child(
+                                            text(tag.to_owned(), 10., theme::WHITE)
+                                                .font_family(mono_font())
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                        } else {
+                            version_node
+                                .gap(px(3.))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(rgb(c.blue))
+                                .border_color(rgb(c.blue))
+                                .shadow(c.glow_shadow(c.blue))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BLUE_HOVER))
+                                        .border_color(rgb(theme::BLUE_HOVER))
+                                })
+                                .child(icon("arrow-up-right", 10.5, theme::WHITE))
+                                .child(
+                                    text(tag.to_owned(), 10.5, theme::WHITE)
+                                        .font_family(mono_font())
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                        }
+                    }
+                    crate::update::Phase::Downloading(p) => version_node
+                        .gap(px(3.5))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(c.tint))
+                        .border_color(rgb(c.edge(c.blue)))
+                        .hover(move |s| s.border_color(rgb(c.blue)))
+                        .child(icon("download", 10.5, c.blue))
+                        .child(
+                            text(format!("{p}%"), 10.5, c.blue)
+                                .font_family(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                    crate::update::Phase::Ready => version_node
+                        .gap(px(3.))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(c.good))
+                        .border_color(rgb(c.good))
+                        .shadow(c.glow_shadow(c.good))
+                        .hover(move |s| s.border_color(rgb(c.good)))
+                        .child(icon("refresh-cw", 10.5, theme::WHITE))
+                        .child(
+                            text("待安装", 10.5, theme::WHITE).font_weight(FontWeight::SEMIBOLD),
+                        ),
+                    crate::update::Phase::Checking => version_node
+                        .gap(px(3.5))
+                        .px(px(6.5))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(c.tint))
+                        .border_color(rgb(c.edge(c.blue)))
+                        .hover(move |s| s.border_color(rgb(c.blue)))
+                        .child(icon("refresh-cw", 10.5, c.blue))
+                        .child(text("检查中", 10., c.blue).font_weight(FontWeight::MEDIUM)),
+                    crate::update::Phase::Installing | crate::update::Phase::Restarting => {
+                        version_node
+                            .gap(px(3.5))
+                            .px(px(6.5))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(rgb(c.tint))
+                            .border_color(rgb(c.edge(c.blue)))
+                            .hover(move |s| s.border_color(rgb(c.blue)))
+                            .child(icon("refresh-cw", 10.5, c.blue))
+                            .child(text("安装中", 10., c.blue).font_weight(FontWeight::MEDIUM))
+                    }
+                    crate::update::Phase::Idle => version_node
                         .px(px(5.5))
                         .py(px(1.5))
-                        .rounded(px(4.5))
-                        .border_1()
-                        .border_color(if ver_dot {
-                            rgb(c.edge(ver_color))
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .bg(rgb(c.soft(ver_color)))
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .aria_label(ver_aria)
-                        .hover(move |s| s.border_color(rgb(ver_color)))
-                        .on_mouse_down(MouseButton::Left, stop_titlebar_press)
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            cx.stop_propagation();
-                            s.open_update_dialog(w, cx);
-                        }))
-                        .when(ver_dot, |vrow| {
-                            vrow.child(div().size(px(5.)).rounded_full().bg(rgb(ver_color)))
-                        })
-                        .child(text(ver_label, 10., ver_color).font_family(mono_font())),
-                )
+                        .rounded(px(5.))
+                        .bg(rgb(c.surface_alt))
+                        .border_color(rgb(c.line))
+                        .hover(move |s| s.border_color(rgb(c.border_glow)).bg(rgb(c.elevated)))
+                        .child(
+                            text(env!("CARGO_PKG_VERSION"), 10., c.sub).font_family(mono_font()),
+                        ),
+                };
+                r.child(version_badge)
             })
             .on_click(cx.listener(|s, _, w, cx| {
                 s.go(Page::Home, w, cx);
@@ -1548,6 +1641,128 @@ impl Dashboard {
                 cx.notify();
             }));
 
+        let plugins_active = self.page == Page::Plugins;
+        let plugin_updates = plugins::available_update_count(v);
+        let plugin_phase = v.update.plugin.as_ref().map(|p| p.phase);
+        let (plugins_aria, plugins_icon_color, plugins_badge): (String, u32, Option<AnyElement>) =
+            match plugin_phase {
+                Some(crate::update::Phase::Ready) => (
+                    "插件管理，插件更新待安装".to_owned(),
+                    if plugins_active { c.cyan } else { c.sub },
+                    Some(
+                        row()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(c.edge(c.good)))
+                            .bg(rgb(c.soft(c.good)))
+                            .child(if compact {
+                                icon("check", 10.5, c.good).into_any_element()
+                            } else {
+                                text("待装", 10.5, c.good).into_any_element()
+                            })
+                            .into_any_element(),
+                    ),
+                ),
+                Some(crate::update::Phase::Downloading(p)) => (
+                    format!("插件管理，插件更新下载中 {p}%"),
+                    if plugins_active { c.cyan } else { c.sub },
+                    Some(
+                        text(format!("{p}%"), 10.5, c.blue)
+                            .font_family(mono_font())
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(c.edge(c.blue)))
+                            .bg(rgb(c.soft(c.blue)))
+                            .into_any_element(),
+                    ),
+                ),
+                Some(crate::update::Phase::Installing | crate::update::Phase::Restarting) => (
+                    "插件管理，正在安装插件更新".to_owned(),
+                    if plugins_active { c.cyan } else { c.sub },
+                    Some(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(c.blue))
+                            .into_any_element(),
+                    ),
+                ),
+                _ if plugin_updates > 0 => (
+                    format!("插件管理，有 {plugin_updates} 个插件可更新"),
+                    if plugins_active { c.cyan } else { c.sub },
+                    Some(
+                        text(plugin_updates.to_string(), 10.5, c.blue)
+                            .font_family(mono_font())
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(c.edge(c.blue)))
+                            .bg(rgb(c.soft(c.blue)))
+                            .into_any_element(),
+                    ),
+                ),
+                _ => (
+                    "插件管理".to_owned(),
+                    if plugins_active { c.cyan } else { c.sub },
+                    None,
+                ),
+            };
+        let plugins_node = row().id("blocks");
+        #[cfg(any(test, all(feature = "visual-check", debug_assertions)))]
+        let plugins_node = gpui_kit::test::TestSupportExt::test_support(plugins_node);
+        let plugins_tab = plugins_node
+            .role(Role::Button)
+            .aria_label(plugins_aria)
+            .cursor_pointer()
+            .flex_none()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if plugins_active {
+                rgb(c.border_glow)
+            } else {
+                rgba(0x00000000)
+            })
+            .bg(if plugins_active {
+                rgb(c.elevated)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |s| {
+                s.bg(rgb(if plugins_active {
+                    c.elevated
+                } else {
+                    c.surface_alt
+                }))
+            })
+            .child(icon("blocks", 14., plugins_icon_color))
+            .child(
+                text(
+                    if compact { "插件" } else { "插件管理" },
+                    12.5,
+                    if plugins_active { c.ink } else { c.sub },
+                )
+                .font_weight(if plugins_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                }),
+            )
+            .when_some(plugins_badge, |r, badge| r.child(badge))
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.go(Page::Plugins, w, cx);
+                cx.notify();
+            }));
+
         let nav_tab = |cx: &mut Ui, id: &'static str, name, label: &'static str, page, active| {
             btn(
                 cx,
@@ -1598,16 +1813,7 @@ impl Dashboard {
             ))
             .when(
                 self.client.view().capabilities.supports_plugin_upgrade,
-                |tabs| {
-                    tabs.child(nav_tab(
-                        cx,
-                        "blocks",
-                        "blocks",
-                        if compact { "插件" } else { "插件管理" },
-                        Page::Plugins,
-                        self.page == Page::Plugins,
-                    ))
-                },
+                |tabs| tabs.child(plugins_tab),
             )
             .child(
                 div()
@@ -1625,11 +1831,13 @@ impl Dashboard {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(6.))
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(7.))
                                 .rounded_full()
-                                .bg(rgb(ver_color)),
+                                .border_1()
+                                .border_color(rgb(c.base))
+                                .bg(rgb(ver_dot_color)),
                         )
                     }),
             );

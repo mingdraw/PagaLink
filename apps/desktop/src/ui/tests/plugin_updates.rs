@@ -31,6 +31,12 @@ fn plugin_updates_require_a_newer_local_match_and_explicit_selection(cx: &mut Te
                 .unwrap()
                 .contains("可更新至 0.3.1")
         );
+        assert!(
+            w.find("blocks")
+                .label()
+                .unwrap()
+                .contains("有 1 个插件可更新")
+        );
         w.click("update-plugin-atrust", cx);
         assert!(
             matches!(rx.try_recv(), Ok(Action::Update(Command::SelectPlugin(p))) if p.id == "atrust" && p.version == "0.3.1")
@@ -49,9 +55,14 @@ fn plugin_updates_require_a_newer_local_match_and_explicit_selection(cx: &mut Te
         assert!(
             matches!(rx.try_recv(), Ok(Action::Update(Command::Download(tag))) if tag == "plugin-atrust-v0.3.1")
         );
+        selected.plugin.as_mut().unwrap().phase = UpdatePhase::Downloading(45);
+        client.test_update(selected.clone());
+        w.render_frame(cx);
+        assert!(w.find("blocks").label().unwrap().contains("下载中 45%"));
         selected.plugin.as_mut().unwrap().phase = UpdatePhase::Ready;
         client.test_update(selected);
         w.render_frame(cx);
+        assert!(w.find("blocks").label().unwrap().contains("待安装"));
         w.click("install-update", cx);
         assert!(
             matches!(rx.try_recv(), Ok(Action::Update(Command::Install(tag))) if tag == "plugin-atrust-v0.3.1")
@@ -65,6 +76,7 @@ fn plugin_updates_require_a_newer_local_match_and_explicit_selection(cx: &mut Te
             client.test_plugins(Arc::new(inventory.clone()));
             w.render_frame(cx);
             assert!(w.try_find("update-plugin-atrust").is_none());
+            assert_eq!(w.find("blocks").label().unwrap(), "插件管理");
         }
     });
 }
@@ -79,7 +91,11 @@ fn plugin_install_stays_on_the_plugins_page_while_desktop_checks_are_available(
         status.desktop = crate::update::preview().desktop;
         client.test_update(status);
         w.render_frame(cx);
-        assert!(w.find("version-badge").label().unwrap().contains("v0.1.1"));
+        let badge = w.find("version-badge");
+        let ver_label = badge.label().unwrap();
+        assert!(ver_label.contains(env!("CARGO_PKG_VERSION")));
+        assert!(ver_label.contains("v0.1.1"));
+        assert!(w.find("blocks").label().unwrap().contains("待安装"));
         w.click("version-badge", cx);
         assert!(w.try_find("install-update").is_none());
         assert!(w.try_find("download-update").is_none());

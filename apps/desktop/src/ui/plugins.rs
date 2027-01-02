@@ -32,6 +32,13 @@ fn offer<'a>(v: &'a View, id: &str) -> Option<&'a PluginOffer> {
         .find(|o| o.id == id && Version::parse(&o.version).is_ok_and(|version| version > installed))
 }
 
+pub(super) fn available_update_count(v: &View) -> usize {
+    Protocol::SUPPORTED
+        .iter()
+        .filter(|protocol| offer(v, protocol.plugin().id).is_some())
+        .count()
+}
+
 fn selectable(v: &View) -> bool {
     !v.plugins.reading
         && !v.update.plugins.checking
@@ -79,7 +86,7 @@ fn plugin_row(v: &View, protocol: Protocol, c: Colors, cx: &mut Ui) -> impl Into
                 format!("update-plugin-{id}"),
                 "download",
                 format!("更新 {}", next.version),
-                Style::Link,
+                Style::On,
                 move |s, w, cx| {
                     if let Err(error) = s
                         .client
@@ -178,7 +185,15 @@ impl Dashboard {
         } else if inventory.read_at.is_none() {
             format!("共 {total} 个 VPN 插件")
         } else {
-            format!("共 {total} 个 VPN 插件，{} 个可用", inventory.available())
+            let updates = available_update_count(v);
+            if updates > 0 {
+                format!(
+                    "共 {total} 个 VPN 插件，{} 个可用  ·  {updates} 个可更新",
+                    inventory.available()
+                )
+            } else {
+                format!("共 {total} 个 VPN 插件，{} 个可用", inventory.available())
+            }
         };
         let heading = row()
             .justify_between()

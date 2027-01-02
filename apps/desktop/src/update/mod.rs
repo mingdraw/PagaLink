@@ -115,6 +115,7 @@ pub struct Controller {
     catalog: api::PluginUpdates,
     startup_checked: bool,
     automatic_check: bool,
+    automatic_plugins: bool,
     checks: JoinSet<Result<Check>>,
     jobs: JoinSet<Result<Event>>,
     plugin_jobs: JoinSet<PluginCatalog>,
@@ -134,6 +135,7 @@ impl Controller {
             catalog: api::PluginUpdates::default(),
             startup_checked: false,
             automatic_check: false,
+            automatic_plugins: false,
             checks: JoinSet::new(),
             jobs: JoinSet::new(),
             plugin_jobs: JoinSet::new(),
@@ -195,10 +197,16 @@ impl Driver for Controller {
                         self.checks = JoinSet::new();
                         self.desktop.phase(Phase::Idle, "");
                     }
+                    if self.automatic_plugins && self.catalog.checking {
+                        self.plugin_jobs = JoinSet::new();
+                        self.catalog.checking = false;
+                        self.automatic_plugins = false;
+                    }
                 }
             }
             Command::Dismiss => self.prompt = false,
             Command::CheckPlugins if !self.catalog.checking => {
+                self.automatic_plugins = false;
                 self.catalog = api::PluginUpdates {
                     checking: true,
                     ..Default::default()
@@ -231,6 +239,14 @@ impl Driver for Controller {
                     && (std::mem::replace(&mut self.startup_checked, true) || !self.automatic)
                 {
                     return;
+                }
+                if startup && !self.catalog.checking {
+                    self.automatic_plugins = true;
+                    self.catalog = api::PluginUpdates {
+                        checking: true,
+                        ..Default::default()
+                    };
+                    self.plugin_jobs.spawn(release::check_plugins());
                 }
                 if !matches!(self.desktop.view.phase, Phase::Idle | Phase::Available) {
                     return;
@@ -337,10 +353,11 @@ impl Driver for Controller {
                 self.failed(message);
             }
             Ok(Event::Plugins(catalog)) => {
+                let silent_error = std::mem::take(&mut self.automatic_plugins);
                 self.catalog = api::PluginUpdates {
                     checking: false,
                     checked: catalog.error.is_none(),
-                    error: catalog.error,
+                    error: if silent_error { None } else { catalog.error },
                     offers: catalog.releases.iter().filter_map(Release::offer).collect(),
                 };
                 self.plugins = catalog.releases;
@@ -560,9 +577,13 @@ mod tests {
     async fn disabling_in_flight_startup_and_cancelling_download_discard_results() {
         let mut updater = Controller::new(true);
         updater.handle(Command::Startup, true);
+        assert_eq!(updater.plugin_jobs.len(), 1);
+        assert!(updater.catalog.checking);
         updater.handle(Command::Automatic(false), true);
         assert_eq!(updater.desktop.view.phase, Phase::Idle);
         assert!(updater.checks.is_empty());
+        assert!(updater.plugin_jobs.is_empty());
+        assert!(!updater.catalog.checking);
         updater.finish(
             Ok(Event::Checked(Ok(Check::Available(release::preview())))),
             true,
@@ -577,6 +598,38 @@ mod tests {
         assert!(updater.jobs.is_empty());
         assert_eq!(updater.desktop.view.phase, Phase::Available);
         assert!(updater.desktop.view.progress.is_none());
+    }
+    #[tokio::test]
+    async fn startup_plugin_check_hides_silent_error_but_manual_check_reports_it() {
+        let mut updater = Controller::new(true);
+        updater.handle(Command::Startup, true);
+        assert_eq!(updater.plugin_jobs.len(), 1);
+        updater.plugin_jobs = JoinSet::new();
+        updater.finish(
+            Ok(Event::Plugins(PluginCatalog {
+                releases: vec![],
+                error: Some("检查插件更新失败"),
+            })),
+            true,
+        );
+        assert!(!updater.catalog.checked);
+        assert!(updater.catalog.error.is_none());
+
+        updater.handle(Command::CheckPlugins, true);
+        assert_eq!(updater.plugin_jobs.len(), 1);
+        updater.handle(Command::Automatic(false), true);
+        assert_eq!(updater.plugin_jobs.len(), 1);
+        assert!(updater.catalog.checking);
+        updater.plugin_jobs = JoinSet::new();
+        updater.finish(
+            Ok(Event::Plugins(PluginCatalog {
+                releases: vec![],
+                error: Some("检查插件更新失败"),
+            })),
+            true,
+        );
+        assert!(!updater.catalog.checked);
+        assert_eq!(updater.catalog.error, Some("检查插件更新失败"));
     }
     #[test]
     fn displayed_size_tracks_incremental_progress_and_full_retry() {
