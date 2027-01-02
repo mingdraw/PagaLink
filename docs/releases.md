@@ -17,12 +17,12 @@ v0.2.1 及更早版本仍使用原有的整套更新流程。升级到 v0.2.2 �
 
 | 平台 | 正式版附件示例 | 安装包内的目录名 |
 | --- | --- | --- |
-| Linux x86-64 | `pagalink_v0.2.2_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
-| Linux ARM64 | `pagalink_v0.2.2_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
-| macOS Intel | `pagalink_v0.2.2_macos_amd64.dmg` | `PagaLink.app` |
-| macOS Apple 芯片 | `pagalink_v0.2.2_macos_arm64.dmg` | `PagaLink.app` |
-| Windows x64 | `pagalink_v0.2.2_windows_amd64.zip` | `PagaLink-Windows-x64` |
-| Windows ARM64 | `pagalink_v0.2.2_windows_arm64.zip` | `PagaLink-Windows-arm64` |
+| Linux x86-64 | `pagalink_v0.2.3_linux_amd64.tar.gz` | `PagaLink-Linux-amd64` |
+| Linux ARM64 | `pagalink_v0.2.3_linux_arm64.tar.gz` | `PagaLink-Linux-arm64` |
+| macOS Intel | `pagalink_v0.2.3_macos_amd64.dmg` | `PagaLink.app` |
+| macOS Apple 芯片 | `pagalink_v0.2.3_macos_arm64.dmg` | `PagaLink.app` |
+| Windows x64 | `pagalink_v0.2.3_windows_amd64.zip` | `PagaLink-Windows-x64` |
+| Windows ARM64 | `pagalink_v0.2.3_windows_arm64.zip` | `PagaLink-Windows-arm64` |
 
 Windows 新版更新器允许自定义安装文件夹名，例如 `D:\工具\我的 VPN\PagaLink.exe`。保留主程序文件名和内部目录结构。安装、重启和失败回滚都使用当前文件夹名。移动或改名后，已安装的虚拟网卡服务可能要求在「连接概览」重新授权新路径。macOS 和 Linux 仍需保留表中的原始目录名。
 
@@ -121,7 +121,7 @@ git log --oneline --no-merges --fixed-strings --grep='chore(release): prepare '
 传入与当前源码版本一致的标签，可预览 GitHub 发布正文。
 
 ```sh
-python3 scripts/release_notes.py v0.2.2
+python3 scripts/release_notes.py v0.2.3
 ```
 
 [生成脚本](../scripts/release_notes.py)选择当前提交可达、版本低于目标且与本次同类型的最高稳定标签。主程序忽略插件标签，插件按标识独立计算，只读取对应适配器、会话和相关共享库的变更。首次发布从已有历史开始。独立插件从对应主程序基线或该基线之后的同插件标签开始。
@@ -145,7 +145,7 @@ python3 scripts/release_notes.py v0.2.2
 
 ## 单独发布一个插件
 
-先选定已正式发布、支持单插件更新的主程序版本。以 aTrust 为例，在对应维护分支上更新 `adapters/atrust/Cargo.toml` 和锁文件，保留主程序版本号。假设新插件版本为 0.1.17，用 `python3 scripts/release_notes.py plugin-atrust-v0.1.17` 预览，经核对后推送同名 Git 标签。插件版本必须高于底包中该插件的实际版本。
+先选定已正式发布、支持单插件更新的主程序版本。在对应维护分支上更新 `adapters/<id>/Cargo.toml` 和锁文件，保留主程序版本号。插件版本必须高于底包中该插件的实际版本。以配套 v0.2.2 的 aTrust 0.1.17 为例，用 `python3 scripts/release_notes.py plugin-atrust-v0.1.17` 预览，经核对后推送同名 Git 标签。v0.2.3 已包含这一版插件，后续发布请使用更高版本和新标签。
 
 六个平台并行取得并校验正式版底包，只构建目标插件。工作流在临时副本中替换该插件、合并依赖与许可，回读待上传的实际分段，用原主程序验证所有生产插件。目标必须为 0.1.17，其余插件版本保持不变。以 Apple 芯片为例，附件为 `pagalink_vX.Y.Z_atrust_v0.1.17_macos_arm64.plugin.json` 和同名前缀的 `.plugin.parts`，其中 `X.Y.Z` 是匹配的主程序版本。分段只包含目标程序、对应第三方声明，以及按该插件筛选的 `dependencies.tsv` 和 `licenses.zip`。插件发为预发布，关闭 Latest。发布页的 Source code 对应插件标签，发布说明另附原主程序标签的源码链接。
 

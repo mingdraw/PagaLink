@@ -76,13 +76,13 @@
 
 Windows 新版更新器会保留自定义安装文件夹名。请保留 `PagaLink.exe` 和随包文件，确保上级目录可写。[v0.2.1 及更早版本的更新器仍要求原目录名](docs/releases.md#使用者如何更新)，目录已改名时可恢复原名或手动升级一次。
 
-**[PagaLink v0.2.2](https://github.com/mingdraw/PagaLink/releases/tag/v0.2.2)** 提供以下原生安装包，用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/checksums.txt) 核对 SHA-256，源码压缩包可下载 [v0.2.2 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.2.2.zip)。
+**[PagaLink v0.2.3](https://github.com/mingdraw/PagaLink/releases/tag/v0.2.3)** 提供以下原生安装包，用 [checksums.txt](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/checksums.txt) 核对 SHA-256，源码压缩包可下载 [v0.2.3 源码](https://github.com/mingdraw/PagaLink/archive/refs/tags/v0.2.3.zip)。
 
 | 平台 | Intel / AMD 64 位 | ARM 64 位 | 使用方法 |
 | --- | --- | --- | --- |
-| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
-| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_macos_arm64.dmg) | 打开 DMG，拖入「应用程序」 |
-| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.2/pagalink_v0.2.2_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
+| Linux | [amd64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_linux_amd64.tar.gz) | [arm64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_linux_arm64.tar.gz) | 解压 tar.gz，进入目录执行 `./PagaLink` |
+| macOS | [Intel](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_macos_amd64.dmg) | [Apple 芯片](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_macos_arm64.dmg) | 打开 DMG，拖入「应用程序」 |
+| Windows | [x64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_windows_amd64.zip) | [ARM64](https://github.com/mingdraw/PagaLink/releases/download/v0.2.3/pagalink_v0.2.3_windows_arm64.zip) | 完整解压 ZIP，运行 `PagaLink.exe` |
 
 Linux 版在 Ubuntu 22.04 构建，需带图形驱动的 X11 / Wayland 桌面、D-Bus、XKB 和中文字体。保存凭据需启用 Secret Service（如 GNOME Keyring）。macOS 试用包使用临时签名（未经公证）。Windows 便携包默认没有 Authenticode 发布者签名，授权时系统可能显示「未知发布者」。
 
