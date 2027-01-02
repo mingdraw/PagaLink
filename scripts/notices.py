@@ -178,12 +178,21 @@ def collect(dst, host=None, plugin=None):
     print(f"{len(rows) - 1} dependency records for {host}")
 
 
-def update_notices(dst, plugin):
+def notice_reference(name, plugin=None, baseline=None):
+    """Unchanged plugins keep the notices shipped with their verified desktop."""
+    if plugin is not None and baseline is not None and any(
+            owner != plugin and name.startswith(prefix) for owner, prefix in VENDOR_NOTICES.items()):
+        return baseline / name
+    return ROOT / name
+
+
+def update_notices(dst, plugin, *, baseline=None):
     """Keep the exact dependency inventory of every unchanged executable."""
     base = read_dependencies(dst)
     unchanged = tuple(prefix for owner, prefix in VENDOR_NOTICES.items() if owner != plugin)
     for name in NOTICES:
-        if name.startswith(unchanged) and (dst / name).read_bytes() != (ROOT / name).read_bytes():
+        if name.startswith(unchanged) and (dst / name).read_bytes() != notice_reference(
+                name, plugin, baseline).read_bytes():
             raise ValueError(f"unrelated vendor notice changed: {name}, use a matching checkout")
     with tempfile.TemporaryDirectory() as tmp:
         new = Path(tmp)

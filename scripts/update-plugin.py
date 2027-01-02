@@ -25,7 +25,7 @@ def verify_update(base, updated, plugin):
         raise ValueError("component inventory differs from base and selected plugin")
 
 
-def update(plugin, base, output):
+def update(plugin, base, output, *, release_base=False):
     target = native()
     mac = target.mac
     name = target.root
@@ -50,8 +50,9 @@ def update(plugin, base, output):
         validate_stage(app, target)
         contents = app / "Contents" if mac else app
         stage(plugin, release, contents / "MacOS" if mac else app)
-        update_notices(contents / "Resources", plugin)
         original = source / "Contents" if mac else source
+        baseline = original / "Resources" if release_base else None
+        update_notices(contents / "Resources", plugin, baseline=baseline)
         verify_update(original / "Resources", contents / "Resources", plugin)
         if mac:
             subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime",
@@ -59,7 +60,8 @@ def update(plugin, base, output):
         # Exercise the original desktop's actual handshake with the new plugin,
         # including the wire version. Never publish a partial update.
         subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only",
-                        "--stage-dir", pending], cwd=ROOT, check=True)
+                        "--stage-dir", pending,
+                        *(["--plugin-base", plugin, base] if release_base else [])], cwd=ROOT, check=True)
         output.mkdir()
         app.rename(output / name)
     print(output / name)
@@ -70,5 +72,7 @@ if __name__ == "__main__":
     parser.add_argument("plugin", choices=sorted(PLUGINS.keys() - {"demo"}))
     parser.add_argument("--from-dir", required=True, type=Path, help="trusted local staging folder")
     parser.add_argument("--out-dir", required=True, type=Path, help="new, unused staging folder")
+    parser.add_argument("--release-base", action="store_true",
+                        help="compare other vendors' notices with the verified release from fetch-base")
     args = parser.parse_args()
-    update(args.plugin, args.from_dir.absolute(), args.out_dir.absolute())
+    update(args.plugin, args.from_dir.absolute(), args.out_dir.absolute(), release_base=args.release_base)

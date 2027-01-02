@@ -16,7 +16,7 @@ from archives import NETWORK_PROOF, NOTICES, RESOURCES, dependency_manifest, rea
 from build_paths import spellings
 from bundles import pack as pack_bundle, unpack_base
 from targets import desktop_tag, native
-from notices import TAILSCALE_PATCHES, shipping_packages
+from notices import TAILSCALE_PATCHES, notice_reference, shipping_packages
 from plugins import PLUGINS
 import mihomo
 
@@ -49,11 +49,12 @@ def inventory(z):
     return names
 
 
-def verify_notices(resources, component_build=False):
+def verify_notices(resources, component_build=False, *, plugin=None, baseline=None):
     for name in RESOURCES:
         require((resources / name).read_bytes() == (ROOT / name).read_bytes(), f"outdated resource {name}")
     for name in NOTICES:
-        require((resources / name).read_bytes() == (ROOT / name).read_bytes(), f"outdated notice {name}")
+        expected = notice_reference(name, plugin, baseline)
+        require((resources / name).read_bytes() == expected.read_bytes(), f"outdated notice {name}")
     rows = read_dependencies(resources)
     with zipfile.ZipFile(resources / "licenses.zip") as z:
         # PACKAGE.txt is generated provenance for supplemental licenses.
@@ -143,7 +144,7 @@ def check_binary_paths(path):
                         f"{path.name}: {kind} found in binary ({encoding})")
 
 
-def verify_app(pack=False, bundle_only=False, dist=DIST):
+def verify_app(pack=False, bundle_only=False, dist=DIST, plugin_base=None):
     target = native()
     mac = target.mac
     root = dist / target.root
@@ -161,7 +162,15 @@ def verify_app(pack=False, bundle_only=False, dist=DIST):
                 "unexpected app identity")
         require("v" + info["CFBundleShortVersionString"] == desktop_tag(), "unexpected app version")
         require((base / "Resources" / "PagaLink.icns").stat().st_size > 0, "missing icon")
-    verify_notices(base / "Resources", component_build=dist != DIST)
+    plugin = baseline = None
+    if plugin_base:
+        plugin, folder = plugin_base
+        original = Path(folder).resolve() / target.root
+        require(plugin in PLUGINS.keys() - {"demo"} and original != root.resolve(),
+                "expected an independent plugin and a separate desktop baseline")
+        validate_stage(original, target)
+        baseline = (original / "Contents" if mac else original) / "Resources"
+    verify_notices(base / "Resources", component_build=dist != DIST, plugin=plugin, baseline=baseline)
     if target.os == "linux" and dist == DIST:
         from archives import LINUX_SERVICE
         for name in LINUX_SERVICE:
@@ -244,10 +253,14 @@ def main():
     parser.add_argument("--app-only", action="store_true")
     parser.add_argument("--source-only", action="store_true")
     parser.add_argument("--stage-dir", type=Path, help="verify a separate local component build")
+    parser.add_argument("--plugin-base", nargs=2, metavar=("PLUGIN", "DIR"),
+                        help="compare unchanged vendor notices to a verified desktop release")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--pack", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="launch the verified desktop with a temporary profile")
     args = parser.parse_args()
+    if args.plugin_base and (not args.stage_dir or args.pack):
+        parser.error("--plugin-base requires a staged plugin update")
     if args.source_only:
         if args.app_only or args.stage_dir or args.pack or args.preflight or args.smoke:
             parser.error("--source-only cannot be combined with app checks")
@@ -261,7 +274,7 @@ def main():
         validate_stage(DIST / target.root, target, complete=False)
         return
     files = [verify_app(args.pack, bundle_only=args.app_only and not args.pack,
-                        dist=args.stage_dir.absolute() if args.stage_dir else DIST)]
+                        dist=args.stage_dir.absolute() if args.stage_dir else DIST, plugin_base=args.plugin_base)]
     if args.smoke:
         target = native()
         with tempfile.TemporaryDirectory(prefix="PagaLink test ") as tmp:

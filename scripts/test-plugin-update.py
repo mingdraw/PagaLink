@@ -75,6 +75,30 @@ class PluginUpdate(unittest.TestCase):
                 notices.update_notices(self.base, "atrust")
         self.assertEqual(path.read_bytes(), b"another release")
 
+    def test_release_preserves_other_vendors_and_checks_their_original_bytes(self):
+        name = "third_party/tailscale-rs/PAGALINK.md"
+        original = self.base / "verified"
+        for folder in (self.base, original):
+            path = folder / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"original desktop notice")
+
+        def collect(folder, plugin):
+            inventory(folder, [("new", "2", plugin)])
+            (folder / name).parent.mkdir(parents=True)
+            (folder / name).write_bytes((notices.ROOT / name).read_bytes())
+
+        with patch.object(notices, "NOTICES", (name,)), patch.object(notices, "collect", collect):
+            notices.update_notices(self.base, "atrust", baseline=original)
+            self.assertEqual((self.base / name).read_bytes(), (original / name).read_bytes())
+            (self.base / name).write_bytes(b"unexpected change")
+            with self.assertRaisesRegex(ValueError, "unrelated vendor notice"):
+                notices.update_notices(self.base, "atrust", baseline=original)
+            notices.update_notices(self.base, "tailscale", baseline=original)
+            self.assertEqual((self.base / name).read_bytes(), (notices.ROOT / name).read_bytes())
+            self.assertEqual((original / name).read_bytes(), b"original desktop notice")
+        self.assertEqual(notices.notice_reference("LICENSE", "atrust", original), notices.ROOT / "LICENSE")
+
     def test_each_new_plugin_is_checked_against_the_unchanged_base_and_its_own_graph(self):
         script = str(Path(__file__).with_name("update-plugin.py"))
         updated = self.base / "updated"

@@ -82,7 +82,7 @@ def build_plugin(spec, base, out):
     if numbers(versions[spec.plugin]) >= numbers(spec.version):
         raise ValueError("the selected plugin must be newer than the desktop baseline")
     subprocess.run([sys.executable, "scripts/update-plugin.py", spec.plugin, "--from-dir", base,
-                    "--out-dir", out], cwd=ROOT, check=True)
+                    "--out-dir", out, "--release-base"], cwd=ROOT, check=True)
     versions[spec.plugin] = spec.version
     if probe(out, spec.base) != versions:
         raise ValueError("target plugin version or unrelated plugin changed")
@@ -119,7 +119,8 @@ def build_plugin(spec, base, out):
                 extracted.replace(src)
             else:
                 extracted.unlink()
-    subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only", "--stage-dir", out],
+    subprocess.run([sys.executable, "scripts/verify-package.py", "--app-only", "--stage-dir", out,
+                    "--plugin-base", key, base],
                    cwd=ROOT, check=True)
     if probe(out, spec.base) != versions:
         raise ValueError("packaged plugin failed its original desktop handshake")
