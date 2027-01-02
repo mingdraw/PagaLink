@@ -109,6 +109,8 @@ aTrust 的[可选 TCP 诊断](../crates/contracts/src/wire/atrust_tcp.rs)在 0.1
 
 **首次使用 Clash(Mihomo) 需要完整更换应用。** 旧主程序未注册该类型，不能直接放入新插件。旧订阅需要数据库版本 10。迁移旧手动路由、保存预选策略、IP 绑定或 IPv6 映射需要版本 12。保存可离线编辑的分流列表需要版本 13。策略组绑定和超出旧显示上限的列表需要版本 14。构建 74 需要支持 IPC 30 的 Mihomo 插件，保存可连接的节点缓存需要版本 15。插件可独立升级，旧主程序无法读取超出支持范围的数据库，回退前需备好对应版本的配置。构建 37 或更早版本的 IPC 19 不在支持范围内。
 
+v0.2.2 可分别更新 aTrust 0.1.17、EasyConnect 0.1.4、FortiClient 0.1.6、AnyConnect 0.1.5、Tailscale 0.1.6、PagaGateway 0.1.7 和 Clash(Mihomo) 0.2.1。这批插件沿用 IPC 34，修复 Windows 开启虚拟网卡后网关或节点域名解析可能超时的问题。请在「插件管理」更新实际使用的插件。
+
 构建 42 的 aTrust 和 PagaGateway 插件升级到 0.1.3。FortiClient 和 Tailscale 保持 0.1.3，EasyConnect 和 AnyConnect 保持 0.1.2。六个插件仍支持 IPC 20 和 21。Tailscale 的外层连接、TLS、中继和探测使用[仓库内的固定版本](../third_party/tailscale-rs/PAGALINK.md)。单独调整协议实现时应以插件管理页读取的本机版本及会话实际版本为准。
 
 源码适配器的 `Tunnel::resources` 返回 [`Grants`](../crates/contracts/src/grants.rs)。已有的 `Vec<Resource>` 可用 `.into()` 转换。需要修改规则时使用 `edit()`，写入不会改变已发布的快照。拨号返回 `Tcp::new`。需要后台转发的适配器用 `with_driver` 绑定任务，在断开、撤权或结束探测时取消。
@@ -154,9 +156,9 @@ Windows 或 Linux 上可使用 `python scripts/update-plugin.py easyconnect --fr
 cargo tree --locked -p pagalink-session --no-default-features --features easyconnect --edges normal,build
 ```
 
-[更新脚本](../scripts/update-plugin.py)在临时目录复制底包，只替换所选插件，按 `dependencies.tsv` 的 `components` 列合并该插件的依赖与许可文件。只要另一个组件仍使用旧版依赖，旧版的声明和许可文件就会保留。使用与底包匹配的源码分支，仅迭代目标组件，保留对应的派生库修改记录。若其他厂商的声明已变更，脚本会停止。缺少组件归属列的旧包需要先完整升级一次。
+[更新脚本](../scripts/update-plugin.py)在临时目录复制底包，只替换所选插件，按 `dependencies.tsv` 的 `components` 列合并该插件的依赖与许可文件。只要另一个组件仍使用旧版依赖，旧版的声明和许可文件就会保留。本地单独构建时，其他厂商的声明须与源码一致。发布流水线先核验正式底包的 SHA-256，再将未更新插件的厂商声明与底包逐字节比对。目标插件的声明仍与本次源码核对。缺少组件归属列的旧包需要先完整升级一次。
 
-完整构建时核对各组件的锁定依赖图。单独更新时以底包中未更新的组件与本次新编译插件的依赖图为准，缺项、多项或归属错误都会停止。macOS 脚本仅支持本地临时签名包，会重新签名并验证整个副本。原桌面程序通过 `--check-plugins` 验证七个生产插件后才输出。底包的主程序构建号不变，可在「插件管理」核对插件版本。
+完整构建时核对各组件的锁定依赖图。单独更新时以底包中未更新的组件与本次新编译插件的依赖图为准，缺项、多项或归属错误都会停止。macOS 脚本仅支持本地临时签名包，会重新签名并验证整个副本。原桌面程序通过 `--check-update` 验证七个生产插件后才输出。底包的主程序构建号不变，可在「插件管理」核对插件版本。
 
 独立构建 Mihomo 用 `python3 scripts/build-release.py --plugin mihomo`。依赖由 [go.mod](../adapters/mihomo/core/go.mod) 和 go.sum 锁定，[构建脚本](../adapters/mihomo/build.rs)生成静态归档，工具链见[源码构建](../README.md#从源码构建)。桌面主程序和其他插件均不链接此内核。
 

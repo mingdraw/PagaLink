@@ -2,6 +2,48 @@
 
 [按版本、模块和关键词检索升级日志](docs/releases.md#检索升级日志)
 
+## plugin-atrust-v0.1.17
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 启用虚拟网卡后，aTrust 刷新网关或连接接入节点时可能因域名解析超时而掉线的问题。
+
+## plugin-easyconnect-v0.1.4
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 启用虚拟网卡后，EasyConnect 登录或刷新会话时可能无法解析网关域名的问题。
+
+## plugin-forticlient-v0.1.6
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 启用虚拟网卡后，FortiClient 检查网关、登录或重连时可能因域名解析超时而失败的问题。
+
+## plugin-anyconnect-v0.1.5
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 启用虚拟网卡后，AnyConnect 检查网关、登录或重连时可能因域名解析超时而失败的问题。
+
+## plugin-tailscale-v0.1.6
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 上 Tailscale 或 Headscale 控制服务和中继节点的域名解析可能被虚拟网卡的分域规则干扰，导致连接超时的问题。
+
+## plugin-pagagateway-v0.1.7
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 启用虚拟网卡后，PagaGateway 连接中转服务时可能因域名解析超时而失败的问题。
+
+## plugin-mihomo-v0.2.1
+
+<!-- through: c12af3639178c73c1b2223f91a9187e130b96727 -->
+
+- 修复 Windows 上 Clash 刷新订阅或连接代理节点时，域名解析受虚拟网卡分域规则影响而超时的问题。
+
 ## v0.2.2
 
 <!-- through: cb9c0ae0c302305114e1fd74997bf20831044d27 -->
